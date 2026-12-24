@@ -625,7 +625,8 @@ def main(argv: list[str] | None = None) -> int:
         out = _operator("resume", a.port, timeout=660)  # the person may take a while to answer
         print(json.dumps(out, indent=2))
         if not out.get("ok"):
-            print("still paused: after a panic, resuming needs a yes in the box on this PC's screen", file=sys.stderr)
+            print(f"still paused: {out['status']['paused']}. A panic, and settings changed outside Overshoulder, "
+                  "need your Yes in the box on this PC's screen", file=sys.stderr)
             return 1
     else:
         print(json.dumps(_operator(a.cmd, a.port), indent=2))

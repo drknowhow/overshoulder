@@ -34,8 +34,9 @@ def test_never_resumes_a_panic():
     s = WatchdogState(idle_resume_s=5)
     s.on_physical_input(100.0)
     s.decide(101.0, DRIVING)
-    assert s.decide(200.0, {"paused": "panic hotkey; an operator must resume", "active": None}) is None
-    assert s.decide(300.0, {"paused": HUMAN_REASON, "active": None}) is None
+    panic = "panic hotkey; an operator must resume"
+    assert s.decide(101.5, {"paused": panic, "pauses": {"panic": panic}, "active": None}) is None
+    assert s.decide(200.0, {"paused": panic, "pauses": {"panic": panic}, "active": None}) is None
 
 
 def test_daemon_unreachable_changes_nothing():

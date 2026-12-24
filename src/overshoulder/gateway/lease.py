@@ -3,7 +3,8 @@
 A lease has a TTL renewed by heartbeats. Others wait in a FIFO queue. The watchdog can revoke the
 active lease (panic key, which also pauses everything) or pause with HUMAN_PAUSE while the person uses
 the PC, which holds back only the person's real mouse and keyboard. A revoked lease never comes back;
-the holder must acquire a new one.
+the holder must acquire a new one. Pauses of different kinds stand side by side, and lifting one leaves
+the others.
 """
 
 from __future__ import annotations
@@ -24,6 +25,11 @@ QUEUE_STALE_S = 30.0
 # The watchdog's pause while the person uses the PC. It holds back only actions that need their real
 # input, which may wait it out; background work goes on. Every other pause (panic, operator) stops all.
 HUMAN_PAUSE = "human input"
+PANIC_SUFFIX = "; an operator must resume"
+# What can hold agents, strongest first; the strongest is the one shown. "panic" ends with the person's Yes
+# to that panic, "config" with their answer about changed settings, "operator" with `overshoulder resume`,
+# "human" (HUMAN_PAUSE) when they stop using the PC.
+PAUSE_KINDS = ("panic", "config", "operator", "human")
 REVOKED_MEMORY = 1000
 
 
@@ -48,7 +54,8 @@ class LeaseManager:
         self._revoked: OrderedDict[str, str] = OrderedDict()
         self._queue: deque[str] = deque()
         self._queue_seen: dict[str, float] = {}
-        self._paused: str | None = None
+        self._pauses: dict[str, str] = {}  # kind -> reason
+        self._panics = 0  # numbers the panics, so that a Yes lifts only the one it was asked about
         # Called with (lease, reason) whenever a lease ends: released, expired or revoked. It runs under
         # the lease lock, so it must only hand the lease off.
         self.on_end: Callable[[Lease, str], None] | None = None
@@ -92,7 +99,8 @@ class LeaseManager:
                     active["bounds"] = [b.left, b.top, b.right, b.bottom]
                 except Exception:
                     active["bounds"] = None  # scope went stale; the next action will say so
-            return {"paused": self._paused, "active": active, "queue": list(self._queue)}
+            return {"paused": self.paused_reason(), "pauses": self.pauses(), "active": active,
+                    "queue": list(self._queue)}
 
     # -- holder operations ---------------------------------------------------------------------
 
@@ -105,8 +113,7 @@ class LeaseManager:
         ttl_s = max(1.0, min(float(ttl_s), MAX_TTL_S))
         with self._lock:
             self._expire()
-            if self._paused and self._paused != HUMAN_PAUSE:
-                raise Paused(f"driving is paused: {self._paused}")
+            self._check_paused(human_ok=True)
             a = self._active
             if a and a.client != client:
                 raise LeaseBusy(f"lease held by {a.client}", holder=a.client,
@@ -145,9 +152,12 @@ class LeaseManager:
             a = self._active
             if a is None or a.id != lease_id or a.client != client:
                 raise LeaseInvalid("not the active lease for this client")
-            if self._paused and not (human_ok and self._paused == HUMAN_PAUSE):
-                raise Paused(f"driving is paused: {self._paused}")
+            self._check_paused(human_ok)
             return a
+
+    def _check_paused(self, human_ok: bool) -> None:
+        if (reason := self.paused_reason(human_ok)) is not None:
+            raise Paused(f"driving is paused: {reason}")
 
     def heartbeat_unchecked(self, lease_id: str, client: str) -> None:
         """Keep a lease alive while it waits out a pause (check() would refuse during the pause)."""
@@ -156,9 +166,18 @@ class LeaseManager:
             if a and a.id == lease_id and a.client == client:
                 a.expires_at = max(a.expires_at, self._clock() + 5.0)
 
-    def paused_reason(self) -> str | None:
+    def pauses(self) -> dict[str, str]:
+        """Every pause in force, kind -> reason, strongest first."""
         with self._lock:
-            return self._paused
+            return {k: self._pauses[k] for k in PAUSE_KINDS if k in self._pauses}
+
+    def paused_reason(self, human_ok: bool = False) -> str | None:
+        """The strongest pause in force; human_ok leaves out the one for the person using the PC."""
+        return next((r for k, r in self.pauses().items() if not (human_ok and k == "human")), None)
+
+    def human_paused(self) -> bool:
+        """Whether the person is using the PC, whatever else holds agents."""
+        return "human" in self.pauses()
 
     def heartbeat(self, lease_id: str, client: str) -> Lease:
         with self._lock:
@@ -185,8 +204,26 @@ class LeaseManager:
 
     # -- watchdog / operator -------------------------------------------------------------------
 
+    def panic(self, reason: str) -> Lease | None:
+        """End the active lease and pause in one step, so that no other client gets the desktop in between.
+        Returns the ended lease, if any."""
+        with self._lock:
+            self._panics += 1
+            self._pauses["panic"] = f"{reason}{PANIC_SUFFIX}"
+            return self.revoke(reason)
+
+    def panicked(self) -> tuple[int, str] | None:
+        """The number and the reason of the panic in force."""
+        with self._lock:
+            return (self._panics, self._pauses["panic"]) if "panic" in self._pauses else None
+
+    def lift_panic(self, number: int) -> bool:
+        """Lift the panic with this number. A later one stays, even with the same words."""
+        with self._lock:
+            return number == self._panics and self.unpause("panic")
+
     def revoke(self, reason: str) -> Lease | None:
-        """Panic: end the active lease now. Returns the revoked lease, if any."""
+        """End the active lease now. Returns the revoked lease, if any."""
         with self._lock:
             a = self._active
             if a:
@@ -194,15 +231,19 @@ class LeaseManager:
                 self._active = None
             return a
 
-    def pause(self, reason: str) -> None:
+    def pause(self, reason: str, kind: str | None = None) -> None:
         with self._lock:
-            self._paused = reason
+            self._pauses[kind or ("human" if reason == HUMAN_PAUSE else "operator")] = reason
+
+    def unpause(self, kind: str) -> bool:
+        """Lift the pause of this kind. False when there was none."""
+        with self._lock:
+            return self._pauses.pop(kind, None) is not None
 
     def resume(self, only_if: str | None = None) -> bool:
-        """Lift the pause. With only_if, only a pause with exactly that reason is lifted, so an
-        automatic resume (human stopped typing) can never undo a panic."""
+        """Lift the operator's pause and the person's, or with only_if just the one with exactly that
+        reason. False when there was none. A panic or a settings question stays, whatever text comes here:
+        the reasons are there to read in status()."""
         with self._lock:
-            if only_if is not None and self._paused != only_if:
-                return False
-            self._paused = None
-            return True
+            return any([self.unpause(k) for k in ("operator", "human")
+                        if only_if is None or self._pauses.get(k) == only_if])

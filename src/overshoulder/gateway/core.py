@@ -12,6 +12,7 @@ Each action runs observe -> bind -> act once -> verify:
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
@@ -39,14 +40,13 @@ from overshoulder.gateway.errors import (
     Unauthorized,
     VerifyFailed,
 )
-from overshoulder.gateway.lease import DEFAULT_TTL_S, HUMAN_PAUSE, LeaseManager
+from overshoulder.gateway.lease import DEFAULT_TTL_S, HUMAN_PAUSE, PANIC_SUFFIX, LeaseManager
 from overshoulder.gateway.limits import PROCESS_NAMES, LeaseLimits, Limits, NarrowedScope
 from overshoulder.gateway.log import ActionLog
 from overshoulder.profiles import ProfileStore
 
 KEYBOARD_ACTIONS = frozenset({"type", "hotkey"})
 # How a panic's pause reason ends; such a pause is lifted only with the person's yes (Gateway.resume).
-PANIC_SUFFIX = "; an operator must resume"
 # How long an approval stays good once given; a step that runs later asks again.
 APPROVAL_TTL_S = 30.0
 # Half the size of the box an approval picture outlines around a bare point.
@@ -306,7 +306,7 @@ class Borrow:
         return False
 
     def person_acted(self) -> bool:
-        return bool(self.watch.seen) or self.gw.leases.paused_reason() == HUMAN_PAUSE
+        return bool(self.watch.seen) or self.gw.leases.human_paused()
 
     def abort(self) -> None:
         self.gw.leases.check(self.lease_id, self.client, human_ok=True)  # panic, revoke, operator pause
@@ -355,6 +355,12 @@ class Gateway:
         self.leases.on_end = self._lease_ended
         # Keeps the config the person accepted and asks about changes that widen it (gateway.guard).
         self.config_guard = config_guard
+        # A panic is kept here until the person lifts it, so that restarting the gateway does not.
+        self._panic_file = self.registry.path.parent / "panic.json"
+        self._panic_lock = threading.Lock()
+        if (reason := self._kept_panic()) is not None:
+            self.leases.panic(reason)
+            self.log.write("paused", reason=reason, kept=True)
 
     # -- lease lifecycle -----------------------------------------------------------------------
 
@@ -482,35 +488,75 @@ class Gateway:
 
     def panic(self, reason: str = "panic key") -> None:
         """Revoke the active lease AND pause, so no client can simply re-acquire until resume()."""
-        lease = self.leases.revoke(reason)
-        self.leases.pause(f"{reason}{PANIC_SUFFIX}")
+        with self._panic_lock:
+            lease = self.leases.panic(reason)
+            self._keep_panic(reason)
         self.log.write("lease_revoked", reason=reason, lease=getattr(lease, "id", None),
                        client=getattr(lease, "client", None))
 
-    def pause(self, reason: str) -> None:
-        self.leases.pause(reason)
+    def _kept_panic(self) -> str | None:
+        """The panic that stood when the gateway last stopped."""
+        try:
+            return str(json.loads(self._panic_file.read_text(encoding="utf-8"))["reason"])
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, KeyError, TypeError):
+            return "panic before the gateway last stopped"
+
+    def _keep_panic(self, reason: str | None) -> None:
+        """Keep the panic on disk; None removes it."""
+        try:
+            if reason is None:
+                self._panic_file.unlink(missing_ok=True)
+            else:
+                self._panic_file.write_text(json.dumps({"reason": reason, "at": time.time()}), encoding="utf-8")
+        except OSError as e:  # it holds all the same, until the gateway stops
+            self.log.write("panic_file_error", error=str(e))
+
+    def pause(self, reason: str, kind: str | None = None) -> None:
+        self.leases.pause(reason, kind)
         self.log.write("paused", reason=reason)
 
+    def unpause(self, kind: str) -> bool:
+        """Lift one kind of pause (lease.PAUSE_KINDS). For the part of the gateway that set it, never for a
+        request that comes in from outside."""
+        lifted = self.leases.unpause(kind)
+        if lifted:
+            self.log.write("resumed", kind=kind)
+        return lifted
+
     def resume(self, only_if: str | None = None) -> bool:
-        """Lift the pause. A panic is lifted only when the person says yes to it on their own screen:
-        the operator key that resume arrives with is a file an agent in the same account could read."""
-        paused = self.leases.paused_reason() or ""
-        if only_if is None and paused.endswith(PANIC_SUFFIX):
+        """Lift the operator's pause and the person's, or with only_if just the one with exactly that reason
+        (the watchdog, once the person is idle). Without only_if a panic is lifted too, but only when the
+        person says yes to it on their own screen: the operator key that resume arrives with is a file an
+        agent in the same account could read. Returns whether that let agents go on (with only_if: whether
+        there was such a pause)."""
+        if only_if is not None:
+            lifted = self.leases.resume(only_if)
+            if lifted:
+                self.log.write("resumed", only_if=only_if)
+            return lifted
+        panic = self.leases.panicked()
+        if panic is not None:
+            number, paused = panic
             req = {"kind": "resume", "client": "A resume command",
-                   "reason": f"lift the panic ({paused[:-len(PANIC_SUFFIX)]}) so agents can drive again"}
+                   "reason": f"lift the panic ({paused.removesuffix(PANIC_SUFFIX)}) so agents can drive again"}
             try:
                 yes = self.approver.approve(req)
             except Exception:
                 yes = False
-            if not yes:
+            with self._panic_lock:
+                # Only the panic the person saw is lifted; one that came while they decided stays.
+                lifted = yes and self.leases.lift_panic(number)
+                if lifted:
+                    self._keep_panic(None)
+            if not lifted:
                 self.log.write("resume_refused", reason=paused, answered_by=req.get("answered_by"))
                 return False
-            # Only the panic the person saw is lifted; a newer pause stays.
-            only_if = paused
-        lifted = self.leases.resume(only_if)
-        if lifted:
-            self.log.write("resumed", only_if=only_if)
-        return lifted
+        self.leases.resume()
+        held = self.leases.paused_reason(human_ok=True)
+        self.log.write("resumed", still_paused=held)
+        return held is None
 
     # -- actions -------------------------------------------------------------------------------
 
@@ -805,7 +851,7 @@ class Gateway:
         """Stop check between steps of background work. A panic, revoke or operator pause stops it. The
         person using the PC does not, unless they are working in the agent's own window."""
         self.leases.check(lease_id, client, human_ok=True)
-        if self.leases.paused_reason() == HUMAN_PAUSE and self._scope_in_front(scope):
+        if self.leases.human_paused() and self._scope_in_front(scope):
             raise Paused("the person is working in this window, so the agent stopped")
 
     def _facts(self, scope, target: Target | None, to_target: Target | None, action: str,
@@ -939,7 +985,7 @@ class Gateway:
         t0 = time.monotonic()
         while True:
             self.leases.check(lease_id, client, human_ok=True)  # a panic or operator pause stops it at once
-            human = self.leases.paused_reason() == HUMAN_PAUSE
+            human = self.leases.human_paused()
             idle = self.checks.person_idle_s()
             if not human and (s.input_mode != "borrow" or idle >= s.borrow_idle_s):
                 return time.monotonic() - t0

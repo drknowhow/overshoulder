@@ -173,10 +173,10 @@ def _load_saved(path: Path, names) -> dict[str, bytes | None] | None:
 
 class ConfigGuard:
     """files: name ("settings" | "phone" | "clients") -> path. ask(request) -> True, False, or None for
-    no answer, asks the person at the desk only. pause(reason) and resume(only_if) are the gateway's;
-    log(event, **fields) its action log. ask_again_s: the wait between an unanswered question and the next.
-    saved: where the accepted versions are kept between runs. Without it the files as they are now count
-    as accepted (tests)."""
+    no answer, asks the person at the desk only. pause(reason) and resume(reason) set and lift the gateway's
+    "config" pause; log(event, **fields) is its action log. ask_again_s: the wait between an unanswered
+    question and the next. saved: where the accepted versions are kept between runs. Without it the files as
+    they are now count as accepted (tests)."""
 
     def __init__(self, files: dict[str, Path], ask: Callable[[dict], bool | None], pause: Callable[[str], None],
                  resume: Callable[[str], bool], log: Callable[..., None] = lambda *a, **k: None,

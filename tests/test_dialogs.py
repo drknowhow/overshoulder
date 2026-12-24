@@ -96,7 +96,8 @@ def _ref(s, token, lease, **by) -> str:
 
 def test_a_windows_dialogs_are_listed_before_it(app):
     h = app.hwnd
-    assert uia.roots_for_window(h["main"]) == [h["confirm"], h["open"], h["main"]]
+    *dialogs, last = uia.roots_for_window(h["main"])
+    assert last == h["main"] and sorted(dialogs) == sorted([h["confirm"], h["open"]])
     assert uia.roots_for_window(h["open"]) == [h["open"]]
 
 

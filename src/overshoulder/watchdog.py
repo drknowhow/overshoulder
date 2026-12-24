@@ -1,6 +1,7 @@
 """The watchdog: the person's side of the desk. A separate process the MCP server cannot stop.
 
-- Panic hotkey (Ctrl+Alt+P by default): revokes the active lease and pauses until an operator resumes.
+- Panic hotkey (Ctrl+Alt+P by default): revokes the active lease and pauses until an operator resumes. It
+  is sent again until the gateway takes it.
 - Physical mouse or keyboard input while an agent holds a scope pauses the agent's use of the
   person's real input (background work in the agent's own window goes on); it resumes by itself after
   a few idle seconds. Low-level hooks tell physical from injected input (LLKHF_INJECTED/LLMHF_INJECTED),
@@ -35,27 +36,40 @@ from overshoulder.gateway.lease import HUMAN_PAUSE as HUMAN_REASON  # noqa: E402
 class WatchdogState:
     idle_resume_s: float = 5.0
     last_physical: float = 0.0
-    paused_by_us: bool = False
 
     def on_physical_input(self, now: float) -> None:
         self.last_physical = now
 
     def decide(self, now: float, status: dict | None) -> str | None:
-        """Return "pause", "resume" or None for the current daemon status."""
+        """Return "pause", "resume" or None for the current daemon status. Both are about the watchdog's own
+        pause, which may stand beside a panic or an operator's; those are not touched."""
         if not status:
             return None
         paused = status.get("paused")
-        active = status.get("active")
         recent = now - self.last_physical < self.idle_resume_s
-        if active and not paused and recent:
-            self.paused_by_us = True
-            return "pause"
-        if paused == HUMAN_REASON and self.paused_by_us and not recent:
-            self.paused_by_us = False
-            return "resume"
-        if paused and paused != HUMAN_REASON:
-            self.paused_by_us = False  # someone else (panic, operator) owns this pause
-        return None
+        if paused == HUMAN_REASON or "human" in (status.get("pauses") or ()):
+            return None if recent else "resume"
+        return "pause" if status.get("active") and not paused and recent else None
+
+
+class Panic:
+    """The panic key's press on its way to the gateway: sent again until the gateway has taken it, so one
+    that is starting, or too busy to answer, still gets it."""
+
+    def __init__(self, send, hotkey: str, retry_s: float = 0.5):
+        self._send, self._reason, self._retry_s = send, f"panic hotkey {hotkey}", retry_s
+        self._pressed = threading.Event()
+        threading.Thread(target=self._run, name="overshoulder-panic", daemon=True).start()
+
+    def press(self) -> None:
+        self._pressed.set()
+
+    def _run(self) -> None:
+        while True:
+            self._pressed.wait()
+            self._pressed.clear()  # a press from here on is sent on its own
+            while not (self._send(self._reason) or {}).get("ok"):
+                time.sleep(self._retry_s)
 
 
 POINTER_SHOW_S = 8.0  # the agent's pointer fades out this long after its last action
@@ -206,11 +220,8 @@ def run(port: int | None = None, hotkey: str = "ctrl+alt+p", idle_resume_s: floa
         with lock:
             state.on_physical_input(time.monotonic())
 
-    def on_panic():
-        threading.Thread(target=op.panic, args=(f"panic hotkey {hotkey}",), daemon=True).start()
-
     ready, errors = threading.Event(), []
-    threading.Thread(target=input_thread, args=(on_physical, on_panic, hotkey, ready, errors),
+    threading.Thread(target=input_thread, args=(on_physical, Panic(op.panic, hotkey).press, hotkey, ready, errors),
                      daemon=True).start()
     ready.wait(5)
     for e in errors:

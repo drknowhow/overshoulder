@@ -29,7 +29,6 @@ from overshoulder.driver import input as inp
 from overshoulder.gateway.clients import default_home
 from overshoulder.gateway.core import Gateway
 from overshoulder.gateway.errors import GatewayError, Paused, Unauthorized
-from overshoulder.gateway.lease import HUMAN_PAUSE
 from overshoulder.narrate import NarrationError
 from overshoulder.scope import ScopeError
 from overshoulder.service import ACTIONS, Service
@@ -131,7 +130,8 @@ class Daemon:
             return box.last.get("answer")
 
         g = ConfigGuard({"settings": st.settings_path(), "phone": phone.phone_path(), "clients": gw.registry.path},
-                        ask or ask_box, gw.pause, lambda r: gw.resume(only_if=r), gw.log.write,
+                        ask or ask_box, lambda r: gw.pause(r, "config"), lambda r: gw.unpause("config"),
+                        gw.log.write,
                         saved=gw.registry.path.parent / "accepted-config.json")
         gw.config_guard = g
         g.check()  # changes made while the gateway was stopped pause agents before any of them can act
@@ -432,8 +432,7 @@ class Daemon:
                         raise WaitError(str(e)) from e
                     if d.gw.registry.authenticate(token).name != client.name:
                         raise WaitError("the client's token changed during the wait")
-                    paused = d.gw.leases.paused_reason()
-                    if paused and paused != HUMAN_PAUSE:
+                    if paused := d.gw.leases.paused_reason(human_ok=True):
                         raise WaitError(f"agents are paused ({paused}), so the wait stopped")
                     return (st.load_or_default(), d.gw.hidden_for(client.name).deny_processes,
                             d.gw.registry.wait_roots_for(d.gw.registry.get(client.name)))

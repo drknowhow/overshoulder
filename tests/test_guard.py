@@ -166,7 +166,8 @@ def test_a_client_added_behind_the_gateways_back_cannot_act_until_the_person_say
         answers.append(req["reason"])
         return False
 
-    g.config_guard = ConfigGuard({"clients": g.registry.path}, ask, g.pause, lambda r: g.resume(only_if=r), g.log.write)
+    g.config_guard = ConfigGuard({"clients": g.registry.path}, ask, lambda r: g.pause(r, "config"),
+                                 lambda r: g.unpause("config"), g.log.write)
     token = ClientRegistry(g.registry.path).add("sneaky", window="allow")  # another process, e.g. the CLI
     with pytest.raises(E.Paused):
         g.acquire(token, "window:16")
@@ -277,13 +278,14 @@ def test_a_removed_or_broken_saved_copy_counts_as_none(tmp_path):
     g = saved_guard(tmp_path, ev, clients={"clients": [_client("a")]})
     g.check()
     g.wait(5)
-    for broken in ("", "{not json", '{"files": {"clients": "%%%"}}', '{"v": 1}'):
-        (tmp_path / "accepted-config.json").write_text(broken, encoding="utf-8")
-        ev = Events(answer=True)
-        assert "no saved copy" in saved_guard(tmp_path, ev).check()[0]
-    (tmp_path / "accepted-config.json").unlink()
-    ev = Events(answer=True)
-    assert "no saved copy" in saved_guard(tmp_path, ev).check()[0]
+    for broken in ("", "{not json", '{"files": {"clients": "%%%"}}', '{"v": 1}', None):
+        if broken is None:
+            (tmp_path / "accepted-config.json").unlink()
+        else:
+            (tmp_path / "accepted-config.json").write_text(broken, encoding="utf-8")
+        g = saved_guard(tmp_path, Events(answer=True))
+        assert "no saved copy" in g.check()[0]
+        g.wait(5)  # its answer writes the file, which must not meet the next round's
 
 
 def test_the_daemon_pauses_agents_at_start_for_a_client_added_while_it_was_stopped(daemon):  # noqa: F811
