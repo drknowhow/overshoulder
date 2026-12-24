@@ -187,17 +187,27 @@ def send(events: Iterable[INPUT]) -> int:
     return sent
 
 
+def say_part_typed(e: Exception) -> None:
+    """Add to an error that stopped typing on the way that part of the text is in, so nobody types all of it again."""
+    e.args = (f"{e}. Part of the text was typed before that: read the field before typing again",)
+
+
 def type_text(hwnd: int, text: str, per_char_delay: float = 0.015,
               get_foreground: Callable[[], int] = foreground_window,
               abort: Callable[[], object] | None = None,
               key_state: Callable[[int], int] | None = None) -> None:
     """Type text into hwnd, re-checking focus (and abort, if given) before every character."""
-    for ch in text.replace("\r\n", "\n"):
-        if abort is not None:
-            abort()
-        require_foreground(hwnd, get_foreground)
-        require_no_modifiers(key_state)
-        send(text_inputs(ch))
+    for i, ch in enumerate(text.replace("\r\n", "\n")):
+        try:
+            if abort is not None:
+                abort()
+            require_foreground(hwnd, get_foreground)
+            require_no_modifiers(key_state)
+            send(text_inputs(ch))
+        except Exception as e:
+            if i:
+                say_part_typed(e)
+            raise
         if per_char_delay:
             time.sleep(per_char_delay)
 

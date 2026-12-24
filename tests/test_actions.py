@@ -1,8 +1,11 @@
+import subprocess
 import sys
 
 import pytest
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows-only driver")
+
+from _ctypes import COMError  # noqa: E402
 
 from pywinauto.uia_defines import NoPatternInterfaceError  # noqa: E402
 
@@ -10,7 +13,7 @@ from overshoulder import actions as A  # noqa: E402
 from overshoulder.driver import background as bg  # noqa: E402
 from overshoulder.driver.windows import Rect  # noqa: E402
 from overshoulder.gateway.core import Target  # noqa: E402
-from overshoulder.gateway.errors import PatternUnsupported  # noqa: E402
+from overshoulder.gateway.errors import NoAnswer, PatternUnsupported  # noqa: E402
 
 
 class FakeScope:
@@ -70,6 +73,7 @@ def env(monkeypatch):
     monkeypatch.setattr(A.inp, "hotkey", calls.hook("real_keys"))
     monkeypatch.setattr(A.time, "sleep", lambda s: None)
     monkeypatch.setattr(A.bg, "is_chromium", lambda h: False)
+    monkeypatch.setattr(A.bg, "answers", lambda h, timeout_s=None: True)
     monkeypatch.setattr(A, "LANDED_WAIT_S", 0.0)
 
     class NoGuard:
@@ -114,14 +118,142 @@ def test_unreachable_window_falls_back_to_real_click_only_in_auto(env, monkeypat
     assert calls.index("real_input") < calls.index("real_click")
 
 
-def test_chromium_gets_exactly_one_retry_when_nothing_visibly_changed(env, monkeypatch):
+@pytest.mark.parametrize("chromium", [True, False])
+def test_a_click_that_changes_nothing_visible_is_not_sent_again(env, monkeypatch, chromium):
     calls, p = env
     monkeypatch.setattr(A.bg, "post_click", calls.hook("posted_click"))
-    monkeypatch.setattr(A.bg, "is_chromium", lambda h: True)
+    monkeypatch.setattr(A.bg, "is_chromium", lambda h: chromium)
     out = A.Ladder(FakeScope(), p, "auto").press(None, POINT).to_dict()
-    assert calls.count("posted_click") == 2
-    assert "real_click" not in calls  # an invisible effect is not retried with the person's mouse
-    assert "retry with method='input'" in out["note"]
+    assert calls.count("posted_click") == 1 and "real_click" not in calls
+    assert "look first" in out["note"]
+
+
+def _error(hresult):
+    def fails(*a, **k):
+        raise COMError(hresult - (1 << 32), "text", (None,) * 5)
+    return fails
+
+
+class Wrapped:
+    """A control whose patterns fail with this error code when they are used."""
+
+    def __init__(self, hresult):
+        fails = _error(hresult)
+        self.iface_invoke = self.iface_toggle = self.iface_selection_item = self.iface_value = self
+        self.Invoke = self.Toggle = self.Select = self.SetValue = fails
+
+
+@pytest.mark.parametrize("hresult", [0x80131505, 0x800706BE, 0x80040201, 0x80004005])
+def test_nothing_follows_a_pattern_that_gave_no_proper_answer(env, monkeypatch, hresult):
+    """A time-out, a broken connection, a control gone during the call, an error that says nothing: it may
+    have been pressed."""
+    calls, p = env
+    monkeypatch.setattr(A.bg, "post_click", calls.hook("posted_click"))
+    monkeypatch.setattr(A.uia, "_wrapper", lambda el: Wrapped(hresult))
+    monkeypatch.setattr(A.w, "is_window", lambda h: True)
+    button = Target("element", rect=Rect(0, 0, 10, 10), control_type="Button", name="Send")
+    monkeypatch.setattr(A.uia, "toggle", calls.hook("uia_toggle"))
+    for act in (lambda b: b.invoke(object()), lambda b: b.press(object(), button), lambda b: b.select(object()),
+                lambda b: b.set_value(object(), "5")):
+        with pytest.raises(NoAnswer, match="sent once.*look first"):
+            act(A.Ladder(FakeScope(), p, "auto"))
+    assert not {"uia_toggle", "posted_click", "real_click"} & set(calls)
+
+
+@pytest.mark.parametrize("hresult", [0x80040200, 0x80040204, 0x80131509])
+def test_a_control_that_refused_leaves_the_next_method_free(env, monkeypatch, hresult):
+    calls, p = env
+    monkeypatch.setattr(A.uia, "_wrapper", lambda el: Wrapped(hresult))
+    monkeypatch.setattr(A.uia, "toggle", calls.hook("uia_toggle"))
+    assert A.Ladder(FakeScope(), p, "background").invoke(object()).to_dict()["method"] == "uia_toggle"
+
+
+def test_a_press_that_closed_its_window_is_an_answer(env, monkeypatch):
+    _, p = env
+    monkeypatch.setattr(A.uia, "_wrapper", lambda el: Wrapped(0x80040201))
+    monkeypatch.setattr(A.w, "is_window", lambda h: False)
+    assert A.Ladder(FakeScope(), p, "background").invoke(object()).to_dict()["method"] == "uia_invoke"
+
+
+def test_ui_automation_is_used_from_any_thread():
+    """pywinauto sets COM up for use from any thread unless comtypes was imported before it; then it only warns."""
+    code = "import sys, overshoulder.server; print(sys.coinit_flags)"
+    out = subprocess.run([sys.executable, "-W", "error::UserWarning", "-c", code], capture_output=True, text=True)
+    assert out.stdout.strip() == "0", out.stderr[-400:]
+
+
+def test_a_toggle_whose_new_state_cannot_be_read_still_happened(monkeypatch):
+    class Box:
+        toggled = 0
+
+        def Toggle(self):
+            self.toggled += 1
+
+        CurrentToggleState = property(_error(0x80040201))
+
+    box = Box()
+    box.iface_toggle = box
+    monkeypatch.setattr(A.uia, "_wrapper", lambda el: box)
+    assert A.uia.toggle(object()) is None and box.toggled == 1
+
+
+def test_a_click_that_broke_off_half_way_is_not_sent_again(monkeypatch):
+    posted = []
+
+    def post(hwnd, msg, wparam, lparam):
+        posted.append(msg)
+        return msg != bg.WM_LBUTTONUP
+
+    monkeypatch.setattr(bg, "user32", type("U", (), {"PostMessageW": staticmethod(post)}))
+    monkeypatch.setattr(bg, "deepest_child_at", lambda top, x, y: top)
+    monkeypatch.setattr(bg, "_client_lparam", lambda h, x, y: 0)
+    with pytest.raises(bg.NoAnswer):
+        bg.post_click(0x10, 5, 5)
+    monkeypatch.setattr(bg, "user32", type("U", (), {"PostMessageW": staticmethod(lambda *a: False)}))
+    with pytest.raises(bg.BackgroundUnsupported):  # nothing got there: the next method may try
+        bg.post_click(0x10, 5, 5)
+
+
+def test_an_error_after_the_action_does_not_read_as_if_it_had_failed(tmp_path):
+    from test_gateway import FakeScope as Scope
+    from test_gateway import ok_checks
+
+    from overshoulder.gateway.core import gateway_for_tests
+    g = gateway_for_tests(tmp_path, checks=ok_checks(), scope_factory=lambda spec: Scope())
+    token = g.registry.add("agent-a", window="allow")
+    lease = g.acquire(token, "window:16")["lease_id"]
+
+    def verify(t, p, r):
+        raise OSError("no picture")
+
+    with pytest.raises(NoAnswer, match="sent once.*no picture.*look"):
+        g.run(token, lease, "click", lambda t, p: {}, target=POINT, verify=verify)
+
+
+def test_text_stopped_on_the_way_says_that_part_of_it_is_in(monkeypatch):
+    from overshoulder.driver import input as inp
+    from overshoulder.gateway.errors import Paused
+
+    def stop_after(n):
+        seen = iter([None] * n)
+
+        def abort():
+            try:
+                next(seen)
+            except StopIteration:
+                raise Paused("driving is paused: operator pause") from None
+        return abort
+
+    monkeypatch.setattr(bg, "_post", lambda *a: None)
+    monkeypatch.setattr(inp, "send", lambda events: None)
+    monkeypatch.setattr(inp, "require_foreground", lambda *a: None)
+    for typing in (lambda abort: bg.post_text(0x10, "abc", abort=abort, delay=0),
+                   lambda abort: inp.type_text(0x10, "abc", per_char_delay=0, abort=abort, key_state=lambda vk: 0)):
+        with pytest.raises(Paused, match="read the field before typing again"):
+            typing(stop_after(2))
+        with pytest.raises(Paused) as e:
+            typing(stop_after(0))
+        assert "read the field" not in str(e.value)
 
 
 def test_pressable_element_uses_uia_patterns_first(env, monkeypatch):

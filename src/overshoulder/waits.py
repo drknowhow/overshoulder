@@ -32,6 +32,9 @@ class WaitError(ValueError):
     code = "wait_refused"
 
 
+BUSY_S = 0.25  # an app that takes longer to answer is left for the next poll
+
+
 def _norm(path: str) -> str:
     import os
     return os.path.normcase(os.path.abspath(path))
@@ -193,7 +196,10 @@ class Waiter:
                 return f"file changed: {p}"
             return None
         # element and text kinds look inside matching windows
+        from overshoulder.driver import background as bg
         for win in _match_windows(c, allowed, self.hidden):
+            if not bg.answers(win.hwnd, BUSY_S):
+                continue  # reading a busy app would hold the desktop until it is back; look again next poll
             try:
                 hits = _elements(win.hwnd, c)
             except Exception:

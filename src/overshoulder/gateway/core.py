@@ -23,6 +23,7 @@ from typing import Any
 
 from overshoulder import learn
 from overshoulder import scope as sc
+from overshoulder.driver import background as bg
 from overshoulder.driver import input as inp
 from overshoulder.driver import uia
 from overshoulder.driver import windows as w
@@ -30,9 +31,11 @@ from overshoulder.driver.windows import Rect
 from overshoulder.gateway import policy
 from overshoulder.gateway.clients import ClientRegistry, default_home
 from overshoulder.gateway.errors import (
+    AppBusy,
     Denied,
     GatewayError,
     NeedsRealInput,
+    NoAnswer,
     Paused,
     PersonActive,
     TargetChanged,
@@ -46,7 +49,6 @@ from overshoulder.gateway.log import ActionLog
 from overshoulder.profiles import ProfileStore
 
 KEYBOARD_ACTIONS = frozenset({"type", "hotkey"})
-# How a panic's pause reason ends; such a pause is lifted only with the person's yes (Gateway.resume).
 # How long an approval stays good once given; a step that runs later asks again.
 APPROVAL_TTL_S = 30.0
 # Half the size of the box an approval picture outlines around a bare point.
@@ -236,6 +238,8 @@ class Checks:
         "overshoulder.driver.background", fromlist=["root_of"]).root_of(h)
     is_password_window: Callable[[int], bool] = lambda h: __import__(
         "overshoulder.driver.background", fromlist=["is_password_edit"]).is_password_edit(h)
+    # Whether the app behind a window takes messages now, rather than being busy or hung.
+    answers: Callable[[int], bool] = lambda h: bg.answers(h)
     # Seconds since the person last touched the mouse or keyboard (our own SendInput not counted).
     person_idle_s: Callable[[], float] = inp.person_idle_s
     # Borrowing the person's input: the foreground window, bringing a window forward, the person's
@@ -592,6 +596,8 @@ class Gateway:
             scope = lease.scope
             scope_desc = scope.describe()
             scope.check_alive()
+            if (binding := getattr(scope, "binding", None)) is not None:
+                self.require_answer(binding.hwnd)
             self.checks.desktop()
             lim = self.lease_limits(client.name, lease.meta.get("session_limits", Limits()))
             if not read_only:
@@ -709,9 +715,13 @@ class Gateway:
             t_act = time.time()
             result = perform(target, params)
             self.leases.count_action(lease)
-            verdict = verify(target, params, result) if verify else {"ok": True, "method": "none"}
+            try:
+                verdict = verify(target, params, result) if verify else {"ok": True, "method": "none"}
+            except Exception as e:  # an error here must not read as if the action had failed
+                raise NoAnswer(f"{action} was sent once, but its effect could not be checked ({type(e).__name__}: "
+                               f"{e}); look before you send it again") from e
             if not verdict.get("ok"):
-                raise VerifyFailed(f"{action} did not have the expected effect: "
+                raise VerifyFailed(f"{action} was sent once, but did not have the expected effect: "
                                    f"{verdict.get('expect_failed') or 'verify returned not ok'}")
         except Exception as e:
             # Every refusal and driver failure is logged before it propagates.
@@ -744,6 +754,12 @@ class Gateway:
             # The action already happened; report the log failure instead of inviting a retry.
             out["log_error"] = str(e)
         return out
+
+    def require_answer(self, hwnd: int) -> None:
+        """Refuse work on an app that is busy. Reading from it would wait as long as it is, with the desktop held,
+        and what it was sent it would take when it wakes, on whatever is there by then."""
+        if not self.checks.answers(hwnd):
+            raise AppBusy(bg.ANSWER_S)
 
     def _file_dialogs(self, scope, lease, action: str, params: dict, targets: list[Target],
                       focus_info: dict | None) -> list[int]:

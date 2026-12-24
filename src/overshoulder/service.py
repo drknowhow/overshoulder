@@ -488,13 +488,14 @@ class Service:
             if action == "invoke":
                 out = ladder.invoke(_need(el, action))
             elif action == "toggle":
-                out = ladder.pattern("uia_toggle", lambda: {"toggle": uia.toggle(_need(el, action))})
+                out = ladder.pattern("uia_toggle", lambda: {"toggle": uia.toggle(_need(el, action))},
+                                     ladder._window(el))
             elif action == "select":
                 out = ladder.select(_need(el, action))
             elif action == "set_value":
                 out = ladder.set_value(_need(el, action), value or "")
             elif action == "focus":
-                out = ladder.pattern("uia_focus", lambda: uia.focus(_need(el, action)))
+                out = ladder.pattern("uia_focus", lambda: uia.focus(_need(el, action)), ladder._window(el))
             elif action == "activate":
                 if scope.kind != "window":
                     raise ValueError("activate needs a window scope")
@@ -571,6 +572,7 @@ class Service:
         el = self.cache.get(ref)
         if el is None:
             raise GatewayError(f"unknown ref {ref!r}; observe or find first")
+        self.gw.require_answer(el.root_hwnd)
 
         def fresh() -> Target | None:
             st = uia.element_state(el)

@@ -3,16 +3,13 @@ one. Every control in them must belong to its own dialog, so the questions about
 OK does come up however an agent reaches them."""
 
 import ctypes
-import json
-import subprocess
 import sys
-import threading
-import time
-from pathlib import Path
 
 import pytest
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows-only driver")
+
+from bghelpers import Win32App  # noqa: E402
 
 from overshoulder import settings as st  # noqa: E402
 from overshoulder.driver import uia  # noqa: E402
@@ -22,46 +19,10 @@ from overshoulder.gateway.core import gateway_for_tests  # noqa: E402
 from overshoulder.service import Service  # noqa: E402
 
 
-class App:
-    """The test app (dialogapp.py), its window handles and the buttons it saw pressed."""
-
-    def __init__(self):
-        self.proc = subprocess.Popen([sys.executable, str(Path(__file__).with_name("dialogapp.py"))],
-                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-                                     creationflags=subprocess.CREATE_NO_WINDOW)
-        self.hwnd = json.loads(self.proc.stdout.readline())
-        self.pressed: list[str] = []
-        self._reader = threading.Thread(target=self._read, daemon=True)
-        self._reader.start()
-
-    def _read(self):
-        for line in self.proc.stdout:
-            self.pressed.append(line.strip().removeprefix("pressed "))
-
-    def wait_pressed(self, n: int = 1, timeout: float = 5.0) -> list[str]:
-        end = time.monotonic() + timeout
-        while len(self.pressed) < n and time.monotonic() < end:
-            time.sleep(0.02)
-        time.sleep(0.1)  # a second press would follow at once
-        return list(self.pressed)
-
-    def close(self):
-        self.proc.stdin.close()
-        try:
-            self.proc.wait(5)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-
-
 @pytest.fixture
 def app():
-    before = w.foreground()
-    a = App()
-    try:
+    with Win32App("dialogs") as a:
         yield a
-        assert w.foreground() not in a.hwnd.values(), f"the test app took the foreground from {before:#x}"
-    finally:
-        a.close()
 
 
 class Person:

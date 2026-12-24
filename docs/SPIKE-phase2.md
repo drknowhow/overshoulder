@@ -58,7 +58,7 @@ So the driver needs a ladder per action, checked live rather than chosen from a 
    that are not in front skip straight to real input (see Corrections).
 4. **Press a control:** UIA Invoke / Toggle / SelectionItem, or `BM_CLICK` for Win32 buttons.
 5. **Click a point:** posted mouse messages to the deepest child window under the point (Win32 and
-   Chromium; verify, and retry once because Chromium can swallow the first click). Not for UWP
+   Chromium; verify; since 0.1.1 never a second time, see Corrections). Not for UWP
    CoreWindows, so those fall through to the next rung.
 6. **Hotkeys:** post the key with the modifiers set in the target thread's key state. Ordinary
    posted modifier messages do not work.
@@ -105,6 +105,14 @@ person has been idle that long, any app may take the foreground) does not explai
 it is 2,147,483,647 ms, so it never expires. The cause was not isolated. The driver does not refuse
 a UIA call because it once took the foreground; the guard restores the person's window and the
 result reports `focus.stolen`.
+
+**One press, never two (0.1.1, 2026-12-24).** A classic button that takes over three seconds, or that opens
+a dialog, does not answer `BM_CLICK` in time. The ladder took that for "not a Win32 button" and pressed it
+again with UI Automation. The click is now sent without waiting for its end (`SendNotifyMessage`), and an
+empty message sent after it shows when the app has taken it: a quick button, one that opens a dialog and one
+that closes its window all answered within 0.06 s. The second click for Chromium is gone too. In the action
+logs four clicks were sent twice for it, and nothing shows that any of them needed it; the driver now
+watches the page for 1.5 s instead of 0.25 s. An app that does not answer for 10 s is not sent anything more.
 
 **Not covered here, for later steps:** launching apps (UWP apps always come to the front at launch);
 games and DirectX canvases (expected to need real input); browser pages in Chrome itself

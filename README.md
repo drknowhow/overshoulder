@@ -378,8 +378,10 @@ In every mode, touching the mouse or keyboard stops an agent that is using them.
 
 What works in the background depends on the app. Overshoulder tries, in order: a Win32 control's own
 message (`BM_CLICK`, `WM_SETTEXT`, `EM_REPLACESEL`), UI Automation, then messages posted to the window
-(characters, clicks, drags, and hotkeys with their modifiers set in the app's own key state). The measurements
-are in [docs/SPIKE-phase2.md](https://github.com/drknowhow/overshoulder/blob/main/docs/SPIKE-phase2.md). In
+(characters, clicks, drags, and hotkeys with their modifiers set in the app's own key state). It goes on to
+the next way only when the one before reached nothing. A click or text that went out is never sent again: when
+the app doesn't answer within 10 seconds, or nothing visible changes, the agent is told to look first. The
+measurements are in [docs/SPIKE-phase2.md](https://github.com/drknowhow/overshoulder/blob/main/docs/SPIKE-phase2.md). In
 [docs/evidence/phase2-e2e-never](https://github.com/drknowhow/overshoulder/tree/main/docs/evidence/phase2-e2e-never), a headless Claude agent works in
 Notepad, Calculator and Character Map with the input mode set to "never". Sampled every 50 ms for
 56 seconds, the person's window stayed in front, the cursor did not move, and no input was injected.

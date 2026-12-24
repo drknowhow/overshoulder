@@ -10,15 +10,19 @@ from __future__ import annotations
 import itertools
 import re
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from overshoulder.driver import windows as w
+from overshoulder.driver.background import NoAnswer
 from overshoulder.driver.windows import Rect
 
 try:  # pywinauto is Windows-only; import lazily-safe for type checkers on other platforms
+    from _ctypes import COMError  # not from comtypes: imported before pywinauto, it would set COM to STA
+
     from pywinauto.uia_element_info import UIAElementInfo
 except ImportError:  # pragma: no cover
-    UIAElementInfo = None
+    COMError, UIAElementInfo = OSError, None
 
 
 def _rect(info) -> Rect:
@@ -226,33 +230,60 @@ def _wrapper(el: Element):
 # These go through the pattern interfaces, not the control-type wrapper's methods: a wrapper picked for
 # the control type (a ListItem, say) may not have the method, while a missing pattern always raises
 # NoPatternInterfaceError, which the ladder turns into a refusal.
+# What a control answers when it did not do it, so that another method may be tried: not enabled, not supported
+# (UIA's and .NET's), wrong state, bad argument, access denied, not implemented, no such interface, no default
+# action, call rejected, app busy with another call, call not possible from here.
+REFUSALS = frozenset({0x80040200, 0x80040204, 0x80131515, 0x80131509, 0x80070057, 0x80070005, 0x80004001,
+                      0x80004002, 0x80020003, 0x80010001, 0x8001010A, 0x8001010D})
+
+
+def _once(call: Callable[[], object]) -> None:
+    """Make the one call of a pattern that changes something. An error the control did not answer with itself (it
+    timed out, the connection broke, the control went away) leaves open whether it did it: NoAnswer."""
+    try:
+        call()
+    except COMError as e:
+        if e.hresult & 0xFFFFFFFF in REFUSALS:
+            raise
+        raise NoAnswer(f"the control gave no proper answer (error {e.hresult & 0xFFFFFFFF:#x})") from e
+
+
+def _read_after(read: Callable[[], object]):
+    """What the control shows after the call, or None: failing to read it is no failure of the call."""
+    try:
+        return read()
+    except COMError:
+        return None
+
+
 def invoke(el: Element) -> None:
-    _wrapper(el).iface_invoke.Invoke()
+    _once(_wrapper(el).iface_invoke.Invoke)
 
 
-def toggle(el: Element) -> str:
+def toggle(el: Element) -> str | None:
     iface = _wrapper(el).iface_toggle
-    iface.Toggle()
-    return str(iface.CurrentToggleState)
+    _once(iface.Toggle)
+    return _read_after(lambda: str(iface.CurrentToggleState))
 
 
 def select(el: Element) -> None:
-    _wrapper(el).iface_selection_item.Select()
+    _once(_wrapper(el).iface_selection_item.Select)
 
 
 def set_value(el: Element, value: str) -> None:
-    _wrapper(el).iface_value.SetValue(value)
+    iface = _wrapper(el).iface_value
+    _once(lambda: iface.SetValue(value))
 
 
-def set_range_value(el: Element, value: float) -> float:
+def set_range_value(el: Element, value: float) -> float | None:
     """Set a slider's or spinner's number through RangeValue and return what it reads back. A number
     outside its range raises ValueError naming the range."""
     rv = _wrapper(el).iface_range_value
     lo, hi = rv.CurrentMinimum, rv.CurrentMaximum
     if not lo <= value <= hi:
         raise ValueError(f"{value:g} is outside this control's range, {lo:g} to {hi:g}")
-    rv.SetValue(value)
-    return rv.CurrentValue
+    _once(lambda: rv.SetValue(value))
+    return _read_after(lambda: rv.CurrentValue)
 
 
 def focus(el: Element) -> None:

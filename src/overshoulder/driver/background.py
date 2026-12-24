@@ -5,6 +5,10 @@ edit-control messages, and hotkeys whose modifiers are set in the target thread'
 goes through SendInput, so the real cursor never moves and the person's foreground window keeps
 keyboard focus. `ForegroundGuard` puts the foreground back if an app grabs it anyway.
 
+A message that went out cannot be taken back, so a failure here says which of two things happened:
+BackgroundUnsupported when nothing reached the window, and another method may be tried, or NoAnswer when
+something did, and none may.
+
 The caller (the gateway) decides whether a target may be touched; this module only does it.
 """
 
@@ -21,14 +25,17 @@ from overshoulder.driver.input import last_input_tick
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
+_sending = ctypes.WinDLL("user32", use_last_error=True)
 
-WM_SETTEXT = 0x000C
+ANSWER_S = 10.0  # an app that takes longer than this to answer a message is busy
+WM_NULL, WM_SETTEXT = 0x0000, 0x000C
 WM_KEYDOWN, WM_KEYUP, WM_CHAR, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x0100, 0x0101, 0x0102, 0x0104, 0x0105
 WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK = 0x0200, 0x0201, 0x0202, 0x0203
 WM_RBUTTONDOWN, WM_RBUTTONUP = 0x0204, 0x0205
 EM_REPLACESEL, BM_CLICK = 0x00C2, 0x00F5
 MK_LBUTTON, MK_RBUTTON = 0x0001, 0x0002
-SMTO_ABORTIFHUNG = 0x0002
+SMTO_NORMAL = 0x0000
+ERROR_ACCESS_DENIED, ERROR_INVALID_WINDOW_HANDLE, ERROR_TIMEOUT = 5, 1400, 1460
 CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT = 0x0001, 0x0004
 GA_ROOT = 2
 GWL_STYLE = -16
@@ -37,8 +44,9 @@ VK_SHIFT, VK_CONTROL, VK_MENU = 0x10, 0x11, 0x12
 
 user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
 user32.PostMessageW.restype = wt.BOOL
-user32.SendMessageTimeoutW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, ctypes.c_void_p, wt.UINT, wt.UINT,
-                                       ctypes.POINTER(ctypes.c_size_t)]
+_sending.SendMessageTimeoutW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, ctypes.c_void_p, wt.UINT, wt.UINT,
+                                         ctypes.POINTER(ctypes.c_size_t)]
+_sending.SendNotifyMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
 user32.ScreenToClient.argtypes = [wt.HWND, ctypes.POINTER(wt.POINT)]
 user32.ChildWindowFromPointEx.argtypes = [wt.HWND, wt.POINT, wt.UINT]
 user32.ChildWindowFromPointEx.restype = wt.HWND
@@ -66,6 +74,28 @@ EDIT_CLASSES = ("edit", "richedit")
 class BackgroundUnsupported(RuntimeError):
     """This method cannot reach that window; the caller should try the next rung."""
     code = "background_unsupported"
+
+
+class NoAnswer(RuntimeError):
+    """Something reached the app and no answer says what became of it; nothing may send it again."""
+    code = "no_answer"
+
+
+def _ask(hwnd: int, msg: int, wparam: int = 0, data=None, timeout_s: float | None = None) -> int:
+    """Send a message and wait for the answer. Returns 0 or the Windows error."""
+    timeout_s = ANSWER_S if timeout_s is None else timeout_s
+    ctypes.set_last_error(0)
+    if _sending.SendMessageTimeoutW(hwnd, msg, wparam, data, SMTO_NORMAL, int(timeout_s * 1000),
+                                    ctypes.byref(ctypes.c_size_t())):
+        return 0
+    return ctypes.get_last_error() or ERROR_TIMEOUT
+
+
+def answers(top: int, timeout_s: float | None = None) -> bool:
+    """Whether the thread behind a top-level window takes messages now, and for a UWP app the one behind its
+    content too. A window that is gone, or that takes none from us, is not waited for."""
+    hwnds = [top, input_window(top)] if w.class_name(top) == "ApplicationFrameWindow" else [top]
+    return all(_ask(h, WM_NULL, timeout_s=timeout_s) != ERROR_TIMEOUT for h in hwnds)
 
 
 def root_of(hwnd: int) -> int:
@@ -178,9 +208,11 @@ def _client_lparam(hwnd: int, x: int, y: int) -> int:
     return ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
 
 
-def _post(hwnd: int, msg: int, wparam: int, lparam: int) -> None:
+def _post(hwnd: int, msg: int, wparam: int, lparam: int, begun: bool = False) -> None:
+    """begun: part of the action was posted before this."""
     if not user32.PostMessageW(hwnd, msg, wparam, lparam):
-        raise BackgroundUnsupported(f"PostMessage to {hwnd:#x} failed (window gone or blocked)")
+        why = f"PostMessage to {hwnd:#x} failed (window gone or blocked)"
+        raise NoAnswer(f"{why} after part of it was sent") if begun else BackgroundUnsupported(why)
 
 
 def post_click(top: int, x: int, y: int, button: str = "left", count: int = 1) -> int:
@@ -193,10 +225,10 @@ def post_click(top: int, x: int, y: int, button: str = "left", count: int = 1) -
         (WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON)
     _post(target, WM_MOUSEMOVE, 0, lp)
     _post(target, down, mk, lp)
-    _post(target, up, 0, lp)
+    _post(target, up, 0, lp, begun=True)
     if count == 2 and button == "left":
-        _post(target, WM_LBUTTONDBLCLK, MK_LBUTTON, lp)
-        _post(target, WM_LBUTTONUP, 0, lp)
+        _post(target, WM_LBUTTONDBLCLK, MK_LBUTTON, lp, begun=True)
+        _post(target, WM_LBUTTONUP, 0, lp, begun=True)
     return target
 
 
@@ -234,7 +266,7 @@ def post_drag(top: int, x0: int, y0: int, x1: int, y1: int, abort: Callable[[], 
             for x, y in drag_path(x0, y0, x1, y1, steps):
                 if abort:
                     abort()
-                _post(target, WM_MOUSEMOVE, MK_LBUTTON, _client_lparam(target, x, y))
+                _post(target, WM_MOUSEMOVE, MK_LBUTTON, _client_lparam(target, x, y), begun=True)
                 time.sleep(step_s)
             time.sleep(hold_s)  # the app takes the last moves, and a drop target sees the hover, before the release
             if abort:
@@ -248,7 +280,7 @@ def post_drag(top: int, x0: int, y0: int, x1: int, y1: int, abort: Callable[[], 
             time.sleep(0.2)  # let the app take the release while the state still matches it
             user32.SetKeyboardState((ctypes.c_ubyte * 256)(*saved))
         if not posted:
-            raise BackgroundUnsupported(f"the release could not be posted to {target:#x}; the drag may be held")
+            raise NoAnswer(f"the release could not be posted to {target:#x}; the drag may be held")
     finally:
         user32.AttachThreadInput(me, them, False)
     return target
@@ -260,22 +292,29 @@ def is_chromium(hwnd: int) -> bool:
 
 def post_text(hwnd: int, text: str, abort: Callable[[], object] | None = None, delay: float = 0.004) -> None:
     """Post WM_CHAR for each UTF-16 unit; newlines become Enter (\\r)."""
-    from overshoulder.driver.input import utf16_units
+    from overshoulder.driver.input import say_part_typed, utf16_units
+    begun = False
     for ch in text.replace("\r\n", "\n"):
         if abort is not None:
-            abort()
+            try:
+                abort()
+            except Exception as e:
+                if begun:
+                    say_part_typed(e)
+                raise
         for unit in ([0x0D] if ch == "\n" else utf16_units(ch)):
-            _post(hwnd, WM_CHAR, unit, 1)
+            _post(hwnd, WM_CHAR, unit, 1, begun)
+            begun = True
         if delay:
             time.sleep(delay)
 
 
 def _send_text(hwnd: int, msg: int, wparam: int, text: str) -> None:
-    buf = ctypes.create_unicode_buffer(text)
-    res = ctypes.c_size_t()
-    if not user32.SendMessageTimeoutW(hwnd, msg, wparam, ctypes.cast(buf, ctypes.c_void_p), SMTO_ABORTIFHUNG, 3000,
-                                      ctypes.byref(res)):
-        raise BackgroundUnsupported(f"window {hwnd:#x} did not answer")
+    err = _ask(hwnd, msg, wparam, ctypes.cast(ctypes.create_unicode_buffer(text), ctypes.c_void_p))
+    if err == ERROR_TIMEOUT:
+        raise NoAnswer(f"the app has not answered for {ANSWER_S:g} s")  # it may still take the text
+    if err:
+        raise BackgroundUnsupported(f"window {hwnd:#x} takes no message (error {err})")
 
 
 def replace_selection(hwnd: int, text: str) -> None:
@@ -292,10 +331,12 @@ def set_text(hwnd: int, text: str) -> None:
 
 
 def click_button(hwnd: int) -> None:
-    res = ctypes.c_size_t()
-    if w.class_name(hwnd) != "Button" or not user32.SendMessageTimeoutW(hwnd, BM_CLICK, 0, None, SMTO_ABORTIFHUNG,
-                                                                         3000, ctypes.byref(res)):
+    """BM_CLICK, without waiting for its end: a button that opens a dialog ends only when that is closed. The app
+    has taken the click once it answers the next message (answers)."""
+    if w.class_name(hwnd) != "Button":
         raise BackgroundUnsupported("not a Win32 button")
+    if not _sending.SendNotifyMessageW(hwnd, BM_CLICK, 0, 0):
+        raise BackgroundUnsupported(f"the button takes no message (error {ctypes.get_last_error()})")
 
 
 _MOD_VKS = {VK_SHIFT, VK_CONTROL, VK_MENU, 0x5B, 0x5C}
@@ -326,11 +367,13 @@ def post_hotkey(hwnd: int, combo: str) -> None:
         for m in mods:
             state[m] = 0x80
         user32.SetKeyboardState(state)
-        for k in keys:
-            _post(hwnd, WM_SYSKEYDOWN if alt else WM_KEYDOWN, k, 1 | (0x20000000 if alt else 0))
-            _post(hwnd, WM_SYSKEYUP if alt else WM_KEYUP, k, 0xC0000001 | (0x20000000 if alt else 0))
-        time.sleep(0.25)  # let the target read the state while it is set
-        user32.SetKeyboardState((ctypes.c_ubyte * 256)(*saved))
+        try:
+            for i, k in enumerate(keys):
+                _post(hwnd, WM_SYSKEYDOWN if alt else WM_KEYDOWN, k, 1 | (0x20000000 if alt else 0), begun=i > 0)
+                _post(hwnd, WM_SYSKEYUP if alt else WM_KEYUP, k, 0xC0000001 | (0x20000000 if alt else 0), begun=True)
+            time.sleep(0.25)  # let the target read the state while it is set
+        finally:
+            user32.SetKeyboardState((ctypes.c_ubyte * 256)(*saved))
     finally:
         user32.AttachThreadInput(me, them, False)
 

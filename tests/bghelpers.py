@@ -3,9 +3,12 @@ counter, and launching apps without activating them."""
 
 import ctypes
 import ctypes.wintypes as wt
+import json
 import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
@@ -162,3 +165,53 @@ def simulate_person(seconds: float):
     the person's input, because it is not ours; low-level hooks see it as injected."""
     import sys
     return subprocess.Popen([sys.executable, "-c", PERSON_SCRIPT, str(seconds)])
+
+
+class Win32App:
+    """One of the off-screen test apps in win32app.py, its window handles and what it said happened to it."""
+
+    def __init__(self, *args):
+        self.proc = subprocess.Popen([sys.executable, str(Path(__file__).with_name("win32app.py")), *map(str, args)],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                     creationflags=subprocess.CREATE_NO_WINDOW)
+        self.hwnd = json.loads(self.proc.stdout.readline())
+        self.said: list[str] = []
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self) -> None:
+        for line in self.proc.stdout:
+            self.said.append(line.strip())
+
+    @property
+    def pressed(self) -> list[str]:
+        return [x.removeprefix("pressed ") for x in list(self.said) if x.startswith("pressed ")]
+
+    def wait_pressed(self, n: int = 1, timeout: float = 5.0) -> list[str]:
+        end = time.monotonic() + timeout
+        while len(self.pressed) < n and time.monotonic() < end:
+            time.sleep(0.02)
+        time.sleep(0.1)  # a second press would follow at once
+        return self.pressed
+
+    def busy(self, seconds: float) -> None:
+        """Keep the app's window thread busy, as a long calculation would."""
+        self.proc.stdin.write(f"busy {seconds}\n")
+        self.proc.stdin.flush()
+        time.sleep(0.2)
+
+    def wait_idle(self) -> None:
+        """Wait until its window thread has handled everything it was sent."""
+        user32.SendMessageW(wt.HWND(self.hwnd["main"]), 0, 0, 0)
+        time.sleep(0.3)  # posted messages come after sent ones
+
+    def __enter__(self) -> "Win32App":
+        return self
+
+    def __exit__(self, exc_type, *exc) -> None:
+        front = user32.GetForegroundWindow() or 0
+        self.proc.stdin.close()
+        try:
+            self.proc.wait(6)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+        assert exc_type or front not in self.hwnd.values(), "the test app took the foreground"

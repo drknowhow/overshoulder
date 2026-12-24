@@ -95,6 +95,21 @@ class VerifyFailed(GatewayError):
     code = "verify_failed"
 
 
+class NoAnswer(GatewayError):
+    """The action was sent to the app once, and nothing says whether it took effect. No other method follows it,
+    and whoever asked has to look before asking again."""
+    code = "no_answer"
+
+
+class AppBusy(GatewayError):
+    """The app is not answering, so nothing was sent to it."""
+    code = "app_busy"
+
+    def __init__(self, waited_s: float):
+        super().__init__(f"the app is busy: it has not answered for {waited_s:g} s, so nothing was sent to it. Wait, "
+                         "then look again")
+
+
 class NeedsRealInput(GatewayError):
     """No background method reaches this, and the input mode or the method forbids the person's mouse
     and keyboard."""

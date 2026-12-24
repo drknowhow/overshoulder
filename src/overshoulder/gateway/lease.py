@@ -25,7 +25,7 @@ QUEUE_STALE_S = 30.0
 # The watchdog's pause while the person uses the PC. It holds back only actions that need their real
 # input, which may wait it out; background work goes on. Every other pause (panic, operator) stops all.
 HUMAN_PAUSE = "human input"
-PANIC_SUFFIX = "; an operator must resume"
+PANIC_SUFFIX = "; an operator must resume"  # how a panic's reason ends
 # What can hold agents, strongest first; the strongest is the one shown. "panic" ends with the person's Yes
 # to that panic, "config" with their answer about changed settings, "operator" with `overshoulder resume`,
 # "human" (HUMAN_PAUSE) when they stop using the PC.
