@@ -94,10 +94,12 @@ def _match_windows(cond: dict, allowed: list[str], hidden=frozenset()):
 
 def _elements(win_hwnd: int, cond: dict):
     from overshoulder.driver import uia
+    from overshoulder.driver import windows as w
     cache = uia.ElementCache()
     els = []
     for root in uia.roots_for_window(win_hwnd):
-        els += uia.walk(cache, root, max_nodes=3000)
+        if root == win_hwnd or w.pid_of(root) == w.pid_of(win_hwnd):  # another program's dialog may be a hidden one's
+            els += uia.walk(cache, root, max_nodes=3000)
     return uia.find(els, cond.get("name"), cond.get("name_re"), cond.get("control_type"), cond.get("auto_id"))
 
 

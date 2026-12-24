@@ -196,7 +196,7 @@ def test_a_list_view_drag_needs_real_input_and_gets_it_only_when_allowed(env, mo
 
 def test_a_drop_into_another_window_skips_the_background_rung(env, monkeypatch):  # noqa: F811
     calls, p = env
-    monkeypatch.setattr(A.Ladder, "top_at", lambda self, x, y: 0x10 if x < 100 else 0x40)
+    monkeypatch.setattr(A.w, "app_window_at", lambda main, x, y: 0x10 if x < 100 else 0x40)
     monkeypatch.setattr(A.bg, "post_drag", calls.hook("posted_drag"))
     monkeypatch.setattr(A.inp, "drag", calls.hook("real_drag"))
     with pytest.raises(A.NeedsRealInput):

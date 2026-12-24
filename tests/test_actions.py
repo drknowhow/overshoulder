@@ -60,8 +60,7 @@ def env(monkeypatch):
     calls = Calls()
     p = {"abort": lambda: None, "borrow": lambda: FakeBorrow(calls),
          "background_target": calls.hook("background_target"), "scope_focus": {"hwnd": 0x20, "type": "Document"}}
-    monkeypatch.setattr(A.uia, "roots_for_window", lambda h: [h])
-    monkeypatch.setattr(A.w, "frame_bounds", lambda h: Rect(0, 0, 1000, 1000))
+    monkeypatch.setattr(A.w, "app_window_at", lambda main, x, y: main)
     monkeypatch.setattr(A.bg, "deepest_child_at", lambda top, x, y: 0x30)
     monkeypatch.setattr(A.bg, "thread_focus", lambda top: 0x20)
     monkeypatch.setattr(A.bg, "input_window", lambda top: 0x20)

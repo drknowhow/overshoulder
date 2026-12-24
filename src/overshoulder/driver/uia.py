@@ -64,7 +64,7 @@ class ElementCache:
                 rid = ()
             if rid and rid in self._by_runtime:
                 el = self._by_ref[self._by_runtime[rid]]
-                el.info = info
+                el.info, el.root_hwnd = info, root_hwnd
                 return el
             if len(self._by_ref) >= self.limit:
                 self._by_ref.clear()
@@ -107,14 +107,16 @@ def describe(el: Element) -> dict:
 
 
 def roots_for_window(hwnd: int) -> list[int]:
-    """The scope window plus top-level dialogs/popups it owns, topmost first."""
-    owned = [x.hwnd for x in w.top_windows() if x.hwnd != hwnd and w.root_owner(x.hwnd) == hwnd]
-    return [*owned, hwnd]
+    """The dialogs and popups a window owns, topmost first, then the window itself. Each is walked by itself,
+    so every element is known by the window it is in."""
+    return [*(h for h, _ in w.owned_windows(hwnd)), hwnd]
 
 
 def walk(cache: ElementCache, root_hwnd: int, max_nodes: int = 400, max_depth: int = 25,
          only_named: bool = False) -> list[Element]:
-    """Breadth-first walk under a top-level window, skipping offscreen elements."""
+    """Breadth-first walk under a top-level window, skipping offscreen elements. UI Automation lists a
+    window's dialogs under it too; those are left out here (roots_for_window gives them as windows of their
+    own). A list opened by a combo box has no owner, so it stays with the window whose combo box it is."""
     root = UIAElementInfo(root_hwnd)
     out: list[Element] = [cache.put(root, root_hwnd, 0)]
     frontier = [(root, 0)]
@@ -130,6 +132,9 @@ def walk(cache: ElementCache, root_hwnd: int, max_nodes: int = 400, max_depth: i
             for k in kids:
                 try:
                     if k.element.CurrentIsOffscreen:
+                        continue
+                    native = k.element.CurrentNativeWindowHandle
+                    if native and w.is_owned_by(native, root_hwnd):
                         continue
                 except Exception:
                     continue
@@ -147,8 +152,8 @@ def walk(cache: ElementCache, root_hwnd: int, max_nodes: int = 400, max_depth: i
 
 def by_automation_id(cache: ElementCache, root_hwnd: int, auto_id: str) -> list[Element]:
     """Elements under a top-level window with this automation id, found by UI Automation's own FindAll
-    instead of a walk, which reads each element over COM. Offscreen ones are skipped, as walk skips them.
-    Their depth is not counted (1)."""
+    instead of a walk, which reads each element over COM. Offscreen ones and those in a dialog of the window
+    are skipped, as walk skips them. Their depth is not counted (1)."""
     from pywinauto.uia_defines import IUIA
     iuia = IUIA()
     cond = iuia.iuia.CreatePropertyCondition(iuia.UIA_dll.UIA_AutomationIdPropertyId, auto_id)
@@ -159,10 +164,26 @@ def by_automation_id(cache: ElementCache, root_hwnd: int, auto_id: str) -> list[
         try:
             if e.CurrentIsOffscreen:
                 continue
+            top = _top_window_of(iuia.iuia, e)
+            if not top or w.is_owned_by(top, root_hwnd):
+                continue
         except Exception:
             continue
         out.append(cache.put(UIAElementInfo(e), root_hwnd, 1))
     return out
+
+
+def _top_window_of(iuia, element) -> int:
+    """The top-level window a UI Automation element is in, by the nearest window handle at or above it; 0 when
+    there is none."""
+    e = element
+    for _ in range(64):
+        if not e:
+            return 0
+        if native := e.CurrentNativeWindowHandle:
+            return w.user32.GetAncestor(native, w.GA_ROOT) or native
+        e = iuia.RawViewWalker.GetParentElement(e)
+    return 0
 
 
 def find(elements: list[Element], name: str | None = None, name_re: str | None = None,
@@ -334,20 +355,23 @@ def any_password(root_hwnd: int, max_nodes: int = 3000) -> bool | None:
 
 
 def element_in_window_at(root_hwnd: int, x: int, y: int, max_nodes: int = 3000) -> dict | None:
-    """The smallest element of a window's own tree containing (x, y), even if the window is covered."""
-    best, best_area = None, None
+    """The smallest element of a window's own tree containing (x, y), even if the window is covered, by a
+    dialog of its own too: windows.app_window_at says which of an app's windows a click there is for. An
+    open combo box's list is in the tree but is a window by itself, which such a click does not reach."""
+    best = None
     try:
-        for root in roots_for_window(root_hwnd):
-            for el in walk(ElementCache(), root, max_nodes=max_nodes):
-                try:
-                    r = _rect(el.info)
-                except Exception:
-                    continue
-                if el.depth == 0 or not r.contains(x, y):
-                    continue
-                area = r.width * r.height
-                if best_area is None or area < best_area:
-                    best, best_area = el, area
+        under = []
+        for el in walk(ElementCache(), root_hwnd, max_nodes=max_nodes):
+            try:
+                r = _rect(el.info)
+            except Exception:
+                continue
+            if el.depth > 0 and r.contains(x, y):
+                under.append((r.width * r.height, len(under), el))
+        for _, _, el in sorted(under):
+            if _top_window_of(_iuia(), el.info.element) in (root_hwnd, 0):
+                best = el
+                break
     except Exception:
         return None
     if best is None:

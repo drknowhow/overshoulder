@@ -153,15 +153,11 @@ class Service:
         def perform(_t, p):
             scope = self._scope(lease_id)
             out: dict = {"scope": scope.describe(), "bounds": _rect_list(scope.bounds())}
-            if scope.kind == "window":
-                roots = uia.roots_for_window(scope.binding.hwnd)
-            else:
-                fg = w.foreground()
-                roots = [fg] if fg and scope.owns_window(fg) else []
+            if scope.kind != "window":
                 out["windows"] = [{"hwnd": x.hwnd, "title": x.title, "process": x.process}
                                   for x in w.top_windows() if scope.owns_window(x.hwnd)]
             elements = []
-            for root in roots:
+            for root in _roots(scope):
                 elements += uia.describe_all(uia.walk(self.cache, root, max_nodes=max_nodes,
                                                       only_named=only_named))
             out["elements"] = elements[:max_nodes]
@@ -196,10 +192,8 @@ class Service:
             if (name is not None or auto_id) and not name_re and scope.kind == "window":
                 if hits := self._anchored(lease_id, scope, name, control_type, auto_id):
                     return hits
-            roots = uia.roots_for_window(scope.binding.hwnd) if scope.kind == "window" else \
-                [h for h in [w.foreground()] if h and scope.owns_window(h)]
             hits = []
-            for root in roots:
+            for root in _roots(scope):
                 els = uia.walk(self.cache, root, max_nodes=max_nodes)
                 hits += uia.describe_all(uia.find(els, name, name_re, control_type, auto_id))
             if not hits and name and not (name_re or control_type or auto_id) and self._ocr_unavailable() is None:
@@ -247,7 +241,7 @@ class Service:
             if op == "export":
                 return self._export(scope, app)
             elements = []
-            for root in uia.roots_for_window(scope.binding.hwnd):
+            for root in _roots(scope):
                 view = learn.view_id(root == scope.binding.hwnd, w.class_name(root))
                 for el in uia.walk(self.cache, root, max_nodes=LOOK_NODES):
                     try:
@@ -485,8 +479,10 @@ class Service:
 
         def perform(t: Target | None, p: dict):
             scope = self._scope(lease_id)
-            before["img"] = self._pixels(scope, settled)
-            before["origin"] = scope.bounds()
+            before["scope"] = (self._pixels(scope, settled), scope.bounds())
+            dialog = scope.for_window(t.hwnd if t is not None else None)
+            if dialog is not scope:  # the target is in a dialog, which the window's own picture never shows
+                before["dialog"] = (dialog, self._pixels(dialog, settled), dialog.bounds())
             el = self.cache.get(ref) if ref else None
             ladder = Ladder(scope, p, method, order=self._order_for(lease_id, scope, action, t))
             if action == "invoke":
@@ -531,12 +527,20 @@ class Service:
                 return {"ok": not expect, "changed": True, "window_closed": True, **ran,
                         "note": "the action closed the scope's window; release_scope, or take a new scope",
                         **({"expect_failed": ["the scope's window closed"]} if expect else {})}
-            pixels = capture.changed_fraction(before["img"], after) if before["img"] and after else 0.0
-            verdict = {"ok": True, "changed": pixels > CHANGE_EPSILON, "pixels_changed": round(pixels, 5), **ran}
-            if before["img"] and after:
+            shots = [(before["scope"][0], after, before["scope"][1])]  # (before, after, where) per window
+            closed = False
+            if "dialog" in before:
+                dialog, img, where = before["dialog"]
+                closed = not w.is_shown(dialog.binding.hwnd)  # as its OK does
+                shots.insert(0, (img, None if closed else self._pixels(dialog, settled), where))
+            pixels = max((capture.changed_fraction(b, a) for b, a, _ in shots if b and a), default=0.0)
+            verdict = {"ok": True, "changed": closed or pixels > CHANGE_EPSILON, "pixels_changed": round(pixels, 5),
+                       **ran, **({"dialog_closed": True} if closed else {})}
+            was, now, origin = shots[0]
+            if was and now:
                 for key, tt in (("area", t), ("drop_area", p.get("to_target"))):
                     if tt is not None and tt.kind in AREA_KINDS:
-                        verdict[key] = _area_change(before["img"], after, before["origin"], tt)
+                        verdict[key] = _area_change(was, now, origin, tt)
             el_ref = None if locate.is_found_ref(ref) else ref  # a t- or v-ref has no element to read back
             if action == "drag" and el_ref and t is not None and t.rect is not None:
                 state = uia.element_state(self.cache.get(el_ref))
@@ -545,8 +549,7 @@ class Service:
                 readback = uia.read(self.cache.get(el_ref))
                 verdict["readback"] = {k: (v[:200] if isinstance(v, str) else v) for k, v in readback.items()}
             if expect:
-                verdict.update(self._check_expect(expect, ref, lease_id, verdict, before["img"], after,
-                                                  before["origin"]))
+                verdict.update(self._check_expect(expect, ref, lease_id, verdict, shots))
             return verdict
 
         return self.gw.run(token, lease_id, action, perform, target=target, params=params, verify=verify,
@@ -693,7 +696,7 @@ class Service:
         if len(known) != 1:
             return []
         aid, hits = dec(known[0].fields["aid"]), []
-        for root in uia.roots_for_window(scope.binding.hwnd):
+        for root in _roots(scope):
             try:
                 els = uia.by_automation_id(self.cache, root, aid)
             except Exception:  # an anchor never fails a find: the walk follows
@@ -748,50 +751,48 @@ class Service:
                 return black_out(img, bounds, hide)
         return black_out(capture.grab(bounds), bounds, hide)
 
-    def _check_expect(self, expect: dict, ref: str | None, lease_id: str, verdict: dict, before_img=None,
-                      after_img=None, origin: Rect | None = None) -> dict:
+    def _check_expect(self, expect: dict, ref: str | None, lease_id: str, verdict: dict, shots=()) -> dict:
+        """shots: (pixels before, pixels after, where they are on screen) of each window looked at."""
         problems = []
         if expect.get("changed") and not verdict["changed"]:
             problems.append("nothing visibly changed")
-        if expect.get("area_changed"):
+        if expect.get("area_changed") and not verdict.get("dialog_closed"):
             if "area" not in verdict:
                 problems.append("area_changed needs a text, vision or x/y target")
             elif not verdict["area"]["changed"]:
                 problems.append("nothing changed around the target")
         if (needle := expect.get("text_appears")) is not None:
-            problems += self._text_appears(str(needle), before_img, after_img, origin, verdict)
+            problems += self._text_appears(str(needle), shots, verdict)
         if (needle := expect.get("text_contains")) is not None:
             rb = verdict.get("readback") or {}
             hay = " ".join(str(rb.get(k, "")) for k in ("name", "value", "text"))
             if needle not in hay:
                 problems.append(f"{needle!r} not found in the element's text")
         if (want := expect.get("element")) is not None:
-            scope = self._scope(lease_id)
-            roots = uia.roots_for_window(scope.binding.hwnd) if scope.kind == "window" else \
-                [h for h in [w.foreground()] if h and scope.owns_window(h)]
-            els = [e for r in roots for e in uia.walk(self.cache, r, max_nodes=2000)]
+            els = [e for r in _roots(self._scope(lease_id)) for e in uia.walk(self.cache, r, max_nodes=2000)]
             if not uia.find(els, want.get("name"), want.get("name_re"), want.get("control_type"),
                             want.get("auto_id")):
                 problems.append(f"no element matching {want}")
         return {"ok": not problems, "expect_failed": problems} if problems else {"expect": "met"}
 
-    def _text_appears(self, needle: str, before, after, origin: Rect | None, verdict: dict) -> list[str]:
+    def _text_appears(self, needle: str, shots, verdict: dict) -> list[str]:
         """expect text_appears: OCR finds `needle` after the action somewhere it was not before."""
         if (why := self._ocr_unavailable()) is not None:
             return [f"text_appears can't be checked: {why}"]
-        if after is None or origin is None:
+        if not any(after for _, after, _ in shots):
             return ["text_appears can't be checked: the scope could not be captured after the action"]
-        now = ocr.find(ocr.scan(after), needle)
-        if not now:
-            return [f"{needle!r} is not on screen after the action"]
-        was = ocr.find(ocr.scan(before), needle) if before is not None else []
-        new = [h for h in now if not any(ocr.overlaps(h.box, b.box) for b in was)]
-        if not new:
-            return [f"{needle!r} was on screen already, in the same place, before the action"]
-        verdict["text_appeared"] = [{"text": h.text, "rect": _rect_list(Rect(
-            origin.left + h.box.left, origin.top + h.box.top, origin.left + h.box.right, origin.top + h.box.bottom))}
-            for h in new]
-        return []
+        there = False
+        for before, after, origin in shots:
+            now = ocr.find(ocr.scan(after), needle) if after is not None else []
+            was = ocr.find(ocr.scan(before), needle) if now and before is not None else []
+            if new := [h for h in now if not any(ocr.overlaps(h.box, b.box) for b in was)]:
+                verdict["text_appeared"] = [{"text": h.text, "rect": _rect_list(Rect(
+                    origin.left + h.box.left, origin.top + h.box.top, origin.left + h.box.right,
+                    origin.top + h.box.bottom))} for h in new]
+                return []
+            there = there or bool(now)
+        return [f"{needle!r} was on screen already, in the same place, before the action" if there
+                else f"{needle!r} is not on screen after the action"]
 
     def _pixels(self, scope, settled: bool):
         """The scope's pixels for a before/after comparison: _snap, or settled ones (locate.scope_pixels)."""
@@ -824,6 +825,13 @@ class Service:
 
 class _NoLease:
     id = None
+
+
+def _roots(scope) -> list[int]:
+    """The windows whose controls a scope shows: its window, or for a screen scope the foreground window, and
+    first the dialogs and popups that one owns, topmost first. Only those in scope."""
+    main = scope.binding.hwnd if scope.kind == "window" else w.foreground()
+    return [h for h in uia.roots_for_window(main) if scope.owns_window(h)] if main else []
 
 
 def _need(el, action: str):

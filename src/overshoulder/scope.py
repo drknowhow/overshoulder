@@ -130,9 +130,10 @@ class WindowScope:
 
     def owns_window(self, hwnd: int) -> bool:
         """The bound window itself, or a dialog/popup of the same app whose owner chain leads to it."""
-        if hwnd == self.binding.hwnd:
+        main = self.binding.hwnd
+        if hwnd == main:
             return True
-        return (w.root_owner(hwnd) == self.binding.hwnd
+        return ((w.root_owner(hwnd) == main or w.is_owned_by(hwnd, main))
                 and w.pid_of(hwnd) in (self.binding.pid, self.binding.owner_pid))
 
 

@@ -205,6 +205,15 @@ class NarrowedScope:
     def owns_window(self, hwnd: int) -> bool:
         return self.inner.owns_window(hwnd) and not self.denied_window(hwnd)
 
+    def for_window(self, hwnd: int | None) -> NarrowedScope:
+        """This window scope seen through one of its dialogs: that window's own pixels and controls, with the
+        same limits. The scope itself for its main window, and for a screen scope."""
+        binding = getattr(self.inner, "binding", None)
+        if not hwnd or binding is None or hwnd == binding.hwnd:
+            return self
+        return NarrowedScope(_Dialog(hwnd), self.source, self._window_processes, self._visible_windows,
+                             self._password_fields, self._window_roots)
+
     def describe(self) -> dict:
         d = self.inner.describe()
         hidden = self.limits.chosen.deny_processes
@@ -240,6 +249,28 @@ class NarrowedScope:
             else:
                 out.append(frame if frame is not None else w.frame_bounds(h))
         return out
+
+
+@dataclass(frozen=True)
+class _DialogBinding:
+    hwnd: int
+
+
+class _Dialog:
+    """One dialog of a window scope, as far as looking at it needs (NarrowedScope.for_window)."""
+    kind = "window"
+
+    def __init__(self, hwnd: int):
+        self.binding = _DialogBinding(hwnd)
+
+    def describe(self) -> dict:
+        return {"kind": "window", "hwnd": self.binding.hwnd}
+
+    def bounds(self) -> Rect:
+        return w.frame_bounds(self.binding.hwnd)
+
+    def owns_window(self, hwnd: int) -> bool:
+        return hwnd == self.binding.hwnd
 
 
 class CaptureRefused(GatewayError):

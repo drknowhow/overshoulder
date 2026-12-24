@@ -156,15 +156,15 @@ class Ladder:
         except Exception:
             return False
 
-    def top_at(self, x: int, y: int) -> int:
-        """The scope's top-level window (or owned dialog) under a point, ignoring what covers it."""
+    def window_of(self, target) -> int:
+        """The top-level window a click on the target goes to: the one the gateway judged it in, so neither a
+        dialog over it nor one that has just opened gets the click instead. A bare point the gateway bound to
+        no window (a screen scope's) goes to whatever is on top there."""
+        if target.hwnd:
+            return bg.root_of(target.hwnd) or target.hwnd
         binding = getattr(self.scope, "binding", None)
-        if binding is not None:
-            for h in uia.roots_for_window(binding.hwnd):
-                if w.frame_bounds(h).contains(x, y):
-                    return h
-            return binding.hwnd
-        return w.window_at(x, y)
+        x, y = target.point()
+        return w.app_window_at(binding.hwnd, x, y) if binding is not None else w.window_at(x, y)
 
     def focus_window(self, top: int) -> int:
         return bg.input_window(top)
@@ -237,7 +237,7 @@ class Ladder:
             return done
         x, y = target.point()
         if self.method != "input":
-            top = self.top_at(x, y)
+            top = self.window_of(target)
             child = bg.deepest_child_at(top, x, y)
             try:
                 self.p["background_target"](child)
@@ -272,8 +272,8 @@ class Ladder:
         x0, y0 = src.point()
         x1, y1 = dst.point()
         if self.method != "input":
-            top = self.top_at(x0, y0)
-            if self.top_at(x1, y1) != top:
+            top = self.window_of(src)
+            if self.window_of(dst) != top:
                 why = "the drop point is in another window"
                 self._attempt("posted_drag", False, why)
                 self._no_background_left(why)

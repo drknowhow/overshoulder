@@ -131,13 +131,16 @@ def _dialog_text(hwnd: int) -> str:
     parts += [w.title(h) for h in w._enum_children(hwnd) if w.class_name(h) == "Static"]
     if not any(p.strip() for p in parts[1:]):
         try:
-            cache = uia.ElementCache()
-            for root in uia.roots_for_window(hwnd):
-                parts += [e.info.name or "" for e in uia.walk(cache, root, max_nodes=300)
-                          if (e.info.control_type or "").lower() == "text"]
+            parts += [e.info.name or "" for e in uia.walk(uia.ElementCache(), hwnd, max_nodes=300)
+                      if (e.info.control_type or "").lower() == "text"]
         except Exception:
             pass
     return " ".join(p for p in parts if p and p.strip())
+
+
+# The windows inside a file dialog that show folders: the list of files, the frame around it (there before
+# the list is), and the folder tree of a Browse dialog.
+_FOLDER_VIEWS = frozenset({"SHELLDLL_DefView", "DUIViewWndClassName", "SHBrowseForFolder ShellNameSpace Control"})
 
 
 def _is_file_dialog(hwnd: int) -> bool:
@@ -145,7 +148,7 @@ def _is_file_dialog(hwnd: int) -> bool:
     folder and offers shell verbs (open, delete, rename, send to) on what it shows."""
     if not hwnd or w.class_name(hwnd) != "#32770":
         return False
-    return any(w.class_name(h) == "SHELLDLL_DefView" for h in w._enum_children(hwnd))
+    return any(w.class_name(h) in _FOLDER_VIEWS for h in w._enum_children(hwnd))
 
 
 def _label_at(scope, x: int, y: int) -> str:
@@ -247,6 +250,8 @@ class Checks:
     window_processes: Callable[[int], list[str]] = PROCESS_NAMES.of_window
     pid_process: Callable[[int], str] = PROCESS_NAMES.of_pid
     window_under: Callable[[int, int], int] = w.window_at
+    # Which window of an app, its own or a dialog of it, a click at a point is for, whatever covers the app.
+    app_window_at: Callable[[int, int, int], int] = w.app_window_at
 
     def __post_init__(self):
         if self.foreground_in_scope is None:
@@ -584,7 +589,7 @@ class Gateway:
                 named = to_target if to_target is not None else target  # a drag is judged by where it drops
                 name = named.name if named else ""
                 if named is not None and named.kind == "point":
-                    under = self.checks.element_in_scope_at(scope, *named.point())
+                    under = self.checks.element_in_scope_at(self._seen(scope, named), *named.point())
                     name = (under or {}).get("name", "")
                 reason = policy.approval_reason(action, name, params, focused_type=focused_type)
                 if reason is None and named is not None and named.kind in ("point", "vision") \
@@ -592,7 +597,7 @@ class Gateway:
                     # UI Automation names nothing consequential there, and a vision box may not be what it
                     # was described as; a drawn button's label shows what the click lands on.
                     try:
-                        label = self.checks.label_at(scope, *named.point())
+                        label = self.checks.label_at(self._seen(scope, named), *named.point())
                     except Exception:  # fail closed: a click that can't be checked is asked about
                         label, reason = "", f"{action} at {named.point()}, where the text could not be read"
                     if label:
@@ -601,8 +606,7 @@ class Gateway:
                         name = label
                 if reason is None and named is not None and policy.is_affirmative(name):
                     # An OK or Yes does whatever its dialog asked; judge it by that text.
-                    hwnd = named.hwnd or (self.checks.window_under(*named.point()) if named.kind != "element"
-                                          else 0)
+                    hwnd = named.hwnd or (self._point_window(scope, named) if named.kind != "element" else 0)
                     if hwnd:
                         hwnd = self.checks.root_of(hwnd) or hwnd
                     try:
@@ -697,21 +701,21 @@ class Gateway:
 
     def _file_dialogs(self, scope, lease, action: str, params: dict, targets: list[Target],
                       focus_info: dict | None) -> list[int]:
-        """File dialogs in a window scope that this action reaches and the person has not yet allowed for
-        this lease. Context menus in them are refused outright: they offer shell verbs on any file."""
+        """File dialogs in a window scope, or taken as one, that this action reaches and the person has not
+        yet allowed for this lease. Context menus in them are refused outright: they offer shell verbs on any
+        file."""
         if getattr(scope, "kind", "") != "window":  # a screen scope was approved as a whole
             return []
-        main = getattr(getattr(scope, "binding", None), "hwnd", None)
         hwnds = []
         for t in targets:
-            h = t.hwnd or (self.checks.window_under(*t.point()) if t.kind != "element" else 0)
+            h = t.hwnd or (self._point_window(scope, t) if t.kind != "element" else 0)
             hwnds.append(h)
         if action in KEYBOARD_ACTIONS and focus_info:
             hwnds.append(focus_info.get("hwnd") or 0)
         found = []
         for h in hwnds:
             h = (self.checks.root_of(h) or h) if h else 0
-            if not h or h == main or h in found:
+            if not h or h in found:
                 continue
             try:
                 is_dialog = self.checks.file_dialog(h)
@@ -728,13 +732,21 @@ class Gateway:
         return [h for h in found if h not in seen]
 
     def _point_window(self, scope, target: Target) -> int:
-        """The window an action at a point goes to. In a window scope that is the scope's own window,
-        whatever covers it on screen: background actions are sent to it, and real input brings it
-        forward and then checks the point (_allow_real_input). In a screen scope it is the window on top."""
+        """The window an action at a point goes to. In a window scope that is the scope's own window, or its
+        dialog there, whatever covers it on screen: background actions are sent to it, and real input brings
+        it forward and then checks the point (_allow_real_input). In a screen scope it is the window on top."""
         binding = getattr(scope, "binding", None)
         if binding is not None:
-            return binding.hwnd
+            return self.checks.app_window_at(binding.hwnd, *target.point())
         return self.checks.window_under(*target.point()) or 0
+
+    @staticmethod
+    def _seen(scope, target: Target):
+        """The scope as the window this (bound) target is in shows it. A window's picture never shows the
+        dialog over it, so what is read for a target in a dialog is read from the dialog, and what is read
+        for one behind it from the window behind."""
+        for_window = getattr(scope, "for_window", None)
+        return for_window(target.hwnd) if for_window is not None else scope
 
     def _check_target_processes(self, lim: LeaseLimits, scope, target: Target) -> None:
         """deny_processes, before binding, so the refusal names the limit rather than the scope."""
@@ -775,21 +787,19 @@ class Gateway:
         """{"picture": PNG} of the first target an approval is about, outlined, which the box on the desk
         shows (the phone gets it only if the person shares screenshots), so the person judges the control
         by how it looks and not only by the name the app gives it. {} if it can't be taken."""
-        rect = None
         for t in shown:
             if t.rect is not None and not t.rect.empty:
                 rect = t.rect
             elif t.kind == "point":
                 x, y = t.point()
                 rect = Rect(x - POINT_BOX, y - POINT_BOX, x + POINT_BOX, y + POINT_BOX)
-            if rect is not None:
-                break
-        if rect is None:
-            return {}
-        try:
-            return {"picture": self.checks.picture(scope, rect)}
-        except Exception:  # the question still goes out, in words
-            return {}
+            else:
+                continue
+            try:
+                return {"picture": self.checks.picture(self._seen(scope, t), rect)}
+            except Exception:  # the question still goes out, in words
+                return {}
+        return {}
 
     def _check_background(self, lease_id: str, client: str, scope) -> None:
         """Stop check between steps of background work. A panic, revoke or operator pause stops it. The
@@ -810,11 +820,12 @@ class Gateway:
             fresh = self._bind(scope, t, action)
             f = {**fresh.describe(), "pid": fresh.pid, "hwnd": fresh.hwnd, "password": fresh.is_password}
             if fresh.kind in ("point", "text", "vision"):
-                f["under"] = (self.checks.element_in_scope_at(scope, *fresh.point()) or {}).get("name", "")
+                seen = self._seen(scope, fresh)
+                f["under"] = (self.checks.element_in_scope_at(seen, *fresh.point()) or {}).get("name", "")
                 if read_label and action in policy.POINTED_ACTIONS \
                         and getattr(self.settings_source(), "ocr_enabled", True):
                     try:
-                        f["label"] = self.checks.label_at(scope, *fresh.point())
+                        f["label"] = self.checks.label_at(seen, *fresh.point())
                     except Exception:  # unreadable both times compares equal; once is a change
                         f["label"] = None
             out[key] = f
@@ -953,7 +964,8 @@ class Gateway:
     def _allow_real_input(self, scope, action: str, target: Target | None,
                           to_target: Target | None = None) -> int | None:
         """Checks before the person's real mouse/keyboard is used. Returns the in-scope foreground for keys.
-        A drag's drop point is checked like its start: the window really under it must be in scope."""
+        A drag's drop point is checked like its start: the window really under it must be in scope, and the
+        one the target was judged in, not a dialog or another app that covers it."""
         fg = None
         if action in KEYBOARD_ACTIONS:
             fg = self.checks.foreground_in_scope(scope)
@@ -966,6 +978,9 @@ class Gateway:
         for t in (target, to_target):
             if action in MOUSE_ACTIONS and t is not None:
                 hit = self.checks.window_at_point(scope, *t.point())
+                if t.hwnd and hit != (self.checks.root_of(t.hwnd) or t.hwnd):
+                    raise TargetStale(f"another window ({hit:#x}) covers the target, so a real click would land "
+                                      "on that one; observe again, and deal with it first")
                 self._require_unprotected(hit)
                 self.checks.not_elevated(self.checks.pid_of(hit))
         return fg
@@ -1003,6 +1018,11 @@ class Gateway:
             if target.rect and fresh.rect and fresh.rect != target.rect:
                 raise TargetStale(f"target moved from {target.rect} to {fresh.rect}; observe again")
             target = replace(fresh, revalidate=target.revalidate)
+        binding = getattr(scope, "binding", None)
+        if target.kind == "point" and binding is not None:
+            # From here on the point means this window: it is the one judged, shown and clicked, and a dialog
+            # that opens over the point after an approval counts as a change.
+            target = replace(target, hwnd=self._point_window(scope, target))
         if target.hwnd and not scope.owns_window(target.hwnd):
             raise sc.OutOfScope(f"target window {target.hwnd:#x} is not in scope")
         self._require_unprotected_target(target)
@@ -1015,13 +1035,10 @@ class Gateway:
                 raise sc.OutOfScope("element has no area and no window to check against the scope")
             return target
         x, y = target.point()
-        binding = getattr(scope, "binding", None)
-        if target.hwnd and binding is not None and target.hwnd != binding.hwnd:
-            # An owned dialog may sit outside its parent's frame; check against the dialog itself.
-            if not w.frame_bounds(target.hwnd).contains(x, y):
-                raise sc.OutOfScope(f"point ({x}, {y}) is outside dialog {target.hwnd:#x}")
-        else:
-            sc.require_point(scope, x, y)
+        if target.hwnd and binding is not None and target.hwnd != binding.hwnd \
+                and w.frame_bounds(target.hwnd).contains(x, y):
+            return target  # a dialog may sit outside the frame of the window that owns it
+        sc.require_point(scope, x, y)  # also a list that hangs out of the dialog it was opened in
         return target
 
 

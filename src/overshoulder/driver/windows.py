@@ -15,12 +15,15 @@ DWMWA_EXTENDED_FRAME_BOUNDS = 9
 DWMWA_CLOAKED = 14
 GA_ROOTOWNER = 3
 GW_OWNER = 4
+GWL_EXSTYLE = -20
+CLICK_THROUGH = 0x80000 | 0x20  # WS_EX_LAYERED with WS_EX_TRANSPARENT: the mouse goes to what is under it
 
 user32.GetForegroundWindow.restype = wt.HWND
 user32.GetAncestor.restype = wt.HWND
 user32.GetAncestor.argtypes = [wt.HWND, wt.UINT]
 user32.GetWindow.restype = wt.HWND
 user32.GetWindow.argtypes = [wt.HWND, wt.UINT]
+user32.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
 user32.IsWindow.argtypes = [wt.HWND]
 user32.IsWindowVisible.argtypes = [wt.HWND]
 user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
@@ -75,6 +78,11 @@ def is_window(hwnd: int) -> bool:
     return bool(user32.IsWindow(hwnd))
 
 
+def is_shown(hwnd: int) -> bool:
+    """The window exists and is shown (it may still be covered, minimized or off screen)."""
+    return bool(user32.IsWindow(hwnd) and user32.IsWindowVisible(hwnd))
+
+
 def pid_of(hwnd: int) -> int:
     pid = wt.DWORD()
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
@@ -117,6 +125,17 @@ def is_cloaked(hwnd: int) -> bool:
 
 def root_owner(hwnd: int) -> int:
     return user32.GetAncestor(hwnd, GA_ROOTOWNER) or 0
+
+
+def is_owned_by(hwnd: int, owner: int) -> bool:
+    """Whether hwnd is a dialog or popup of owner: its own owner, or that one's, and so on, is owner. A child
+    window (a control) has no owner, and neither has the list a combo box opens."""
+    h = hwnd
+    for _ in range(32):
+        h = user32.GetWindow(h, GW_OWNER) or 0
+        if not h or h == owner:
+            return bool(h)
+    return False
 
 
 def foreground() -> int:
@@ -210,6 +229,33 @@ def visible_windows() -> list[tuple[int, Rect]]:
 
     user32.EnumWindows(_cb, 0)
     return out
+
+
+def owned_windows(hwnd: int) -> list[tuple[int, Rect]]:
+    """The visible dialogs and popups a window owns, directly or through another, with their frames,
+    topmost first."""
+    out: list[tuple[int, Rect]] = []
+
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def _cb(h, _lp):
+        if user32.IsWindowVisible(h) and is_owned_by(h, hwnd) and not is_cloaked(h):
+            r = frame_bounds(h)
+            if not r.empty:
+                out.append((h, r))
+        return True
+
+    user32.EnumWindows(_cb, 0)
+    return out
+
+
+def app_window_at(hwnd: int, x: int, y: int) -> int:
+    """The window of an app that a click at (x, y) is for, whatever covers the app: the topmost dialog or
+    popup of its window `hwnd` there, or `hwnd` itself. Tooltips and click-through windows are passed over."""
+    for h, r in owned_windows(hwnd):
+        if r.contains(x, y) and class_name(h) != "tooltips_class32" \
+                and user32.GetWindowLongW(h, GWL_EXSTYLE) & CLICK_THROUGH != CLICK_THROUGH:
+            return h
+    return hwnd
 
 
 GA_ROOT = 2
