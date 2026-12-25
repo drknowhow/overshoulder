@@ -524,7 +524,7 @@ class Service:
             elif action == "set_value":
                 out = ladder.set_value(_need(el, action), value or "")
             elif action == "focus":
-                out = ladder.pattern("uia_focus", lambda: uia.give_focus(_need(el, action)), el)
+                out = ladder.give_focus(_need(el, action))
             elif action == "activate":
                 if scope.kind != "window":
                     raise ValueError("activate needs a window scope")

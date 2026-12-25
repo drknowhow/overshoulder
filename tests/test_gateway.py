@@ -215,6 +215,123 @@ def test_action_does_not_wait_out_a_panic(gw):
     assert _t.monotonic() - t0 < 1
 
 
+def test_an_app_keeps_its_own_focus_until_the_lease_ends(gw):
+    """A list that opens while an agent types closes without it."""
+    g, token, lease_id, _ = gw
+    left = threading.Event()
+    g.checks.leave_focus = lambda hwnd, wanted: hwnd == 0x10 and not wanted() and left.set()
+    g.checks.own_focus = lambda hwnd, wanted: wanted()
+    kept = {}
+
+    def take(t, p):
+        kept["take"] = p["take_focus"]
+        return {"background": p["take_focus"](0x10)}
+
+    g.run(token, lease_id, "type", take, params={"text": "a"})
+    g.run(token, lease_id, "observe", lambda t, p: {}, read_only=True)
+    assert not left.wait(0.1)
+    g.release(token, lease_id)
+    assert left.wait(5)
+    g.checks.own_focus = lambda hwnd, wanted: pytest.fail("the lease has ended")
+    with pytest.raises(E.LeaseInvalid):
+        kept["take"](0x10)
+
+
+def test_a_focus_that_an_app_gets_as_the_lease_ends_is_taken_back_and_the_next_agent_keeps_its_own(gw):
+    g, token, lease_id, _ = gw
+    order, inside, go_on = [], threading.Event(), threading.Event()
+    late = []  # what a busy app does only when nobody waits for it any more
+
+    def slow(hwnd, wanted):
+        late.append(wanted)
+        if not order:
+            inside.set()
+            assert go_on.wait(5)
+        order.append("taken")
+        return True
+
+    def leave(hwnd, wanted):
+        late.append(wanted)
+        order.append("left")
+
+    g.checks.own_focus, g.checks.leave_focus = slow, leave
+
+    def step(lease):
+        g.run(token, lease, "type", lambda t, p: {"background": p["take_focus"](0x10)}, params={"text": "a"})
+
+    first = threading.Thread(target=lambda: step(lease_id), daemon=True)
+    first.start()
+    assert inside.wait(5)
+    g.release(token, lease_id)
+    second = g.acquire(token, "window:16")["lease_id"]
+    go_on.set()
+    first.join(5)
+    end = time.monotonic() + 5
+    while "left" not in order and time.monotonic() < end:
+        time.sleep(0.01)
+    assert not any(wanted() for wanted in late)
+    step(second)
+    assert order == ["taken", "left", "taken"] and all(wanted() for wanted in late)
+
+
+def test_the_persons_input_is_for_a_step_that_was_tried_without_it_and_looked_at(gw):
+    """In December agents chose it for 166 of 213 steps."""
+    g, token, lease_id, _ = gw
+
+    def step(action="click", at=(5, 5), raises=None, background=True, **params):
+        """Whether an agent would get the person's input for this step now. Then the step is done."""
+        got = []
+
+        def perform(t, p):
+            got.append(p["tried"])
+            if raises:
+                raise raises
+            return {"background": background}
+
+        with pytest.raises(type(raises)) if raises else contextlib.nullcontext():
+            g.run(token, lease_id, action, perform, target=Target("point", x=at[0], y=at[1]) if at else None,
+                  params=params)
+        return got[0]
+
+    def look(action="observe"):
+        g.run(token, lease_id, action, lambda t, p: {}, read_only=True)
+
+    assert not step() and not step()  # done directly, twice, but nobody has looked
+    look("profile")  # says nothing about the window
+    assert not step()
+    look()
+    assert step(at=(8, 9)) and not step(at=(40, 5)) and not step("double_click")
+    look()
+    assert step("double_click") and step(at=(40, 5))
+    assert not step(at=(40, 5))  # once more takes another look, also after a step with their input
+    look()
+    assert step(at=(40, 5), background=False)
+    look()
+    assert not step(at=(40, 5))  # done with their input, it is tried without it again first
+
+    assert not step(at=(70, 70), raises=E.NeedsRealInput("nothing was sent"))
+    look()
+    assert not step(at=(70, 70), raises=E.NoAnswer("sent, and nothing shows"))
+    look()
+    assert step(at=(70, 70), background=False)
+
+    assert not step("hotkey", at=None, combo="ctrl+b")
+    look("screenshot")
+    assert step("hotkey", at=None, combo="ctrl+b") and not step("hotkey", at=None, combo="ctrl+i")
+
+    assert not step("type", text="one")
+    look("read_value")
+    assert step("type", text="two") and not step("type", at=(40, 40), text="two")
+    assert not step("type", at=None, text="two")  # the field with the focus may be any
+    look()
+    assert step("type", at=None, text="three") and not step("type", at=(90, 90), text="three")
+    look()
+    g.checks.scope_focus = lambda s: {**DOC_FOCUS, "name": "another field"}
+    assert not step("type", at=None, text="four")
+
+    assert not any("tried" in row["params"] for row in rows(g) if row["event"] == "action")
+
+
 def test_human_pause_that_outlasts_the_wait_is_reported(gw):
     g, token, lease_id, _ = gw
     g.human_wait_s = 0.3
@@ -785,9 +902,11 @@ def test_borrow_mode_uses_real_input_only_after_the_person_has_been_idle(tmp_pat
     g, token, lease_id, path = _mode_gateway(tmp_path, idle_s=2.0)
     g.human_wait_s = 0.3
     _save_from_page(path, input_mode="borrow", borrow_idle_s="5")
-    with pytest.raises(E.PersonActive):
-        g.run(token, lease_id, "hotkey", lambda t, p: real(p), params={"combo": "ctrl+b"})
-    g.checks.person_idle_s = lambda: 6.0
+    for idle in (2.0, 14.0):  # less than 15 seconds is never enough
+        g.checks.person_idle_s = lambda idle=idle: idle
+        with pytest.raises(E.PersonActive):
+            g.run(token, lease_id, "hotkey", lambda t, p: real(p), params={"combo": "ctrl+b"})
+    g.checks.person_idle_s = lambda: 15.0
     assert g.run(token, lease_id, "hotkey", lambda t, p: real(p), params={"combo": "ctrl+b"})["ok"]
 
 

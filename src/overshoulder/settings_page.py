@@ -136,12 +136,12 @@ PAGE = """<!doctype html>
 <input type="hidden" name="form_token" value="{form_token}">
 <section>
   <h2>Your mouse and keyboard</h2>
-  <p class="hint">Agents work on their window in the background first, so your cursor stays put and the app
-  you are using keeps the keyboard. Some apps only respond to a real mouse or keyboard. Choose when an
-  agent may use yours for those.</p>
+  <p class="hint">Agents work on their window in the background, so your cursor stays put and the app you
+  are using keeps the keyboard. A few steps, such as some drags, need a real mouse or keyboard. Choose when
+  an agent may use yours for those.</p>
   {input_modes}
-  <div class="field"><label for="idle">Idle time before borrowing (seconds)</label>
-    <input id="idle" type="number" name="borrow_idle_s" min="1" max="120" value="{borrow_idle_s}"></div>
+  <div class="field"><label for="idle">Idle time before borrowing (seconds, at least {min_idle_s})</label>
+    <input id="idle" type="number" name="borrow_idle_s" min="{min_idle_s}" max="120" value="{borrow_idle_s}"></div>
 </section>
 <section>
   <h2>Finding controls</h2>
@@ -440,6 +440,7 @@ def render_page(s: st.Settings, form_token: str, clients: list[str], logs: str, 
         form_token=html.escape(form_token),
         input_modes=modes,
         borrow_idle_s=s.borrow_idle_s,
+        min_idle_s=st.MIN_BORROW_IDLE_S,
         ocr_enabled="checked" if s.ocr_enabled else "",
         vision_modes=vision_modes,
         vision_local_model=html.escape(s.vision_local_model),
@@ -490,7 +491,7 @@ def settings_from_form(form, current: st.Settings | None = None) -> st.Settings:
         beep_on_detect=form.get("beep_on_detect") == "on",
         wait_processes=[p for p in str(form.get("wait_processes", "")).replace(";", ",").split(",")],
         input_mode=str(form.get("input_mode", st.DEFAULT_INPUT_MODE)),
-        borrow_idle_s=num("borrow_idle_s", 5),
+        borrow_idle_s=num("borrow_idle_s", st.MIN_BORROW_IDLE_S),
         ocr_enabled=form.get("ocr_enabled") == "on",
         vision_mode=str(form.get("vision_mode", current.vision_mode)),
         vision_local_url=str(form.get("vision_local_url", current.vision_local_url)),

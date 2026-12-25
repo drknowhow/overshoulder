@@ -1115,7 +1115,8 @@ def test_what_they_type_counts_before_it_arrives_and_what_opens_a_window_only_af
     desk.key(A)
     desk.last += 80
     down = watch.key_tick
-    desk.watch._key(UP, ctypes.addressof(person.KBDLLHOOKSTRUCT(A, 0, 0, desk.last, 0)))
+    up = person.KBDLLHOOKSTRUCT(A, 0, 0, desk.last, 0)
+    desk.watch._key(UP, ctypes.addressof(up))
     assert watch.key_tick == desk.last > down
 
 

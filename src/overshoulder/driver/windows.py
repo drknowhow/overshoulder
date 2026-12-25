@@ -11,6 +11,8 @@ kernel32 = ctypes.windll.kernel32
 dwmapi = ctypes.windll.dwmapi
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+SYNCHRONIZE = 0x00100000
+ERROR_INVALID_PARAMETER = 87  # OpenProcess: there is no such process
 DWMWA_EXTENDED_FRAME_BOUNDS = 9
 DWMWA_CLOAKED = 14
 GA_PARENT, GA_ROOTOWNER = 1, 3
@@ -37,6 +39,7 @@ user32.GetWindowTextLengthW.argtypes = [wt.HWND]
 kernel32.OpenProcess.restype = wt.HANDLE
 kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
 kernel32.CloseHandle.argtypes = [wt.HANDLE]
+kernel32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
 kernel32.GetProcessTimes.argtypes = [wt.HANDLE] + [ctypes.c_void_p] * 4
 kernel32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
 dwmapi.DwmGetWindowAttribute.argtypes = [wt.HWND, wt.DWORD, ctypes.c_void_p, wt.DWORD]
@@ -174,6 +177,17 @@ def foreground() -> int:
 
 class _FILETIME(ctypes.Structure):
     _fields_ = [("lo", wt.DWORD), ("hi", wt.DWORD)]
+
+
+def is_running(pid: int) -> bool:
+    """Whether a process has not ended yet. True if that can't be told."""
+    h = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
+    if not h:
+        return ctypes.GetLastError() != ERROR_INVALID_PARAMETER
+    try:
+        return kernel32.WaitForSingleObject(h, 0) != 0
+    finally:
+        kernel32.CloseHandle(h)
 
 
 def process_identity(pid: int) -> tuple[int, str] | None:

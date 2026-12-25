@@ -26,10 +26,27 @@ from overshoulder.driver.windows import Rect
 try:  # pywinauto is Windows-only; import lazily-safe for type checkers on other platforms
     from _ctypes import COMError  # not from comtypes: imported before pywinauto, it would set COM to STA
 
-    from pywinauto.uia_defines import NoPatternInterfaceError
+    from pywinauto.uia_defines import IUIA, NoPatternInterfaceError, get_elem_interface
     from pywinauto.uia_element_info import UIAElementInfo
 except ImportError:  # pragma: no cover
     COMError, NoPatternInterfaceError, UIAElementInfo = OSError, OSError, None
+
+
+def _stay_behind() -> None:
+    """Before it presses, sets or chooses a control, UI Automation gives it the focus, and brings its app in front of
+    the person's window for that (measured on Chrome, Edge, VS Code and WPF). It leaves that out if it is told to, which
+    only its client from Windows 8 on can be."""
+    import comtypes
+
+    ours, module = IUIA(), IUIA().ui_automation_client
+    ours.iuia = comtypes.CoCreateInstance(module.CUIAutomation8._reg_clsid_, interface=module.IUIAutomation2,
+                                          clsctx=comtypes.CLSCTX_INPROC_SERVER)
+    ours.iuia.AutoSetFocus = False
+    ours.root, ours.get_focused_element = ours.iuia.GetRootElement(), ours.iuia.GetFocusedElement
+
+
+if UIAElementInfo is not None:
+    _stay_behind()
 
 
 def _rect(info) -> Rect:
@@ -475,7 +492,7 @@ def _press(el: Element, call: Callable[[], object]) -> None:
     _once(el, call, REFUSALS - RAN_AND_FAILED)
 
 
-OBJID_CLIENT, DODEFAULTACTION = 0xFFFFFFFC, -5018
+OBJID_CLIENT, DODEFAULTACTION, SELFLAG_TAKEFOCUS = 0xFFFFFFFC, -5018, 1
 # What WinForms draws itself; its other classes are built on those of Windows.
 WINFORMS = ("WindowsForms10.Window.", "WindowsForms10.STATIC.")
 
@@ -558,22 +575,61 @@ def control_window(el) -> int:
 
 
 def give_focus(el: Element) -> None:
-    """Give an element the focus for keys that are sent to it. A control that is a window gets it inside its app, which
-    stays where it is, and keeps it. For any other, UI Automation brings the app in front, and the app has lost the
-    focus again as soon as the person's window is back there."""
+    """Give an element the focus for keys that are sent to it, inside its app, which stays where it is. UI Automation's
+    own call would bring the app in front, and the app would lose the focus again as soon as the person's window is back
+    there."""
     own = control_window(el)
     try:
         if own and el.info.element.CurrentIsKeyboardFocusable and bg.give_focus(own, el.info.control_type or ""):
             return
     except bg.BackgroundUnsupported:
         pass  # nobody may join its thread
-    focus(el)
+    if not _focus_quietly(el):
+        focus(el)
+
+
+def _focus_quietly(el: Element) -> bool:
+    """Through the older accessibility interface, whose call moves the focus and nothing else. False if the element
+    doesn't say that it has it then."""
+    try:
+        accessible = get_elem_interface(el.info.element, "LegacyIAccessible")
+        _call(el, lambda: accessible.Select(SELFLAG_TAKEFOCUS))
+    except (NoPatternInterfaceError, COMError):
+        return False
+    end = time.monotonic() + 0.3
+    while not (has := has_focus(el)) and time.monotonic() < end:  # a browser passes it on to the page
+        time.sleep(0.02)
+    return has
 
 
 def has_focus(el: Element) -> bool:
     """Whether an element says that it has the keyboard focus. In a window behind others many never do."""
     try:
         return bool(el.info.element.CurrentHasKeyboardFocus)
+    except Exception:
+        return False
+
+
+def focus_elsewhere(el: Element) -> bool:
+    """Whether the keyboard focus is certainly in another control, for a window in front. One that holds this one, or
+    that it holds, says nothing: a box passes the focus on, and some apps name their window only."""
+    if has_focus(el):
+        return False
+    try:
+        iuia, this = _iuia(), el.info.element
+        now = iuia.GetFocusedElement()
+        up = iuia.RawViewWalker.GetParentElement
+
+        def within(e, other) -> bool:
+            for _ in range(60):
+                if not e:
+                    return False
+                if iuia.CompareElements(e, other):
+                    return True
+                e = up(e)
+            return True  # too deep to tell
+
+        return bool(now) and not within(now, this) and not within(this, now)
     except Exception:
         return False
 

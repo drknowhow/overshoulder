@@ -6,25 +6,28 @@ CI runs this file on every change. At a desk it takes the mouse and keyboard for
 import contextlib
 import ctypes
 import json
-import os.path
+import os
 import subprocess
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from types import SimpleNamespace
 
 import pytest
 
 pytestmark = [pytest.mark.desktop,
               pytest.mark.skipif(sys.platform != "win32", reason="Windows-only driver")]
 
-from bghelpers import Hands, NetApp, Win32App, cursor, live_service  # noqa: E402
+from bghelpers import Hands, NetApp, Win32App, WpfApp, cursor, live_service  # noqa: E402
 
 from overshoulder import approvals, phone  # noqa: E402
 from overshoulder import settings as st  # noqa: E402
 from overshoulder.driver import background as bg  # noqa: E402
 from overshoulder.driver import input as inp  # noqa: E402
+from overshoulder.driver import uia  # noqa: E402
 from overshoulder.driver import windows as w  # noqa: E402
+from overshoulder.gateway import policy  # noqa: E402
 from overshoulder.gateway.errors import GatewayError  # noqa: E402
 
 LETTER = "the quick brown fox jumps over the lazy dog and types on without looking up " * 3
@@ -72,6 +75,14 @@ class Desk:
             kw["ref"] = self.svc.find(self.token, self.lease, name=name, control_type="Button")[0]["ref"]
         return self.svc.act(self.token, self.lease, action, **kw)
 
+    def borrow(self, action, **kw):
+        """A step with the person's own mouse or keyboard, as if the agent had tried it without them and then looked."""
+        self.svc.gw.leases.active().meta["steps"] = [SimpleNamespace(looked=True, again=lambda step: True)]
+        return self.act(action, method="input", **kw)
+
+    def read(self, name):
+        return self.svc.read(self.token, self.lease, self.ref(name)).get("value")
+
     def assert_all_arrived(self, text=LETTER, but_one=False):
         """but_one: except one key that Windows was delivering at the very moment the app came in front."""
         time.sleep(0.3)
@@ -114,6 +125,89 @@ def test_text_for_a_field_of_a_net_app_arrives_there_while_they_type(desk, tmp_p
         desk.hands.done()
         [field] = [h for h in w._enum_children(net.hwnd["main"]) if ".edit." in w.class_name(h).lower()]
         assert (bg.text_in(field), net.pressed) == ("fifty " * 3, [])
+        desk.assert_all_arrived()
+
+
+PAGE = """<!doctype html><meta charset=utf-8><title>Overshoulder page</title>
+<p><input aria-label=Subject> <input aria-label=Active>
+<p><textarea aria-label=Message></textarea>
+<p><input aria-label=City> <span hidden><button>Berlin</button></span>
+<script>
+const by = name => document.querySelector(`[aria-label=${name}]`), list = document.querySelector('span')
+by('City').oninput = () => { list.hidden = false }
+by('City').onblur = () => { list.hidden = true }
+list.onclick = () => { by('City').value = 'Berlin' }
+setInterval(() => { by('Active').value = document.hasFocus() }, 100)
+</script>"""
+
+
+@contextlib.contextmanager
+def browser(folder):
+    """Edge, with a profile of its own, on a page that shows a list only while its window is active."""
+    page = folder / "page.html"
+    page.write_text(PAGE, encoding="utf-8")
+    edge = subprocess.Popen([os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"),
+                             f"--user-data-dir={folder / 'profile'}", "--no-first-run", "--disable-sync",
+                             "--window-position=500,150", "--window-size=700,500", f"--app={page.as_uri()}"])
+    try:
+        end, main = time.time() + 60, 0
+        while not main:
+            assert time.time() < end, [x.title for x in w.top_windows()]
+            time.sleep(0.2)
+            main = next((x.hwnd for x in w.top_windows() if "Overshoulder page" in x.title), 0)
+        yield SimpleNamespace(hwnd={"main": main})
+    finally:
+        edge.kill()
+
+
+def test_an_agent_fills_in_a_web_page_while_they_type(desk, tmp_path, monkeypatch):
+    """A browser takes keys only for a window that is active. In 0.1.1 that took the person's own keyboard."""
+    monkeypatch.setattr(desk.svc.gw, "approver", policy.CallbackApprover(lambda req: True))  # Enter may send a form
+    with browser(tmp_path) as page:
+        desk.work_in(page)
+        end = time.time() + 30
+        while not desk.svc.find(desk.token, desk.lease, name="City") and time.time() < end:
+            time.sleep(0.2)
+        desk.back()
+        desk.hands.start(type=LETTER * 2, gap=0.015)
+        desk.act("type", ref=desk.ref("Subject"), text="Hello")
+        desk.act("type", ref=desk.ref("Message"), text="one\ntwo")
+        desk.act("type", ref=desk.ref("City"), text="Ber")
+        desk.act("click", "Berlin")
+        desk.hands.done()
+        page_says = [desk.read(name) for name in ("Subject", "Message", "City", "Active")]
+        assert page_says == ["Hello", "one\ntwo", "Berlin", "true"]
+        desk.hands.start(keys=["ctrl"], hold=2.0)
+        time.sleep(0.3)
+        desk.act("type", ref=desk.ref("Subject"), text=" again")
+        desk.hands.done()
+        assert desk.read("Subject") == "Hello again"
+        desk.assert_all_arrived(LETTER * 2)
+        assert bg.set_foreground(page.hwnd["main"])
+        subject, message = (desk.svc.cache.get(desk.ref(name)) for name in ("Subject", "Message"))
+        uia.focus(subject)
+        time.sleep(0.3)
+        assert uia.has_focus(subject) and not uia.focus_elsewhere(subject) and uia.focus_elsewhere(message)
+        desk.act("type", ref=desk.ref("Message"), text=" three")
+        assert (desk.read("Subject"), desk.read("Message")) == ("Hello again", "one\ntwo three")
+        desk.back()
+        desk.work_in(desk.app)
+        end = time.time() + 5
+        while bg._gui(page.hwnd["main"]).hwndActive and time.time() < end:
+            time.sleep(0.05)
+        assert not bg._gui(page.hwnd["main"]).hwndActive  # the page is no longer told that somebody works in it
+
+
+def test_an_agent_fills_in_a_wpf_window_while_they_type(desk, tmp_path):
+    with WpfApp(tmp_path, "on desk") as app:
+        desk.work_in(app)
+        desk.back()
+        desk.hands.start(type=LETTER, gap=0.015)
+        for name, text in (("Title", "one"), ("Notes", "two"), ("Title", " more")):
+            desk.act("type", ref=desk.ref(name), text=text)
+        desk.act("click", "Bold")
+        desk.hands.done()
+        assert app.wait_pressed() == ["Bold"] and {"Title: one more", "Notes: two"} <= set(app.said)
         desk.assert_all_arrived()
 
 
@@ -273,11 +367,11 @@ def test_when_they_come_back_every_key_is_theirs(desk):
 
     time.sleep(0.6)
     r = w.window_rect(desk.app.hwnd["main"])
-    desk.act("click", x=r.left + 200, y=r.top + 200, method="input")
+    desk.borrow("click", x=r.left + 200, y=r.top + 200)
     back = threading.Thread(target=come_back, daemon=True)
     back.start()
     with pytest.raises(GatewayError, match="started using"):
-        desk.act("type", text="agent " * 200, method="input")
+        desk.borrow("type", text="agent " * 200)
     back.join(5)
     desk.hands.done()
     time.sleep(0.3)
@@ -291,7 +385,7 @@ def test_a_menu_left_open_for_the_agent_goes_when_they_type(desk):
     time.sleep(0.6)
     r = w.window_rect(desk.app.hwnd["main"])
     at = cursor()
-    out = desk.act("click", x=r.left + 25, y=r.top + 42, method="input")  # the File menu
+    out = desk.borrow("click", x=r.left + 25, y=r.top + 42)  # the File menu
     assert out["result"]["borrow"].get("kept_in_front"), out
     assert desk.front() == desk.app.hwnd["main"]
     desk.hands.do(type=LETTER, gap=0.015)
@@ -302,7 +396,7 @@ def test_a_menu_left_open_for_the_agent_goes_when_they_type(desk):
 def test_the_letter_of_a_menu_item_asks_as_a_click_on_it_does(desk):
     time.sleep(0.6)
     r = w.window_rect(desk.app.hwnd["main"])
-    desk.act("click", x=r.left + 25, y=r.top + 42, method="input")  # the File menu
+    desk.borrow("click", x=r.left + 25, y=r.top + 42)  # the File menu
     with pytest.raises(GatewayError, match="not approved.*'Delete everything'"):
         desk.act("hotkey", combo="d")
     assert desk.app.pressed == []

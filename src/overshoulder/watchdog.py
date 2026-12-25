@@ -4,6 +4,7 @@
   is sent again until the gateway takes it.
 - A sign of life to the gateway four times a second, which says whether that key works. Without it the gateway
   stops the agents.
+- A mouse button that an agent holds down for a drag is let go of if the gateway dies meanwhile.
 - Physical mouse or keyboard input while an agent holds a scope pauses the agent's use of the
   person's real input (background work in the agent's own window goes on); it resumes by itself after
   a few idle seconds. Low-level hooks tell physical from injected input (LLKHF_INJECTED/LLMHF_INJECTED),
@@ -19,6 +20,7 @@ never click or type into its windows.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import ctypes.wintypes as wt
 import http.client
@@ -155,6 +157,8 @@ class Operator:
 
 # -- low-level hooks and hotkey (runs on its own thread with a message loop) ----------------------
 
+from overshoulder.driver import windows as w  # noqa: E402
+from overshoulder.driver.input import click_inputs, is_ours, send  # noqa: E402
 from overshoulder.driver.person import (  # noqa: E402,F401  (re-exported for tests)
     HOOKPROC,
     KBDLLHOOKSTRUCT,
@@ -166,6 +170,7 @@ from overshoulder.driver.person import (  # noqa: E402,F401  (re-exported for te
 )
 
 WM_HOTKEY, WM_TIMER, WM_QUIT = 0x0312, 0x0113, 0x0012
+WM_LBUTTONDOWN, WM_LBUTTONUP = 0x0201, 0x0202
 DEFAULT_HOTKEY = "ctrl+alt+p"
 TICK_MS = 250
 MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT = 0x1, 0x2, 0x4, 0x4000
@@ -197,12 +202,51 @@ def parse_hotkey(spec: str) -> tuple[int, int]:
     return mods | MOD_NOREPEAT, vk
 
 
+def _put_back(x: int, y: int) -> None:
+    """Let go of the button where the drag began, so that nothing is dropped where it had got to."""
+    move, _down, up = click_inputs(x, y)
+    send([move, up])
+
+
+class HeldButton:
+    """The person's mouse button while an agent holds it down for a drag. If the gateway dies on the way, nobody is
+    left to let go of it, and whatever they do next drags something. So that is done from here."""
+
+    def __init__(self, let_go=_put_back, running=w.is_running):
+        self._let_go, self._running = let_go, running
+        self.gateway = 0  # its process, from its last answer to a sign of life; only it drags
+        self._held: tuple[int, int, int] | None = None  # the gateway that pressed it, and where
+
+    def saw(self, message: int, x: int, y: int, extra_info: int) -> None:
+        """A mouse event, of the agent's or anyone else's. Only the left button drags."""
+        if message in (WM_LBUTTONDOWN, WM_LBUTTONUP):  # up again, or pressed, perhaps by the person themselves
+            ours = message == WM_LBUTTONDOWN and is_ours(extra_info) and self.gateway
+            self._held = (self.gateway, x, y) if ours else None
+
+    def look(self) -> None:
+        if self._held is None or self._running(self._held[0]):
+            return
+        try:
+            self._let_go(*self._held[1:])
+        except Exception as e:  # as while the PC is locked. The panic key is on this thread, so nothing may end it
+            _say(f"could not let go of the mouse button yet: {e}")
+            return
+        self._held = None
+        _say("let go of the mouse button that an agent's drag had left down")
+
+
+def _say(text: str) -> None:
+    with contextlib.suppress(Exception):  # nobody may be there to read it
+        print(f"watchdog: {text}", flush=True)
+
+
 class PanicKey:
     """The panic key, and the hooks that see the person's input, on a thread of their own. While another program
     holds the key it is tried again every TICK_MS. The callbacks must return quickly."""
 
     def __init__(self, hotkey: str, on_panic, on_physical):
         self.hotkey, self.on_panic, self.on_physical = hotkey, on_panic, on_physical
+        self.button = HeldButton()
         self._mods, self._vk = parse_hotkey(hotkey)
         self.held = False
         self._ran = time.monotonic()  # when the thread last came round
@@ -224,25 +268,32 @@ class PanicKey:
     def _take(self) -> None:
         held = bool(user32.RegisterHotKey(None, 1, self._mods, self._vk))
         if held != self.held or not self._tid:
-            print(f"watchdog: panic hotkey {self.hotkey} " + ("is ready" if held else
-                  "is held by another program, so agents are stopped; trying again"), flush=True)
+            _say(f"panic hotkey {self.hotkey} " + ("is ready" if held else
+                 "is held by another program, so agents are stopped; trying again"))
         self.held = held
 
     def _run(self) -> None:
-        def hook(is_physical):
+        def hook(is_physical, look=None):
             @HOOKPROC
             def proc(n, w, l_):
-                if n == 0 and is_physical(l_):
-                    self.on_physical()
+                if n == 0:
+                    if look:
+                        look(w, l_)
+                    if is_physical(l_):
+                        self.on_physical()
                 return user32.CallNextHookEx(None, n, w, l_)
             return proc
 
-        keys, mouse = hook(physical_key), hook(physical_mouse)
+        def button(message, lparam) -> None:
+            m = ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+            self.button.saw(message, m.pt.x, m.pt.y, m.dwExtraInfo)
+
+        keys, mouse = hook(physical_key), hook(physical_mouse, button)
         hmod = kernel32.GetModuleHandleW(None)
         hooks = [user32.SetWindowsHookExW(WH_KEYBOARD_LL, keys, hmod, 0),
                  user32.SetWindowsHookExW(WH_MOUSE_LL, mouse, hmod, 0)]
         if not all(hooks):
-            print("watchdog: could not install input hooks", flush=True)
+            _say("could not install input hooks")
         self._take()
         self._tid = kernel32.GetCurrentThreadId()
         user32.SetTimer(None, 0, TICK_MS, None)
@@ -252,8 +303,10 @@ class PanicKey:
                 self._ran = time.monotonic()
                 if msg.message == WM_HOTKEY:
                     self.on_panic()
-                elif msg.message == WM_TIMER and not self.held:
-                    self._take()
+                elif msg.message == WM_TIMER:
+                    self.button.look()
+                    if not self.held:
+                        self._take()
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
         finally:
@@ -363,6 +416,7 @@ def run(port: int | None = None, hotkey: str = DEFAULT_HOTKEY, idle_resume_s: fl
     def poll():
         root.after(TICK_MS, poll)  # first, so that a fault below doesn't end the signs of life
         status = op.beat(key.state())
+        key.button.gateway = (status or {}).get("pid") or key.button.gateway
         with lock:
             decision = state.decide(time.monotonic(), status)
         if decision == "pause":

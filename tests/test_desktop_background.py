@@ -177,18 +177,16 @@ def test_vscode_typing_in_the_background(desk, svc, tmp_path):
     time.sleep(4.0)
     try:
         lease = s.acquire(token, f"window:{hwnd}")["lease_id"]
-        from overshoulder.actions import NeedsRealInput
         with Quiet(desk):
-            # Chromium in the background does not reliably commit posted typing (measured), so background
-            # mode must refuse rather than report a success that did not happen.
             editor = s.find(token, lease, name="bg_code.py", control_type="Edit")[0]["ref"]
-            with pytest.raises(NeedsRealInput):
-                s.act(token, lease, "type", ref=editor, text="answer = 6 * 7", method="background")
-            # Clicks still work in the background: open the Explorer panel by its activity-bar tab.
+            s.act(token, lease, "type", ref=editor, text="answer = 6 * 7", method="background")
             tab = s.find(token, lease, name_re="^Explorer", control_type="TabItem")[0]["ref"]
             out = s.act(token, lease, "click", ref=tab, method="background")
             assert out["result"]["background"]
-        assert f.read_text(encoding="utf-8") == ""
+        end = time.time() + 10
+        while not (saved := f.read_text(encoding="utf-8")) and time.time() < end:
+            time.sleep(0.2)
+        assert saved == "answer = 6 * 7"  # what only shows in the field has not reached the document
     finally:
         _close(hwnd)
 

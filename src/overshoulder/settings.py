@@ -23,12 +23,13 @@ WAIT_KINDS = {
 INPUT_MODES = {
     "never": ("Never", "Agents work only in the background. Anything that needs your mouse or keyboard is "
                        "refused, and the agent has to ask you instead."),
-    "borrow": ("Only while I'm idle", "An agent may borrow your mouse and keyboard after you have left them "
-                                     "alone for the number of seconds below."),
+    "borrow": ("Only while I'm idle", "An agent may borrow your mouse and keyboard for a step that needs them, "
+                                     "after you have left them alone for the number of seconds below."),
     "full": ("Full control", "An agent may use your mouse and keyboard whenever it needs to. Moving the "
                              "mouse or typing still pauses it."),
 }
 DEFAULT_INPUT_MODE = "borrow"
+MIN_BORROW_IDLE_S = 15  # someone who reads or thinks for a moment is still using the PC
 
 
 @dataclass
@@ -41,7 +42,7 @@ class Settings:
     # Only these processes may be watched by window/element waits; empty means any.
     wait_processes: list[str] = field(default_factory=list)
     input_mode: str = DEFAULT_INPUT_MODE
-    borrow_idle_s: int = 5
+    borrow_idle_s: int = MIN_BORROW_IDLE_S
     # Agents may read text on screen with Windows OCR to find controls UI Automation can't see.
     ocr_enabled: bool = True
     # Agents may ask a vision model where a described control is (vision.py): "off", "local" or "cloud".
@@ -69,7 +70,7 @@ class Settings:
         self.wait_processes = sorted({p.strip().lower() for p in self.wait_processes if p.strip()})
         if self.input_mode not in INPUT_MODES:
             self.input_mode = "never"  # an unknown mode never grants more than the person chose
-        self.borrow_idle_s = max(1, min(int(self.borrow_idle_s), 120))
+        self.borrow_idle_s = max(MIN_BORROW_IDLE_S, min(int(self.borrow_idle_s), 120))
         if self.vision_mode not in VISION_MODES:
             self.vision_mode = "off"
         self.vision_local_url = self.vision_local_url.strip() or DEFAULT_LOCAL_URL

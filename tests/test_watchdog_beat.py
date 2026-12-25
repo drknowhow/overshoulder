@@ -1,6 +1,7 @@
 """Agents act only while the watchdog says that its panic key works: they stop within 5 seconds of it going away."""
 
 import json
+import os
 import socketserver
 import sys
 import threading
@@ -214,7 +215,7 @@ def test_the_settings_page_names_the_key_that_works_and_says_when_none_does(daem
 def test_only_the_persons_status_names_the_version(daemon, operator):  # noqa: F811
     from overshoulder import __version__
     _, port, token = daemon
-    assert operator("status")[1]["version"] == __version__
+    assert operator("status")[1]["version"] == __version__ and operator("status")[1]["pid"] == os.getpid()
     assert "version" not in call(port, token, "status")
 
 

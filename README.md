@@ -133,8 +133,9 @@ The person sees a label such as `editor 2` on questions and in the log.
 Agents should prefer element refs and `invoke`/`set_value`. Coordinates work as well, for canvas
 apps and other apps whose controls Windows can't see. `act` takes `method`. `auto` (the default) works
 in the background and uses the person's mouse and keyboard only when nothing else reaches the app and
-their settings allow it; `background` never uses them; `input` uses them straight away. Each result
-says which method ran and whether it was a background one.
+their settings allow it; `background` never uses them; `input` asks for them, and gets them only for a
+step that the agent has done without them and looked at since. Any other step is done without them first.
+Each result says which method ran and whether it was a background one.
 
 A drag goes from `ref` or `x`/`y` to `to_ref` or `to_x`/`to_y`. Both ends must be in scope, and a drop
 onto something that discards or sends (a Recycle Bin, a "Delete" target) asks the person first.
@@ -403,20 +404,25 @@ written anything into the branch, including build scripts and tests, so read it 
 
 ## Working beside you
 
-Agents act on their window in the background first: UI Automation, then messages sent to the window
-itself. Your cursor doesn't move, and the app you're using keeps the keyboard. Some apps respond only
-to a real mouse or keyboard, and `overshoulder settings` sets whether an agent may then use yours:
+Agents act on their window in the background: UI Automation, then messages sent to the window itself.
+Your cursor doesn't move, and the app you're using keeps the keyboard. Yours are the last resort, for the
+few steps that need a real mouse or keyboard, such as a drag from one window to another, and
+`overshoulder settings` sets whether an agent may then use them:
 
 - **Never.** Those actions are refused with `needs_real_input`, and the agent has to ask you.
-- **Only while I'm idle** (the default). An agent may borrow them once you've left them alone for a
-  few seconds (5 unless you change it). It brings its window forward, acts, then puts your cursor and
+- **Only while I'm idle** (the default). An agent may borrow them once you've left them alone for 15
+  seconds, or longer if you set that. It brings its window forward, acts, then puts your cursor and
   your window back. A menu or dialog it opened stays in front for its next step, for up to 30 seconds
   or until you use the PC; if you click in it, it stays. If you use the mouse or keyboard while it works,
   it stops and puts your window back in front, and a key you pressed arrives there. If you clicked on
-  another window or switched to one yourself, that one stays.
+  another window or switched to one yourself, that one stays. If you stay busy for 30 seconds, the step
+  fails and the agent is told.
 - **Full control.** An agent may use them whenever it needs to.
 
-In every mode, touching the mouse or keyboard stops an agent that is using them.
+In every mode, touching the mouse or keyboard stops an agent that is using them. An agent that wants yours
+for a step that can be done without them doesn't get them: the step is done without them, and only if it
+looks afterwards and finds that nothing happened may it ask for the same step with yours. If Overshoulder
+crashes while an agent drags something with your mouse, the watchdog lets go of the button.
 
 Some apps come in front by themselves when an agent works in them. During an action and for two seconds after
 it, Overshoulder then puts your window back, before the next key you press arrives anywhere. It leaves the app
@@ -427,8 +433,8 @@ because at any other time you may have opened it yourself. Only a key that you p
 comes in front can still end up there.
 
 Your keys and an agent's stay apart: the Ctrl or Shift that you hold, or have just used, is no part of its
-shortcuts, clicks and drags, and the keys it holds down reach only its app. (An app can still see a key that you hold
-while UI Automation presses one of its controls.) Two windows of the same app share one keyboard, though. While you
+shortcuts, clicks, drags and text, and the keys it holds down reach only its app. (An app can still see a key that you
+hold while UI Automation presses one of its controls.) Two windows of the same app share one keyboard, though. While you
 work in one of them, an agent's shortcuts and drags in the other need your real keyboard and mouse, so they wait until
 you pause or are refused.
 
@@ -437,7 +443,10 @@ message (`BM_CLICK`, `WM_SETTEXT`, `EM_REPLACESEL`) or the default action of a .
 messages posted to the window (characters, clicks, drags, and hotkeys with their modifiers set in the app's own
 key state). It goes on to the next way only when the one before reached nothing. A click or text that went out
 is never sent again: when the app doesn't answer within 10 seconds, or nothing visible changes, the agent is
-told to look first. What you couldn't use yourself at that moment gets nothing: a control that is greyed out, a
+told to look first. Browsers, apps built on them (VS Code, for example) and WPF apps drop letters unless one of
+their windows is the active one. Windows lets each app have an active window of its own while yours stays in front, so
+Overshoulder gives theirs that until the agent is done, and a web page sees itself as active for that time.
+What you couldn't use yourself at that moment gets nothing: a control that is greyed out, a
 field that can only be read, a window whose dialog waits for an answer, or a .NET button while the field before
 it doesn't accept its text. The measurements are in [docs/SPIKE-phase2.md](https://github.com/drknowhow/overshoulder/blob/main/docs/SPIKE-phase2.md). In
 [docs/evidence/phase2-e2e-never](https://github.com/drknowhow/overshoulder/tree/main/docs/evidence/phase2-e2e-never), a headless Claude agent works in
@@ -630,12 +639,14 @@ writes `tutorial-2.mlt` with its media in `edit-2/`.
 ## Limits (phase 6)
 
 - Windows only. Multi-monitor and mixed-DPI setups are untested; development used one 125% monitor.
-- Chromium and Electron apps take typing only while they are in front (measured on VS Code; Chrome
-  itself is untested), so typing into them needs real input: borrowed in "borrow" mode, refused in
-  "never" mode. Clicks and UI Automation work on them in the background.
-- UWP and XAML apps such as Calculator ignore posted clicks. UI Automation's Invoke on them brings the
-  app forward for a moment, and Overshoulder puts the person's window straight back. Typing into them
-  does not. The new Notepad's menus (XAML flyouts) do not open in the background.
+- Typing in the background was measured in Edge, Chrome, VS Code, a WebView2 window and a WPF window, not in Firefox or
+  other Electron apps. It doesn't work while the window is minimized, or while you work in another window of the same
+  app. Then `set_value` still does.
+- VS Code tells other programs what its editor holds only when its setting `editor.accessibilitySupport` is `on`. Otherwise
+  text that arrived there still ends with `no_answer`, and the agent has to look at a screenshot.
+- UWP and XAML apps ignore posted clicks, so there a click needs a ref. Letters for a text field didn't arrive in Windows
+  Settings, and trying brings it in front for a moment; `set_value` works, and so do pressing and choosing by ref. The
+  new Notepad's menus (XAML flyouts) do not open in the background.
 - Drags in the background work in apps that read the pointer from each message (Win32, WinForms).
   Explorer, list and tree views start drags from the real mouse, and Tk follows the real cursor while
   a button is held, so dragging in them needs real input: borrowed in "borrow" mode, refused in
@@ -664,8 +675,6 @@ writes `tutorial-2.mlt` with its media in `edit-2/`.
   letter marked on it, is refused unless it comes with the ref of its field.
 - Windows Forms and WPF don't always say which button is the default one. There Enter asks if any button
   it could press is called like that. In a text field it asks anyway, also in many that have several lines.
-- A field in a WPF window loses the focus as soon as your own window is back in front, and drops what is typed
-  then. So typing there needs your keyboard; `set_value` doesn't.
 - Letters that press buttons or menu items have to be sent one at a time, so that each is judged by what
   is on screen by then. Several at once are refused.
 - While a dialog that an app opened waits for an answer, some apps can't be read, and agents get

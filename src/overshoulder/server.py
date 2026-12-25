@@ -12,6 +12,7 @@ import asyncio
 import hmac
 import json
 import logging
+import os
 import secrets
 import threading
 import time
@@ -67,7 +68,7 @@ INSTRUCTIONS = """Overshoulder lets you see and operate desktop apps on this Win
 5. Refusals are deliberate (out_of_scope, denied, approval_denied, narrowed, paused, lease_revoked,
    needs_real_input, person_active): observe again or stop; never try to work around them. While the
    person uses the mouse or keyboard, background actions go on, but an action that needs their real
-   input waits (up to ~20 s) for them to stop; person_active or paused after that means they are still
+   input waits (up to ~30 s) for them to stop; person_active or paused after that means they are still
    busy, so retry later. If they start using the mouse or keyboard during such an action, it stops. A
    person can press the panic key at any time; after a panic only they can resume.
    Three are about the app: no_answer means your action was sent once and may have worked, so look first
@@ -76,13 +77,16 @@ INSTRUCTIONS = """Overshoulder lets you see and operate desktop apps on this Win
    If it says that a dialog may be open, only the person can answer that one: ask them. unavailable
    means that the person couldn't do it now either, and it was not done: deal with what it names first.
 6. You work beside the person: act() reaches the window through UI Automation and messages to the
-   window itself, so their cursor and the app they are using stay theirs. They choose how much you may
-   use their real mouse and keyboard (status() shows input_mode): "never", "borrow" (only after they
-   have been idle a few seconds; their cursor and window are put back afterwards, except that a menu or
+   window itself, so their cursor and the app they are using stay theirs. Typing works that way too,
+   also in browsers. Their real mouse and keyboard are the last resort, for the few steps that have no
+   such way and for one you have done without them and looked at since (method="input"). They choose how
+   much you may use them (status() shows input_mode): "never", "borrow" (only after they have been idle
+   for 15 seconds or more; their cursor and window are put back afterwards, except that a menu or
    dialog you opened stays in front for your next step) or "full" (also allows activate).
    needs_real_input means an action has no background method
    and real input is not allowed: use a ref with invoke, select or set_value, or ask the person to do
-   that step and wait_for() it. person_active means they are using the PC right now: retry shortly.
+   that step and wait_for() it. person_active means they are using the PC right now: do something else
+   first, or ask them.
    Pass method="background" to make sure an action never touches their input.
 7. release_scope(session) when done. Pass session on windows, wait_for and status when you have one.
    To do less than your scope allows, take it with read_only, no_typing or deny_processes; the person
@@ -190,10 +194,10 @@ class Daemon:
         self._stop.set()
 
     def person_status(self) -> dict:
-        """The gateway's status for the person, whose pauses also say what to do about them. Agents get
-        gw.status()."""
+        """The gateway's status for the person, whose pauses also say what to do about them, and for the watchdog, which
+        looks after a drag if this process ends. Agents get gw.status()."""
         leases = self.gw.leases
-        return _sendable({**self.gw.status(), "paused": leases.paused_reason(for_person=True),
+        return _sendable({**self.gw.status(), "pid": os.getpid(), "paused": leases.paused_reason(for_person=True),
                           "pauses": leases.pauses(for_person=True)})
 
     # -- auth and lease plumbing ---------------------------------------------------------------
@@ -397,8 +401,9 @@ class Daemon:
             {"area_changed": true}. For a t-ref, v-ref or x/y target, verify.area says how much changed
             around the target.
             method: "auto" (default; works on the window in the background and uses the person's mouse or
-            keyboard only as a last resort), "background" (never), "input" (real input). The result's
-            verify.method says what ran."""
+            keyboard only where there is no such way), "background" (never), "input" (theirs, for a step that
+            you have done without them and that a look since showed to have done nothing; any other is done
+            without them first). The result's method says what ran."""
             return await scoped(ctx, session, lambda token, lease: d.svc.act(
                 token, lease, action, ref=ref, x=x, y=y, text=text, combo=combo, value=value,
                 expect=expect, method=method, to_ref=to_ref, to_x=to_x, to_y=to_y))

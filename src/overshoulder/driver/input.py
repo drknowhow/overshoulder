@@ -33,7 +33,12 @@ MOUSEEVENTF_ABSOLUTE = 0x8000
 SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN = 76, 77, 78, 79
 
 VK_RETURN = 0x0D
-OURS = 0x4F564552  # what we write on every event we inject, so that input hooks can tell it from everyone else's
+OURS = 0x4F564552  # what we write on every event we inject, so that input hooks can tell it from everyone else's.
+# No more fits: for a mouse event Windows hands on 32 bits.
+
+
+def is_ours(extra_info: int) -> bool:
+    return extra_info == OURS
 
 
 class KEYBDINPUT(ctypes.Structure):
