@@ -623,7 +623,8 @@ class Gateway:
                        "reason": f"{label} wants {scope.kind} scope {scope.describe()}"
                                  + (f" (limits: {eff.describe()})" if eff else ""),
                        **self._asked_about(scope, None)}
-                policy.require_approval(self.approver, req)
+                with self.leases.scope_question(request):
+                    policy.require_approval(self.approver, req)
                 approved_by = req.get("answered_by")
             self.checks.follow_focus()
             if agent and self.registry.authenticate(token).token_sha256 != agent.credential:

@@ -245,13 +245,16 @@ class Daemon:
             def run():
                 token = d.token_from_headers(headers)
                 client = d.gw.registry.authenticate(token)
-                request = d.gw.leases.request(client, session, start=start)
+                request = d.gw.leases.request(client, session, start=start, pin_queue=not waiting)
                 if waiting:
                     return fn(token, request)  # waits take the lock and validate on every poll
-                with d._desk:
-                    d.gw.registry.authenticate(token)
-                    d.gw.leases.validate(request)
-                    return fn(token, request)
+                try:
+                    with d._desk:
+                        d.gw.registry.authenticate(token)
+                        d.gw.leases.validate(request)
+                        return fn(token, request)
+                finally:
+                    d.gw.leases.finish(request)
 
             return _sendable(await asyncio.to_thread(d.guard, run))
 

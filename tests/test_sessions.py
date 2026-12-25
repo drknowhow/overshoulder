@@ -69,6 +69,52 @@ def test_only_live_session_keys_work_and_queue_order_survives_retries(desk):
         LeaseManager().request(client, a.session.key)
 
 
+def test_only_unclaimed_attempts_of_the_same_client_can_be_skipped(desk):
+    svc, token, client, _ = desk
+    leases = svc.gw.leases
+    holder, lost, retry, fresh = [leases.request(client, None, start=True) for _ in range(4)]
+    lease = svc.acquire(token, "window:16", request=holder)["lease_id"]
+    for req in (lost, retry):
+        with pytest.raises(E.LeaseBusy):
+            svc.acquire(token, "window:32", request=req)
+    pending = leases.request(client, retry.session.key)
+    svc.release(token, lease)
+    with pytest.raises(E.LeaseBusy) as busy:
+        svc.acquire(token, "window:32", request=fresh)
+    assert busy.value.holder == retry.session.label
+    leases.leave_queue(pending.session)
+    with pytest.raises(E.LeaseInvalid):
+        leases.validate(pending, waiting=True)
+    assert svc.acquire(token, "window:32", request=leases.request(client, None, start=True))["lease_id"]
+
+
+@pytest.mark.parametrize("queued", [True, False])
+def test_slow_scope_approval_preserves_a_timely_retry(desk, queued):
+    svc, token, client, clock = desk
+    leases = svc.gw.leases
+    start = leases.request(client, None, start=True)
+    lease = svc.acquire(token, "window:16", ttl_s=120 if queued else 30, request=start)["lease_id"]
+    if queued:
+        start = leases.request(client, None, start=True)
+        with pytest.raises(E.LeaseBusy):
+            svc.acquire(token, "window:32", request=start)
+    retry = leases.request(client, start.session.key)
+    if queued:
+        clock.t += 40  # behind another call at the desktop lock
+        leases.status()
+        leases.validate(retry)
+        svc.release(token, lease)
+
+    def yes(req):
+        clock.t += 45
+        leases.status()  # watchdog poll while the question is open
+        return True
+
+    svc.gw.registry.set_grants(client.name, window="approve")
+    svc.gw.approver = CallbackApprover(yes)
+    assert svc.acquire(token, "window:32", request=retry)["lease_id"]
+
+
 def test_panic_during_approval_cancels_even_after_resume(desk):
     svc, token, client, _ = desk
     gw = svc.gw

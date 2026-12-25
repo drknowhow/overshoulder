@@ -15,7 +15,9 @@ import threading
 import time
 from collections import OrderedDict, deque
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from weakref import WeakSet
 
 from overshoulder.gateway.errors import LeaseBusy, LeaseInvalid, LeaseRevoked, Paused
 
@@ -44,15 +46,18 @@ FREE_KEY = (". It may be an Overshoulder watchdog from before an update: end tha
 REVOKED_MEMORY = 1000
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(eq=False)
 class Session:
     client: str
     label: str
     credential: str = field(repr=False)
     key: str = field(default_factory=lambda: secrets.token_urlsafe(24), repr=False)
+    returned: bool = False  # someone presented the key after joining the queue
+    pending: WeakSet[Request] = field(default_factory=WeakSet, repr=False)
+    expired_as: str | None = None  # lease id, or "queued" if the queue entry timed out
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class Request:
     """What the caller held before waiting for the desktop. A queued session has no lease yet."""
     panic: int
@@ -73,6 +78,7 @@ class Lease:
     actions: int = 0
     meta: dict = field(default_factory=dict)
     session: Session | None = None
+    asking_since: float | None = None
 
     @property
     def label(self) -> str:
@@ -111,10 +117,16 @@ class LeaseManager:
 
     def _expire(self) -> None:
         now = self._clock()
-        if self._active and now >= self._active.expires_at:
+        if self._active and self._active.asking_since is None and now >= self._active.expires_at:
+            if self._active.session:
+                self._active.session.expired_as = self._active.id
             self._end(self._active, "expired")
             self._active = None
         for c in [c for c in self._queue if now - self._queue_seen.get(c, now) > QUEUE_STALE_S]:
+            if isinstance(c, Session):
+                if c.pending:
+                    continue
+                c.expired_as = "queued"
             self._queue.remove(c)
             self._queue_seen.pop(c, None)
 
@@ -129,8 +141,9 @@ class LeaseManager:
             a = self._active
             active = None
             if a is not None:
+                now = a.asking_since if a.asking_since is not None else self._clock()
                 active = {"client": a.label, "scope": a.scope.describe(),
-                          "expires_in_s": round(a.expires_at - self._clock(), 1), "actions": a.actions}
+                          "expires_in_s": round(a.expires_at - now, 1), "actions": a.actions}
                 try:
                     b = a.scope.bounds()
                     active["bounds"] = [b.left, b.top, b.right, b.bottom]
@@ -141,7 +154,7 @@ class LeaseManager:
 
     # -- holder operations ---------------------------------------------------------------------
 
-    def request(self, client, key: str | None, *, start: bool = False) -> Request:
+    def request(self, client, key: str | None, *, start: bool = False, pin_queue: bool = True) -> Request:
         """Resolve the secret only against live owners. Nothing in status or the action log is a key."""
         with self._lock:
             self._expire()
@@ -156,15 +169,29 @@ class LeaseManager:
             for s in ([a.session] if a else []) + list(self._queue):
                 if isinstance(s, Session) and s.credential == client.token_sha256 and s.client == client.name \
                         and key.isascii() and secrets.compare_digest(s.key, key):
-                    return Request(self._panics, s, a.id if a and a.session is s else None)
+                    req = Request(self._panics, s, a.id if a and a.session is s else None)
+                    if req.lease_id is None:
+                        s.returned = True
+                        if pin_queue:
+                            s.pending.add(req)
+                    return req
             raise LeaseInvalid("unknown or expired session. Use the session returned by take_scope or start a new one")
 
-    def validate(self, request: Request) -> None:
+    def finish(self, request: Request) -> None:
+        """Stop protecting a queued call once it leaves the desktop lock, even on error."""
+        with self._lock:
+            if request.session:
+                request.session.pending.discard(request)
+
+    def validate(self, request: Request, *, waiting: bool = False) -> None:
         with self._lock:
             self._expire()
             if request.panic != self._panics:
                 raise LeaseRevoked("panic paused agents and cancelled this request. Start again after resume")
             if request.new or request.session is None:
+                return
+            # Only natural expiry of this exact generation leaves an existing wait alive.
+            if waiting and request.session.expired_as == (request.lease_id or "queued"):
                 return
             a = self._active
             if request.lease_id is None:
@@ -173,6 +200,23 @@ class LeaseManager:
             elif a and a.session is request.session and a.id == request.lease_id:
                 return
             raise LeaseInvalid("session or scope changed. Call take_scope again and look afresh")
+
+    @contextmanager
+    def scope_question(self, request: Request | None):
+        """Stop the holder's clock only for its own scope question. Panic can still revoke it."""
+        with self._lock:
+            if request:
+                self.validate(request)
+            held = self._active if request and request.lease_id else None
+            if held:
+                held.asking_since = self._clock()
+        try:
+            yield
+        finally:
+            with self._lock:
+                if held and held.asking_since is not None:
+                    held.expires_at += self._clock() - held.asking_since
+                    held.asking_since = None
 
     def check_turn(self, client: str, request: Request | None) -> None:
         """Queue before asking for approval, and check again when granting the lease."""
@@ -189,11 +233,18 @@ class LeaseManager:
                 hint = (". Another session of this client holds the desktop. If it is yours, use its session key"
                         if a.client == client else "")
                 raise LeaseBusy(f"lease held by {a.label}{hint}", holder=a.label, position=self._position(owner))
-            if a is None and self._queue and self._queue[0] != owner:
-                head = self._queue[0]
-                raise LeaseBusy("another session is first in the queue",
-                                holder=head.label if isinstance(head, Session) else head,
-                                position=self._position(owner))
+            if a is None:
+                for head in self._queue:
+                    if head == owner:
+                        break
+                    # A retry without a key must not wait forever behind its own abandoned
+                    # attempts. Never skip another client or a session that used its key.
+                    if (isinstance(owner, Session) and isinstance(head, Session)
+                            and head.client == client and not head.returned):
+                        continue
+                    raise LeaseBusy("another session is first in the queue",
+                                    holder=head.label if isinstance(head, Session) else head,
+                                    position=self._position(owner))
 
     def acquire(self, client: str, scope, ttl_s: float = DEFAULT_TTL_S, *,
                 request: Request | None = None, renew: bool = False) -> Lease:
