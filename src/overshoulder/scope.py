@@ -26,6 +26,10 @@ class ScopeStale(ScopeError):
     code = "scope_stale"
 
 
+class ScopeUnread(ScopeStale):
+    """Windows doesn't say now whether it is still that process. For an agent this is as if it were not."""
+
+
 class OutOfScope(ScopeError):
     """A point, rect or window is outside the leased scope."""
     code = "out_of_scope"
@@ -122,7 +126,9 @@ class WindowScope:
         if w.pid_of(b.hwnd) != b.owner_pid:
             raise ScopeStale(f"window handle {b.hwnd:#x} now belongs to another process")
         ident = w.process_identity(b.owner_pid)
-        if ident is None or ident[0] != b.created:
+        if ident is None:
+            raise ScopeUnread(f"process {b.owner_pid} can't be read now")
+        if ident[0] != b.created:
             raise ScopeStale(f"process {b.owner_pid} restarted since the scope was bound")
 
     def bounds(self) -> Rect:

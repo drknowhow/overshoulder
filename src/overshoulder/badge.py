@@ -47,6 +47,7 @@ from overshoulder.gateway.onscreen import View
 
 log = logging.getLogger(__name__)
 
+WM_CLOSE, WM_NCDESTROY = 0x10, 0x82
 TICK_MS = 100
 HEIGHT, PAD, BUTTON_H, FONT_PX = 38, 15, 28, 15  # at 96 dpi
 GAP = 5  # between the window and the badge: the outline lies there
@@ -82,8 +83,17 @@ def _smooth(img: Image.Image, colour: str, at: tuple[int, int], size: tuple[int,
     img.paste(colour, at, mask.resize(size, Image.LANCZOS))
 
 
-def draw(view: View, scale: float = 1.0, hot: bool = False, pressed: bool = False) -> tuple[Image.Image, Rect | None]:
-    """The badge's picture, and where its button is in it."""
+def _fit(font: ImageFont.ImageFont, text: str, room: int) -> str:
+    """As much of a text as there is room for."""
+    n = len(text)
+    while n and font.getlength(short := text if n == len(text) else text[:n].rstrip() + "\u2026") > room:
+        n -= 1
+    return short if n else ""
+
+
+def draw(view: View, scale: float = 1.0, hot: bool = False, pressed: bool = False,
+         wide: int = 0) -> tuple[Image.Image, Rect | None]:
+    """The badge's picture, and where its button is in it. wide: how wide it has to be, 0 for as wide as it needs."""
     def px(n: float) -> int:
         return round(n * scale)
 
@@ -92,9 +102,11 @@ def draw(view: View, scale: float = 1.0, hot: bool = False, pressed: bool = Fals
     bold, plain = _font(px(FONT_PX), True), _font(px(FONT_PX), False)
     pointer = px(21) if view.kind == "works" else 0
     who_w = px(12) + pointer + round(bold.getlength(view.name)) + px(13)
-    say_w = px(PAD) + round(plain.getlength(view.say)) + px(PAD)
     button_w = round(plain.getlength(view.button)) + 2 * px(13) if view.button else 0
-    width, height = who_w + say_w + (button_w and button_w + px(6)), px(HEIGHT)
+    rest = who_w + (button_w and button_w + px(6))
+    say = _fit(plain, view.say, wide - rest - 2 * px(PAD)) if wide else view.say
+    say_w = wide - rest if wide else px(PAD) + round(plain.getlength(say)) + px(PAD)
+    width, height = rest + say_w, px(HEIGHT)
     img = Image.new("RGB", (width, height), brand.INK)
     d = ImageDraw.Draw(img)
     d.rectangle((0, 0, who_w - 1, height), fill=colour)
@@ -103,7 +115,7 @@ def draw(view: View, scale: float = 1.0, hot: bool = False, pressed: bool = Fals
         _smooth(img, "white", (px(11), (height - px(17)) // 2), (px(13), px(18)), lambda m: m.polygon(shape, fill=255))
     middle = height // 2
     d.text((px(12) + pointer, middle), view.name, font=bold, fill=ink, anchor="lm")
-    d.text((who_w + px(PAD), middle), view.say, font=plain, fill="white", anchor="lm")
+    d.text((who_w + px(PAD), middle), say, font=plain, fill="white", anchor="lm")
     if not view.button:
         return img, None
     left, top = who_w + say_w, (height - px(BUTTON_H)) // 2
@@ -143,6 +155,11 @@ def _monitor(bounds: Rect) -> tuple[Rect, float]:
     return Rect(info.work.left, info.work.top, info.work.right, info.work.bottom), x.value / 96
 
 
+def _which(view: View) -> tuple:
+    """What its button is for. A press that began on another one doesn't count."""
+    return view.kind, view.name, view.place, view.button
+
+
 # -- the windows --------------------------------------------------------------------------------------
 
 class Badge:
@@ -152,6 +169,7 @@ class Badge:
         self.view, self._press = view, press
         self.shift = 0
         self.at: tuple[int, int] | None = None  # where it is; None while it is hidden
+        self.spot: tuple[int, int, int] | None = None  # where its button is on the screen, and how wide
         self.awake_at = float("inf")
         self.hot = self.pressed = self.injected = False
         self.drag: tuple[int, int] | None = None  # where the mouse held it, and the shift then
@@ -167,23 +185,27 @@ class Badge:
         user32.DestroyWindow(self.hwnd)
 
     def show(self, view: View) -> None:
-        if (view.kind, view.button) != (self.view.kind, self.view.button):
+        if _which(view) != _which(self.view):
             self.awake_at, self.pressed = self._later(view), False
         self.view = view
         if view.hwnd and not overlay.on_screen(view.hwnd):
             if self.at is not None:
                 user32.ShowWindow(self.hwnd, SW_HIDE)
-                self.at = None
+                self.at = self.spot = None
             return
         work, scale = _monitor(view.bounds)
-        look = (*view.look, scale, self.hot, self.pressed)
+        # Under the mouse it keeps its width, whatever the agent does next, so that the button stays where it is.
+        width = self.size[0] if self.drawn and self.drawn[-1] == (*_which(view), scale) and self._has_mouse() else 0
+        look = (*view.look, self.hot, self.pressed, width, (*_which(view), scale))
         if look != self.drawn:
-            img, self.button = draw(view, scale, self.hot, self.pressed)
+            img, self.button = draw(view, scale, self.hot, self.pressed, width)
             self.size, self.rows, self.drawn = img.size, img.convert("RGB").tobytes("raw", "BGRX"), look
             user32.InvalidateRect(self.hwnd, None, False)
         at = place(view.bounds, self.size, work, round(GAP * scale), self.shift)
-        if at != self.at and not self.drag:
-            self.awake_at = max(self.awake_at if self.at else 0.0, self._later(view))
+        spot = self.button and (at[0] + self.button.left, at[1] + self.button.top, self.button.right - self.button.left)
+        if spot != self.spot and not self.drag:
+            self.awake_at, self.pressed = max(self.awake_at if self.spot else 0.0, self._later(view)), False
+        self.spot = spot
         user32.SetWindowPos(self.hwnd, None, *at, *self.size, SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW)
         self.at = at
         overlay.put_over(self.hwnd, view.hwnd)
@@ -224,9 +246,12 @@ class Badge:
         self.hot = over
         self.show(self.view)
 
+    def _has_mouse(self) -> bool:
+        return user32.WindowFromPoint(_cursor()) == self.hwnd
+
     def look_for_mouse(self) -> None:
         """Whether the mouse is still over the button."""
-        if self.hot and user32.WindowFromPoint(_cursor()) != self.hwnd:
+        if self.hot and not self._has_mouse():
             self.hot = False
 
 
@@ -280,9 +305,8 @@ class Badges:
                 user32.DispatchMessageW(ctypes.byref(msg))
         finally:
             user32.KillTimer(None, timer)
-            for badge in self.shown.values():
-                badge.close()
-            self.shown.clear()
+            for key in list(self.shown):
+                self.shown.pop(key).close()
             user32.UnregisterClassW(CLASS, None)
 
     def _proc(self, hwnd, msg, wp, lp):
@@ -290,6 +314,10 @@ class Badges:
             badge = next((b for b in self.shown.values() if b.hwnd == hwnd), None)
             if msg == WM_MOUSEACTIVATE:
                 return MA_NOACTIVATE
+            if msg == WM_CLOSE:  # any program can ask for that
+                return 0
+            if msg == WM_NCDESTROY and badge is not None:  # its number may be another window's from now on
+                self.shown.pop(badge.view.key, None)
             if msg == WM_ERASEBKGND:
                 return 1
             if badge is not None and msg == WM_PAINT:

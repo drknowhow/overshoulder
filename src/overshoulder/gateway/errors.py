@@ -49,10 +49,11 @@ class TakenOver(GatewayError):
     """The person has this window for themselves until they hand it back."""
     code = "taken_over"
 
-    def __init__(self, message: str = "the person has taken over this window. No agent can use it or see it until "
-                                      "they hand it back. Do something else meanwhile, or ask them; then look at the "
-                                      "window afresh"):
-        super().__init__(message)
+    def __init__(self, sent: bool = False):
+        """sent: whether the step that this refuses was sent before that."""
+        super().__init__("the person has taken over this window. No agent can use it or see it until they hand it "
+                         "back. Do something else meanwhile, or ask them; then look at the window afresh"
+                         + (". Your last step was sent just before that and may have worked" if sent else ""))
 
 
 class Denied(GatewayError):

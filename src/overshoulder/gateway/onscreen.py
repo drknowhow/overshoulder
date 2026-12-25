@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
+from overshoulder import scope as sc
 from overshoulder.driver import windows as w
 from overshoulder.driver.windows import Rect
 
@@ -22,6 +23,7 @@ TAKEN_FILE = "taken.json"
 IDLE_S = 10.0  # an agent that has done nothing for this long only has the window
 STOPPED_S = 20.0  # how long a window says after a panic that its agent was stopped
 NAME_LEN = 26
+HAD_KEPT = 50  # of so many windows that the person has handed back, a new agent there is told to look first
 
 # What an agent does, in the words of the badge: without the name of a control, and with it.
 DOING = {"type": ("typing", "typing in"), "set_value": ("filling in a field", "filling in"),
@@ -32,11 +34,12 @@ DOING = {"type": ("typing", "typing in"), "set_value": ("filling in a field", "f
 
 
 def same_window(scope, hwnd: int) -> bool:
-    """Whether a window belongs to a window scope or shares its main window, dialogs included, or lies on the screen
-    of a screen scope."""
+    """Whether a window belongs to a window scope or shares its main window, dialogs and menus included, or lies on the
+    screen of a screen scope."""
     binding = getattr(scope, "binding", None)
-    return scope.owns_window(hwnd) or \
-        binding is not None and (w.root_owner(hwnd) or hwnd) == (w.root_owner(binding.hwnd) or binding.hwnd)
+    return scope.owns_window(hwnd) or binding is not None and (
+        (w.root_owner(hwnd) or hwnd) == (w.root_owner(binding.hwnd) or binding.hwnd)
+        or w.is_menu_of(hwnd, binding.hwnd))
 
 
 def in_the_way(one, other) -> bool:
@@ -84,21 +87,35 @@ class View:
         return self.kind, self.name, self.say, self.place, self.button
 
 
+def same_scope(one, other) -> bool:
+    """Whether two scopes are for the very same window or screen, however they were asked for."""
+    return Taken.key(one) == Taken.key(other) and Taken.who(one) == Taken.who(other)
+
+
 class Taken:
     """The windows that are the person's until they hand them back. Kept on disk, so that a gateway that starts again
     doesn't give them to an agent."""
 
     def __init__(self, path: Path, scope_of: Callable[[str], object], note: Callable[..., None] = lambda *a, **k: None):
         self._path, self._note = path, note
-        self._lock = threading.Lock()
+        self._lock, self._file_lock = threading.Lock(), threading.Lock()
+        self._failed = False  # to write them down
         self._scopes: dict[str, object] = {}
-        for spec, who in self._kept():
+        self._had: dict[str, object] = {}  # those they have handed back
+        try:
+            kept = self._kept()
+        except (OSError, ValueError, KeyError, TypeError) as e:  # which ones they had is lost, so they have it all
+            note("taken_file_error", error=f"unreadable, so no agent works until the person hands the screen back: {e}")
+            kept = [("screen:all", [])]
+        for spec, who in kept:
             try:
                 scope = scope_of(spec)
-            except Exception:  # it was closed meanwhile
-                continue
-            if self._who(scope) == who:
+            except Exception:  # it was closed meanwhile, or its program can't be read just now
+                if (scope := self._as_kept(spec, who)) is None:
+                    continue
+            if self.who(scope) == who:
                 self._scopes[self.key(scope)] = scope
+        self._written: dict[str, object] | None = None
 
     @staticmethod
     def key(scope) -> str:
@@ -106,53 +123,90 @@ class Taken:
         return f"window:{binding.hwnd}" if binding else f"screen:{getattr(scope, 'monitor', None) or 'all'}"
 
     @staticmethod
-    def _who(scope) -> list[int]:
+    def who(scope) -> list[int]:
         """Which process the window belongs to. Windows gives the number of a closed one to another."""
         b = getattr(scope, "binding", None)
         return [getattr(b, "owner_pid", 0), getattr(b, "created", 0)] if b else []
 
     def _kept(self) -> list[tuple[str, list[int]]]:
         try:
-            return [(str(x["scope"]), list(x["who"])) for x in json.loads(self._path.read_text(encoding="utf-8"))]
+            rows = json.loads(self._path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return []
-        except (OSError, ValueError, KeyError, TypeError):
-            return []
+        if not isinstance(rows, list) or not rows:  # without any there is no file
+            raise ValueError("not a list of windows")
+        return [(str(x["scope"]), list(x["who"])) for x in rows]
 
-    def _keep(self) -> None:
+    @classmethod
+    def _as_kept(cls, spec: str, who: list[int]):
+        """The scope of a window as it was written down, or None if that window is gone."""
         try:
-            if self._scopes:
-                self._path.write_text(json.dumps([{"scope": k, "who": self._who(s)} for k, s in self._scopes.items()]),
-                                      encoding="utf-8")
+            pid, created = who
+            scope = sc.WindowScope(sc.WindowBinding(int(spec.removeprefix("window:")), pid, pid, created, "", "", ""))
+        except ValueError:
+            return None
+        return None if cls._is_gone(scope) else scope
+
+    @staticmethod
+    def _is_gone(scope) -> bool:
+        """Whether its window is closed for certain. A screen that is switched off comes back."""
+        if getattr(scope, "binding", None) is None:
+            return False
+        try:
+            scope.check_alive()
+        except Exception as e:
+            return isinstance(e, sc.ScopeStale) and not isinstance(e, sc.ScopeUnread)
+        return False
+
+    def keep(self) -> None:
+        """Write them down, if that is still to be done."""
+        with self._file_lock:
+            scopes = self._scopes
+            if scopes is self._written:
+                return
+            try:
+                if scopes:
+                    new = self._path.with_suffix(".new")
+                    new.write_text(json.dumps([{"scope": k, "who": self.who(s)} for k, s in scopes.items()]),
+                                   encoding="utf-8")
+                    new.replace(self._path)  # so that there is always a whole file
+                else:
+                    self._path.unlink(missing_ok=True)
+            except OSError as e:  # they stay the person's all the same, and all() tries again
+                if not self._failed:
+                    self._note("taken_file_error", error=str(e))
+                self._failed = True
             else:
-                self._path.unlink(missing_ok=True)
-        except OSError as e:  # they stay the person's all the same, until the gateway stops
-            self._note("taken_file_error", error=str(e))
+                self._written, self._failed = scopes, False
 
     def add(self, scope) -> str:
+        """From now on it is theirs. keep() writes that down."""
         with self._lock:
             key = self.key(scope)
             self._scopes = {**self._scopes, key: scope}
-            self._keep()
             return key
 
-    def remove(self, key: str):
-        """Returns its scope, or None if the person didn't have it."""
+    def remove(self, key: str) -> bool:
+        """Whether the person had it."""
         with self._lock:
-            scope = self._scopes.get(key)
-            if scope is not None:
-                self._scopes = {k: s for k, s in self._scopes.items() if k != key}
-                self._keep()
-            return scope
+            if (scope := self._scopes.get(key)) is None:
+                return False
+            self._scopes = {k: s for k, s in self._scopes.items() if k != key}
+            self._had = {**dict(list(self._had.items())[-HAD_KEPT:]), key: scope}
+        self.keep()
+        return True
 
     def all(self) -> dict[str, object]:
         """Those that are still open, by key."""
         for key, scope in list(self._scopes.items()):
-            try:
-                scope.check_alive()
-            except Exception:
+            if self._is_gone(scope):
                 self.remove(key)
+        self.keep()
         return self._scopes
+
+    def had(self, scope) -> bool:
+        """Whether the person had this window, or one on this screen, and handed it back."""
+        return any(in_the_way(scope, theirs) for theirs in self._had.values())
 
     def __bool__(self) -> bool:
         return bool(self._scopes)
@@ -197,8 +251,10 @@ def views(leases: Iterable, taken: dict[str, object], stopped: list[str], paused
         binding = getattr(scope, "binding", None)
         try:
             bounds = scope.bounds()
-        except Exception:  # it is just closing
-            return
+        except Exception:
+            if kind != "yours" or binding:  # it is just closing
+                return
+            bounds = sc.ScreenScope(None).bounds()  # that screen is switched off, and they must be able to hand it back
         out.append(View(Taken.key(scope), binding.hwnd if binding else 0, bounds, kind, name, say, place, button))
 
     for scope in taken.values():

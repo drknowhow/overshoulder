@@ -65,6 +65,7 @@ from overshoulder.gateway.onscreen import (
     View,
     doing,
     in_the_way,
+    same_scope,
     state_of,
     views,
 )
@@ -725,8 +726,13 @@ class Gateway:
 
             scope = NarrowedScope(inner, lambda n=client.name, s=session: self.lease_limits(n, s),
                                   window_processes=self.checks.window_processes, taken=self.taken)
+            def still() -> None:
+                if self.taken.refuses(inner):  # another agent had it meanwhile, and they took it from that one
+                    raise TakenOver
+                self.leases.check_turn(client.name, request, scope)
+
             grant, lim = allowed()
-            self.leases.check_turn(client.name, request, scope)
+            still()
             approved_by = None
             if grant == "approve":
                 eff = lim.chosen
@@ -734,14 +740,11 @@ class Gateway:
                        "reason": f"{label} wants {scope.kind} scope {scope.describe()}"
                                  + (f" (limits: {eff.describe()})" if eff else ""),
                        **self._asked_about(scope, None)}
-                self.ask(req, agent if agent and not request.new else client.name,
-                         lambda: self.leases.check_turn(client.name, request, scope))
+                self.ask(req, agent if agent and not request.new else client.name, still)
                 approved_by = req.get("answered_by")
             self.checks.follow_focus()
             _, lim = allowed()  # the person may have changed that while they were asked
-            renew = bool(held and held.meta.get("scope_spec") == scope_spec
-                         and held.meta.get("session_limits") == session
-                         and getattr(held.scope, "binding", None) == binding)
+            renew = held is not None and same_scope(held.scope, scope) and held.meta.get("session_limits") == session
             presence = Presence(scope, self.checks.persons_window, self.checks.person_idle_s)
             end = self._watch_for(presence)  # before the last lease ends, so that nothing falls in between
             try:
@@ -755,9 +758,10 @@ class Gateway:
                 end and end()
             else:
                 self._follow(lease, presence, end)
-            lease.meta["scope_spec"] = scope_spec
             lease.meta["log_text"] = bool(log_text)
             lease.meta["session_limits"] = session
+            if lease is not held and self.taken.had(scope):
+                lease.meta["unseen"] = True
         except GatewayError as e:
             self.log.write("lease_refused", client=agent.label if agent else getattr(client, "name", None),
                            scope=scope_spec,
@@ -834,24 +838,25 @@ class Gateway:
         if lease is None:
             return False
         self.taken.add(lease.scope.inner)
-        presence = Presence(lease.scope, self.checks.persons_window, self.checks.person_idle_s)
-        end = self._watch_for(presence)
         self._kept.pop(lease.id, None)  # what it had open in front stays there: the person is there now
-        new = self.leases.hold(lease.id)
-        if new is None:  # it has just ended by itself
-            end and end()
-            return True
-        new.meta.update({k: lease.meta[k] for k in ("scope_spec", "log_text", "session_limits") if k in lease.meta})
-        new.meta["unseen"] = True
-        self._follow(new, presence, end)
+        new = self.leases.hold(lease.id)  # this stops it; all that takes a while comes after
+        self.taken.keep()
+        if new is not None:  # or it has just ended by itself
+            presence = Presence(new.scope, self.checks.persons_window, self.checks.person_idle_s)
+            self._follow(new, presence, self._watch_for(presence))
         return True
 
     def hand_back(self, key: str) -> bool:
-        """Agents may have this window again. The one that had it has to look at it first."""
-        if self.taken.remove(key) is None:
+        """Agents may have this window again. The one that had it has to look at it first, as has one with the whole
+        screen."""
+        if (scope := self.taken.all().get(key)) is None:
             return False
+        for a in self.leases.all():
+            if in_the_way(a.scope, scope):
+                a.meta["unseen"] = True
+        done = self.taken.remove(key)
         self._let_held_go_on()
-        return True
+        return done
 
     def _let_held_go_on(self) -> None:
         for a in self.leases.all():
@@ -1130,10 +1135,13 @@ class Gateway:
         with self._one_step(lease_id):
             try:
                 return self._run(token, lease_id, action, perform, target, params, verify, read_only, to_target)
-            except sc.OutOfScope:  # as a window is, too, that they have taken just now
-                if self.leases.is_taken(lease_id) or any(t.hwnd and self.taken.holds(t.hwnd)
-                                                         for t in (target, to_target) if t is not None):
-                    raise TakenOver from None
+            except TakenOver:
+                raise
+            except (GatewayError, sc.OutOfScope) as e:
+                # A window that they take during a step is out of scope from then on: what the step did can't be seen.
+                if self.leases.is_taken(lease_id) or isinstance(e, sc.OutOfScope) and any(
+                        t.hwnd and self.taken.holds(t.hwnd) for t in (target, to_target) if t is not None):
+                    raise TakenOver(sent=isinstance(e, (NoAnswer, TypingMismatch, VerifyFailed))) from None
                 raise
             finally:
                 if (lease := self.leases.get(lease_id)) and "doing" in lease.meta:
@@ -1213,7 +1221,7 @@ class Gateway:
                 # A hotkey goes to whatever has focus even when a ref was given, so its focus is always read.
                 if action in KEYBOARD_ACTIONS and (target is None or action == "hotkey"):
                     # The scope's own focus, which is where background keys go.
-                    focus_info = self.checks.scope_focus(scope)
+                    focus_info = self._focus_in(scope)
                     if focus_info and focus_info.get("pid"):
                         lim.check_process(self.checks.pid_process(focus_info["pid"]), "the focused control")
                     focused_pw = None if focus_info is None else focus_info["password"]
@@ -1289,7 +1297,7 @@ class Gateway:
             params["background_target"] = lambda hwnd, typing=False, menu_of=0: self._allow_background_target(
                 scope, hwnd, typing, menu_of)
             params["scope_focus"] = focus_info
-            params["focus_now"] = lambda: self.checks.scope_focus(scope)
+            params["focus_now"] = lambda: self._focus_in(scope)
             params["take_focus"] = lambda hwnd: self._take_focus(lease_id, client.name, hwnd)
             step = _Step.of(action, (target, to_target), params, focus_info)
             done = lease.meta.setdefault("steps", [])
@@ -1318,6 +1326,9 @@ class Gateway:
             except Exception as e:  # an error here must not read as if the action had failed
                 raise NoAnswer(f"{action} was sent once, but its effect could not be checked ({type(e).__name__}: "
                                f"{e}); look before you send it again") from e
+            if self.leases.is_taken(lease_id):  # what it has seen may be the person's by now
+                result = None if read_only else result
+                raise TakenOver(sent=not read_only)
             if not verdict.get("ok"):
                 raise VerifyFailed(f"{action} was sent once, but did not have the expected effect: "
                                    f"{verdict.get('expect_failed') or 'verify returned not ok'}")
@@ -1408,7 +1419,7 @@ class Gateway:
         target is, and unless the target takes it itself, any other element."""
         if action not in policy.POINTED_ACTIONS or target.own_window is not None and target.own_window():
             return {}
-        found = self.checks.element_in_scope_at(self._seen(scope, target), *target.point()) or {}
+        found = self.element_at(self._seen(scope, target), *target.point())
         pressed = {"pressed": found.get("pressed", [])}
         return {**pressed, "name": found.get("name", "")} if self._lands_on_what_is_there(action, target) else pressed
 
@@ -1559,6 +1570,30 @@ class Gateway:
         if binding is not None:
             return self.checks.app_window_at(binding.hwnd, *target.point())
         return self.checks.window_under(*target.point()) or 0
+
+    def _not_theirs(self, hwnd: int | None) -> None:
+        """Refuse what is in a window that the person has taken over, before anything is said about it."""
+        if hwnd and self.taken and self.taken.holds(self.checks.root_of(hwnd) or hwnd):
+            raise TakenOver
+
+    def element_at(self, scope, x: int, y: int) -> dict:
+        """What UI Automation shows at a point of a scope, {} if nothing. On a whole screen that may be a window of the
+        person's, also one that has just come there."""
+        whole = getattr(scope, "binding", None) is None
+        if whole:
+            self._not_theirs(self.checks.window_under(x, y))
+        found = self.checks.element_in_scope_at(scope, x, y) or {}
+        if whole:
+            self._not_theirs(self.checks.window_under(x, y))
+        return found
+
+    def _focus_in(self, scope) -> dict | None:
+        """What has the focus in a scope. On a whole screen that may be in a window of the person's."""
+        if getattr(scope, "binding", None) is None:
+            self._not_theirs(self.checks.foreground())
+        info = self.checks.scope_focus(scope)
+        self._not_theirs((info or {}).get("hwnd"))
+        return info
 
     @staticmethod
     def _seen(scope, target: Target):
@@ -1932,6 +1967,8 @@ class Gateway:
             # From here on the point means this window: it is the one judged, shown and clicked, and a dialog
             # that opens over the point after an approval counts as a change.
             target = replace(target, hwnd=self._point_window(scope, target))
+        elif target.kind != "element" and binding is None:
+            self._not_theirs(self._point_window(scope, target))
         if target.hwnd and not scope.owns_window(target.hwnd):
             raise sc.OutOfScope(f"target window {target.hwnd:#x} is not in scope")
         self._require_unprotected_target(target)

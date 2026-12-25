@@ -18,11 +18,17 @@ from overshoulder.service import Service  # noqa: E402
 from tests.test_gateway import Clock, FakeScope, ok_checks  # noqa: E402
 
 
+def scope_of(spec):
+    n = int(spec.split(":")[1])
+    scope = FakeScope(owned=[n])
+    scope.binding = SimpleNamespace(hwnd=n, pid=1, process="app.exe", app=None)
+    return scope
+
+
 @pytest.fixture
 def desk(tmp_path):
     clock = Clock()
-    gw = gateway_for_tests(tmp_path, leases=LeaseManager(clock), checks=ok_checks(),
-                           scope_factory=lambda spec: FakeScope(owned=[int(spec.split(":")[1])]))
+    gw = gateway_for_tests(tmp_path, leases=LeaseManager(clock), checks=ok_checks(), scope_factory=scope_of)
     token = gw.registry.add("editor", window="allow")
     return Service(gw, tmp_path / "shots"), token, gw.registry.authenticate(token), clock
 

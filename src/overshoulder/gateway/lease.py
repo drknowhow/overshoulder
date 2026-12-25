@@ -27,6 +27,7 @@ MAX_TTL_S = 600.0
 # A queued client that stops retrying loses its place, so an abandoned request cannot block everyone.
 QUEUE_STALE_S = 30.0
 TAKEN = "the person took over this window"
+KEPT = ("log_text", "session_limits")  # what of Lease.meta goes on in the next lease of an agent
 HELD_S = 1800.0  # how long an agent keeps its place while the person has its window
 NOTICE_S = 300.0  # and how long it has to find out that they have handed it back
 # The watchdog's pause while the person uses the PC. It holds back only actions that need their real
@@ -294,8 +295,9 @@ class LeaseManager:
                     raise LeaseInvalid("take_scope needs a session for this client")
             owner = request.session if request else client
             self.check_stopped(request, client)
-            others = [a for a in self._leases.values() if a.owner != owner and not a.held]  # those only wait
-            in_the_way = next((a for a in others if self._clash(a.scope, scope)), None)
+            others = [a for a in self._leases.values() if a.owner != owner]
+            working = [a for a in others if not a.held]  # one on hold keeps its place, but nobody from a window
+            in_the_way = next((a for a in working if self._clash(a.scope, scope)), None)
             free = self._places() - len(others)
             if in_the_way or free <= 0:
                 a = in_the_way or others[0]
@@ -317,7 +319,7 @@ class LeaseManager:
                     continue
                 wants = self._wants.get(head)
                 # A place is kept for one who can take it and has none yet.
-                free -= head not in holders and not any(self._clash(a.scope, wants) for a in others)
+                free -= head not in holders and not any(self._clash(a.scope, wants) for a in working)
                 if free <= 0 or self._clash(wants, scope):
                     raise LeaseBusy("another session is first in the queue",
                                     holder=head.label if isinstance(head, Session) else head,
@@ -342,6 +344,17 @@ class LeaseManager:
             new = Lease(secrets.token_urlsafe(12), client, scope, ttl_s, now + ttl_s, now, session=session, place=place)
             self._leases[new.id] = new
             return new
+
+    def _next(self, a: Lease, reason: str, **changes) -> Lease:
+        """End a lease, and with it all that it allowed or was asked, and give the agent another for the same window. It
+        has seen nothing of that yet."""
+        self._end(a, reason)
+        now = self._clock()
+        new = Lease(secrets.token_urlsafe(12), a.client, a.scope, a.ttl_s, **{
+            "expires_at": a.expires_at, "acquired_at": now, "session": a.session, "place": a.place,
+            "meta": {**{k: a.meta[k] for k in KEPT if k in a.meta}, "unseen": True}, **changes})
+        self._leases[new.id] = new
+        return new
 
     def _position(self, client: str | Session, scope=None) -> int:
         if client not in self._queue:
@@ -380,12 +393,7 @@ class LeaseManager:
             a = self.get(lease_id)
             if a is None or a.held:
                 return None
-            self._end(a, TAKEN)
-            now = self._clock()
-            new = Lease(secrets.token_urlsafe(12), a.client, a.scope, a.ttl_s, now + HELD_S, now, session=a.session,
-                        place=a.place, held=True)
-            self._leases[new.id] = new
-            return new
+            return self._next(a, TAKEN, held=True, expires_at=self._clock() + HELD_S)
 
     def is_taken(self, lease_id: str) -> bool:
         """Whether the person has ended this lease by taking its window over."""

@@ -20,12 +20,14 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from typing import Any
 
 from overshoulder.driver import windows as w
 from overshoulder.driver.windows import Rect
-from overshoulder.gateway.errors import GatewayError, Narrowed
+from overshoulder.gateway.errors import GatewayError, Narrowed, TakenOver
 
 TYPING_ACTIONS = frozenset({"type", "set_value", "hotkey"})
+PICTURE_TRIES = 4  # of the screen, while a window on it moves that must not be shown
 LIMIT_KEYS = ("read_only", "no_typing", "deny_processes")
 
 # Programs that run commands, change the system or hold passwords. A scope on one would let an agent do
@@ -241,6 +243,8 @@ class NarrowedScope:
         the capture is refused instead."""
         binding = getattr(self.inner, "binding", None)
         if binding is not None:
+            if self._is_theirs(binding.hwnd):
+                raise TakenOver
             roots = [(h, None) for h in self._window_roots(binding.hwnd)]
         else:
             area = self.inner.bounds()
@@ -307,6 +311,22 @@ def capture_rects(scope) -> list[Rect]:
     if getattr(scope, "binding", None) is not None:
         return secrets
     return hidden_rects(scope) + secrets
+
+
+def masked(scope, bounds: Rect, grab: Callable[[Rect], Any]):
+    """What grab(bounds) shows of a scope, black where it must show nothing; None if grab() gives nothing. Raises
+    CaptureRefused if that can't be told: a window of the person's that moves would show in its old place."""
+    hidden = [] if getattr(scope, "binding", None) is not None else hidden_rects(scope)
+    for _ in range(PICTURE_TRIES):
+        img = grab(bounds)
+        if img is None:
+            return None
+        if getattr(scope, "binding", None) is not None:
+            return black_out(img, bounds, capture_rects(scope))
+        before, hidden = hidden, hidden_rects(scope)
+        if set(before) == set(hidden):
+            return black_out(img, bounds, hidden + capture_rects(scope))
+    raise CaptureRefused("a window that must not be shown is moving, so the screen is not captured; try again")
 
 
 def black_out(img, origin: Rect, rects: list[Rect]):

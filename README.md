@@ -295,9 +295,11 @@ refusal is logged.
   when agents are stopped. **Take over** gives you the window for yourself: what the agent is doing stops, its
   permissions and open question are gone, and until you press **Hand back** no agent can act in that window, list it,
   wait for it or see it in a picture of the whole screen. Then the agent has to look at it again before it goes on.
-  This also survives a restart of Overshoulder. Only a real press of the mouse counts, not one from an agent. The badge
-  never takes your keyboard, lies under whatever covers the agent's window, and is in no screenshot or recording. If it
-  covers something, drag it to the side. You can switch badges off on the settings page.
+  This also survives a restart of Overshoulder. A click that Overshoulder makes for an agent doesn't press the badge,
+  nor does a message that a program sends it. A click from another program that works the mouse, such as remote control,
+  counts as yours, and the log says so. The badge never takes your keyboard, lies under whatever covers the agent's
+  window, and is in no screenshot or recording. If it covers something, drag it to the side. You can switch badges off
+  on the settings page.
 - **The person always wins.** While you use the mouse or keyboard, agents keep to background work,
   and anything that needs your real input waits until you've been idle for a few seconds. Touching
   them during such an action stops it. If Overshoulder can't watch for your input, it doesn't use
