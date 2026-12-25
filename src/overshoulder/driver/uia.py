@@ -26,9 +26,10 @@ from overshoulder.driver.windows import Rect
 try:  # pywinauto is Windows-only; import lazily-safe for type checkers on other platforms
     from _ctypes import COMError  # not from comtypes: imported before pywinauto, it would set COM to STA
 
+    from pywinauto.uia_defines import NoPatternInterfaceError
     from pywinauto.uia_element_info import UIAElementInfo
 except ImportError:  # pragma: no cover
-    COMError, UIAElementInfo = OSError, None
+    COMError, NoPatternInterfaceError, UIAElementInfo = OSError, OSError, None
 
 
 def _rect(info) -> Rect:
@@ -501,14 +502,18 @@ def default_action(hwnd: int) -> None:
         comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
         try:
             button = ctypes.POINTER(IDispatch)()
-            ctypes.oledll.oleacc.AccessibleObjectFromWindow(wt.HWND(hwnd), wt.DWORD(OBJID_CLIENT),
-                                                            ctypes.byref(IDispatch._iid_), ctypes.byref(button))
+            try:
+                ctypes.oledll.oleacc.AccessibleObjectFromWindow(wt.HWND(hwnd), wt.DWORD(OBJID_CLIENT),
+                                                                ctypes.byref(IDispatch._iid_), ctypes.byref(button))
+            except OSError as e:
+                raise bg.BackgroundUnsupported(f"the button has no accessible object ({e})") from e
             button.Invoke(DODEFAULTACTION, 0)
             del button
         finally:
             comtypes.CoUninitialize()
 
-    _answered(lambda: bg.in_app(hwnd, press, 0.25), REFUSALS - RAN_AND_FAILED)
+    with bg.without_their_keys(hwnd):
+        _answered(lambda: bg.in_app(hwnd, press, 0.25), REFUSALS - RAN_AND_FAILED)
 
 
 def invoke(el: Element) -> None:

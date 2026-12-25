@@ -390,19 +390,23 @@ def test_a_window_is_brought_forward_until_it_is_there(monkeypatch, busy):
 
 
 BOX, FIELD, IN_DIALOG, OTHER_FIELD = 0x23, 0x24, 0x25, 0x26  # FIELD lies in BOX, as in a combo box
+PAGE, PALETTE = 0x27, 0x28  # a web page in APP, which is a program of its own; a window of APP that never is active
 
 
 @pytest.fixture
 def lost(monkeypatch):
     """An app that had the focus on FIELD and has none any more, and what changes that: focus is what has it now."""
-    now = SimpleNamespace(focus=0, hidden=set(), closed=set(), tops={BOX: APP, FIELD: APP, IN_DIALOG: DIALOG})
-    monkeypatch.setattr(bg, "_had_focus", {})
+    now = SimpleNamespace(focus=0, hidden=set(), closed=set(),
+                          tops={BOX: APP, FIELD: APP, PAGE: APP, IN_DIALOG: DIALOG})
+    monkeypatch.setattr(bg, "_had_focus", [])
     monkeypatch.setattr(bg, "thread_focus", lambda top: now.focus)
-    monkeypatch.setattr(bg, "thread_of", lambda h: PIDS.get(now.tops.get(h, h), 0))
+    monkeypatch.setattr(bg, "thread_of", lambda h: 9 if h == PAGE else PIDS.get(now.tops.get(h, h), 0))
     monkeypatch.setattr(bg, "root_of", lambda h: now.tops.get(h, h))
-    monkeypatch.setattr(bg, "user32", SimpleNamespace(IsWindowVisible=lambda h: h not in now.hidden,
-                                                      IsChild=lambda parent, h: (parent, h) == (BOX, FIELD)))
-    monkeypatch.setattr(bg.w, "is_owned_by", lambda h, owner: (h, owner) == (DIALOG, APP))
+    monkeypatch.setattr(bg, "user32", SimpleNamespace(
+        IsWindowVisible=lambda h: h not in now.hidden, IsChild=lambda parent, h: (parent, h) == (BOX, FIELD),
+        GetWindowLongW=lambda h, _what: bg.WS_EX_NOACTIVATE if h == PALETTE else 0,
+        GetAsyncKeyState=lambda key: 0, GetSystemMetrics=lambda what: 0))
+    monkeypatch.setattr(bg.w, "is_owned_by", lambda h, owner: owner == APP and h in (DIALOG, PALETTE))
     monkeypatch.setattr(bg.w, "closed_to_input", lambda h: h in now.closed)
     monkeypatch.setattr(bg.w, "class_name", lambda h: "")
     monkeypatch.setattr(bg, "_visible_edit_children", lambda top: [])
@@ -472,27 +476,49 @@ def test_each_window_of_an_app_has_its_own_focus(lost):
     assert bg.focus_of(NEW) == OTHER_FIELD and bg.focus_of(APP) == FIELD
 
 
-def test_only_the_last_windows_are_remembered(lost):
+def test_a_control_of_another_program_in_the_window_counts_too(lost):
+    bg.note_focus(PAGE)
+    assert bg.input_window(APP) == PAGE
+    bg.note_focus(FIELD)
+    assert bg.input_window(APP) == FIELD
+
+
+def test_only_the_last_windows_are_remembered(lost, monkeypatch):
+    monkeypatch.setattr(bg, "HAD_FOCUS", 8)
     for h in range(0x100, 0x120):
         lost.tops[h] = APP
         bg.note_focus(h)
         bg.note_focus(h)
-    [had] = bg._had_focus.values()
-    assert had == list(range(0x118, 0x120))
+    assert bg._had_focus == list(range(0x118, 0x120))
 
 
-@pytest.mark.parametrize("clicked, keys_go_to", [(APP, APP), (BOX, FIELD), (DIALOG, DIALOG)])
-def test_a_click_in_another_window_of_the_app_takes_the_keys_along(lost, monkeypatch, clicked, keys_go_to):
-    """Some toolkits keep it to themselves which of their controls has the focus, so nothing else tells."""
+@pytest.mark.parametrize("clicked, first, keys_go_to", [
+    (APP, [IN_DIALOG], FIELD),  # back from the dialog, to where the focus was in that window
+    (APP, [PAGE, IN_DIALOG], PAGE), (BOX, [], FIELD), (DIALOG, [], DIALOG), (PALETTE, [], FIELD)])
+def test_a_click_in_another_window_of_the_app_takes_the_keys_along(lost, monkeypatch, clicked, first, keys_go_to):
+    """Some toolkits keep it to themselves which of their controls has the focus, so nothing else tells. A palette that
+    is never active takes none."""
     monkeypatch.setattr(bg, "deepest_child_at", lambda top, x, y: clicked)
     monkeypatch.setattr(bg, "_client_lparam", lambda h, x, y: 0)
     bg.user32.PostMessageW = lambda *a: True
-    if clicked == APP:
-        bg.note_focus(IN_DIALOG)
+    for h in first:
+        bg.note_focus(h)
     bg.post_click(lost.tops.get(clicked, clicked), 5, 5)
     assert bg.input_window(APP) == keys_go_to
     bg.note_focus(IN_DIALOG)  # what the click does comes after it
     assert bg.input_window(APP) == IN_DIALOG
+
+
+@pytest.mark.parametrize("known", [[], [APP], [FIELD]])
+def test_a_click_takes_the_keys_to_a_window_that_draws_its_controls(lost, monkeypatch, known):
+    """From a dialog of it. Nothing in that window is known, or the window itself, or a control that is hidden now."""
+    monkeypatch.setattr(bg, "deepest_child_at", lambda top, x, y: APP)
+    monkeypatch.setattr(bg, "_client_lparam", lambda h, x, y: 0)
+    bg.user32.PostMessageW = lambda *a: True
+    lost.hidden = {FIELD}
+    bg._had_focus[:] = [*known, IN_DIALOG]
+    bg.post_click(APP, 5, 5)
+    assert bg.focus_of(APP) == APP
 
 
 @pytest.mark.parametrize("why", ["hidden", "closed", "moved"])

@@ -63,6 +63,7 @@ from overshoulder.gateway.errors import (
     TypingMismatch,
     Unavailable,
 )
+from overshoulder.scope import ScopeError
 
 METHODS = ("auto", "background", "input")
 PRESSABLE = {"button", "menuitem", "hyperlink", "splitbutton", "checkbox", "radiobutton", "tabitem", "listitem",
@@ -145,18 +146,18 @@ class Ladder:
             if uia.greyed_out(el):
                 raise bg.Unavailable(bg.GREYED_OUT)
             result = self._guarded(hwnd, fn)
-        except (GatewayError, ValueError):  # stopped on the way, or a value the control can't take
+        except (GatewayError, ScopeError, ValueError):  # stopped on the way, or a value the control can't take
             raise
         except bg.Unavailable as e:
             self._attempt(name, False, "unavailable")
             raise Unavailable(f"{name}: not done: {e}") from e
-        except bg.NoAnswer as e:
-            if not w.is_window(hwnd):
-                return None  # it closed its window, which is an answer
-            why = str(e)
-        except Exception as e:
+        except (bg.BackgroundUnsupported, uia.COMError, uia.NoPatternInterfaceError) as e:
             self._attempt(name, False, str(e) if isinstance(e, bg.BackgroundUnsupported) else type(e).__name__)
             raise _NotSent(str(e)) from e
+        except Exception as e:  # NoAnswer, or an error that nobody expected and that doesn't say how far it got
+            if not w.is_window(hwnd):
+                return None  # it closed its window, which is an answer
+            why = str(e) if isinstance(e, bg.NoAnswer) else f"it broke off ({type(e).__name__}: {e})"
         else:
             if self._took_it(hwnd):
                 return result
@@ -259,13 +260,19 @@ class Ladder:
     def focus_window(self, top: int) -> int:
         return bg.input_window(top)
 
+    def _keys_window(self) -> int:
+        """Where keys without a target go: the control with the focus in the scope's window, or in the window in front
+        if the scope is a screen. 0 if there is none."""
+        top = getattr(getattr(self.scope, "binding", None), "hwnd", 0) or w.foreground()
+        return self.focus_window(top) if top else 0
+
     def _judged_window(self) -> int:
         """The window with the focus that the gateway judged the keys for; 0 if it judged none."""
         return (self.p.get("scope_focus") or {}).get("hwnd") or 0
 
-    def _require_same_focus(self, top: int) -> None:
+    def _require_same_focus(self) -> None:
         """Right before keys go out: a dialog that has opened since they were judged may have the focus by now."""
-        if self._judged_window() and self.focus_window(top) != self._judged_window():
+        if self._judged_window() and self._keys_window() != self._judged_window():
             raise TargetChanged("the focus moved to another control since the keys were checked; observe again")
 
     # -- actions ---------------------------------------------------------------------------------
@@ -307,9 +314,15 @@ class Ladder:
         kind = getattr(el.info, "control_type", None) or ""
         if cls != "button" and bg.give_focus(hwnd, kind, to_press=True):
             self.p["focused"] = True
-            self._gate()  # the app has checked and stored what was typed, and may have changed the button with that
-            if judge := self.p.get("judge"):
-                judge()
+            try:  # the app has checked and stored what was typed, and may have changed the button with that
+                self._gate()
+                if judge := self.p.get("judge"):
+                    judge()
+            except (GatewayError, ScopeError):
+                raise
+            except Exception as e:  # which must not read as if this method had reached nothing
+                raise TargetStale(f"the control could not be checked again ({type(e).__name__}: {e}); observe "
+                                  "again") from e
             bg.require_open(hwnd)
             if cls.startswith("windowsforms10.button.") and kind == "Button":
                 press = uia.default_action
@@ -326,12 +339,15 @@ class Ladder:
         return now
 
     def invoke(self, el, target=None) -> Outcome:
-        done = self._rungs(el, ["button_message", "uia_invoke", "uia_toggle", "uia_select"])
+        done, why = self._rungs(el, ["button_message", "uia_invoke", "uia_toggle", "uia_select"]), ""
         if done is None and target is not None and uia.takes_a_click(el):
-            return self.press(el, target)
+            try:
+                return self._click_posted(el, self._where_now(target))
+            except _NotSent as e:
+                why = f", nor a click that is sent to its window ({e})"
         if done is None:
             raise PatternUnsupported(f"this control takes none of Invoke, Toggle or Select through UI "
-                                     f"Automation; {INSTEAD['invoke']}")
+                                     f"Automation{why}; {INSTEAD['invoke']}")
         return done
 
     def select(self, el) -> Outcome:
@@ -354,24 +370,28 @@ class Ladder:
         if rungs and (done := self._rungs(el, rungs)) is not None:
             return done
         target = self._where_now(target)
-        x, y = target.point()
         if self.method != "input":
-            top = self._shown_in(self.window_of(target), el, menus=count == 1)
-            child = bg.deepest_child_at(top, x, y)
-            self.p["background_target"](child, menu_of=self._window(el))
-            region = Rect(x - REGION, y - REGION, x + REGION, y + REGION)
-            before = capture.window_image(top, region)
             try:
-                self._send("posted_click", top, lambda: bg.post_click(top, x, y, button, count), self._native(el), el)
-                return self._posted("posted_click", top, region, before)
+                return self._click_posted(el, target, button, count)
             except _NotSent as e:
                 self._no_background_left(str(e))
         with self.p["borrow"]() as b:
             self._gate()
             b.check()
-            inp.click(x, y, button=button, count=count)
+            inp.click(*target.point(), button=button, count=count)
         self._borrowed(b, "real_click")
         return self._done("real_click", background=False)
+
+    def _click_posted(self, el, target, button: str = "left", count: int = 1) -> Outcome:
+        """Post a click to the window that the target lies in. _NotSent if that one takes none."""
+        x, y = target.point()
+        top = self._shown_in(self.window_of(target), el, menus=count == 1)
+        child = bg.deepest_child_at(top, x, y)
+        self.p["background_target"](child, menu_of=self._window(el))
+        region = Rect(x - REGION, y - REGION, x + REGION, y + REGION)
+        before = capture.window_image(top, region)
+        self._send("posted_click", top, lambda: bg.post_click(top, x, y, button, count), self._native(el), el)
+        return self._posted("posted_click", top, region, before)
 
     @staticmethod
     def _shown_in(top: int, el, menus: bool = False) -> int:
@@ -429,7 +449,6 @@ class Ladder:
     def type_text(self, el, text: str, target=None) -> Outcome:
         if self.method == "input":
             return self._real_type(el, text)
-        top = getattr(getattr(self.scope, "binding", None), "hwnd", 0)
         if el is not None:
             hwnd, why = self._letters_for(el, target)
             if why:
@@ -437,9 +456,7 @@ class Ladder:
                 self._no_background_left(f"posted text goes to whatever has the focus, and {why}")
                 return self._real_type(el, text)
         else:
-            hwnd = self._judged_window() or (self.focus_window(top) if top else 0)
-        if not hwnd and getattr(self.scope, "binding", None) is None:
-            hwnd = self.focus_window(w.foreground())  # screen scope: the foreground app's focus
+            hwnd = self._judged_window() or self._keys_window()
         if not hwnd:
             self._no_background_left("no window to send keys to")
             return self._real_type(el, text)
@@ -470,7 +487,7 @@ class Ladder:
 
         def send(name: str):
             if el is None:
-                self._require_same_focus(top)
+                self._require_same_focus()
             return sends[name]()
 
         why = "the app did not accept posted characters"
@@ -588,13 +605,11 @@ class Ladder:
 
     def hotkey(self, combo: str) -> Outcome:
         if self.method != "input":
-            binding = getattr(self.scope, "binding", None)
-            top = binding.hwnd if binding is not None else w.foreground()
-            hwnd = self._judged_window() or self.focus_window(top)
+            hwnd = self._judged_window() or self._keys_window()
             self.p["background_target"](hwnd)
 
             def send() -> None:
-                self._require_same_focus(top)
+                self._require_same_focus()
                 bg.post_hotkey(hwnd, combo)
 
             try:
@@ -617,7 +632,7 @@ class Ladder:
         try:
             result = self._send(name, self._window(el), fn, uia.control_window(el), el)
         except _NotSent as e:
-            if type(e.__cause__).__name__ != "NoPatternInterfaceError":
+            if not isinstance(e.__cause__, uia.NoPatternInterfaceError):
                 raise GatewayError(f"the control refused {name} ({type(e.__cause__).__name__}: {e})") from e
             action = name.removeprefix("uia_")
             raise PatternUnsupported(f"this control has no {action.capitalize()} pattern in UI Automation; "

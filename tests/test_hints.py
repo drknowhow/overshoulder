@@ -143,7 +143,7 @@ def test_a_press_skips_ahead_of_a_pattern_the_app_lacks(env, monkeypatch):  # no
 
     def no_invoke(el):
         calls.append("uia_invoke")
-        raise RuntimeError("no invoke pattern")
+        raise A.uia.NoPatternInterfaceError
 
     monkeypatch.setattr(A.uia, "invoke", no_invoke)
     monkeypatch.setattr(A.uia, "toggle", calls.hook("uia_toggle"))

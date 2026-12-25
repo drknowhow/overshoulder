@@ -45,9 +45,12 @@ MK_LBUTTON, MK_RBUTTON = 0x0001, 0x0002
 SMTO_NORMAL = 0x0000
 ERROR_ACCESS_DENIED, ERROR_TIMEOUT = 5, 1460
 CWP_SKIPINVISIBLE, CWP_SKIPDISABLED, CWP_SKIPTRANSPARENT = 0x0001, 0x0002, 0x0004
-GA_ROOT = 2
-GWL_STYLE = -16
+GA_ROOT, GW_HWNDNEXT = 2, 2
+GWL_STYLE, GWL_EXSTYLE = -16, -20
+WS_EX_TRANSPARENT, WS_EX_NOACTIVATE = 0x00000020, 0x08000000
+BS_TYPE, BS_GROUPBOX = 0xF, 0x7
 ES_PASSWORD, ES_READONLY, ES_WANTRETURN = 0x0020, 0x0800, 0x1000
+SM_SWAPBUTTON = 23
 VK_SHIFT, VK_CONTROL, VK_MENU = 0x10, 0x11, 0x12
 LEFT = {VK_SHIFT: 0xA0, VK_CONTROL: 0xA2, VK_MENU: 0xA4}  # the left one of each
 # The mouse buttons, Shift, Ctrl and Alt, also each side of them, and the Windows keys.
@@ -176,15 +179,30 @@ class GUITHREADINFO(ctypes.Structure):
                 ("hwndCaret", wt.HWND), ("rcCaret", wt.RECT)]
 
 
+def _gui(hwnd: int) -> GUITHREADINFO:
+    """What Windows says about the thread of a window: which of its windows is active, has the focus or shows a menu.
+    Threads whose windows lie in each other share all of that, and which keys are down. Empty if the window is gone."""
+    info = GUITHREADINFO(cbSize=ctypes.sizeof(GUITHREADINFO))
+    if thread := thread_of(hwnd):  # 0 would stand for the one in front
+        user32.GetGUIThreadInfo(thread, ctypes.byref(info))
+    return info
+
+
 def thread_focus(top_hwnd: int) -> int:
     """The window that has keyboard focus inside top_hwnd's own thread (kept even in the background)."""
-    gti = GUITHREADINFO(cbSize=ctypes.sizeof(GUITHREADINFO))
-    if not user32.GetGUIThreadInfo(thread_of(top_hwnd), ctypes.byref(gti)):
-        return 0
-    return gti.hwndFocus or 0
+    return _gui(top_hwnd).hwndFocus or 0
 
 
-_had_focus: dict[int, list[int]] = {}  # the thread of an app -> windows that got the focus there, the last one last
+def _beside(hwnd: int) -> bool:
+    """Whether the window in front is another one of the same app thread. Somebody who works there would get the keys
+    that an agent holds down, and lose the focus that it moves."""
+    front = user32.GetForegroundWindow() or 0
+    return bool(front) and root_of(front) != root_of(hwnd) and _gui(hwnd).hwndActive == front
+
+
+_had_focus: list[int] = []  # windows of any app that got the focus, the last one last
+_had_lock = threading.Lock()
+HAD_FOCUS = 500  # so many of them are remembered
 _follower: threading.Thread | None = None
 _follow_lock = threading.Lock()
 
@@ -225,16 +243,17 @@ def note_focus(hwnd: int) -> None:
 
 
 def _remember(hwnd: int) -> None:
-    thread = thread_of(hwnd)
-    _had_focus[thread] = [h for h in _had_focus.get(thread, []) if h != hwnd][-7:] + [hwnd]
+    with _had_lock:
+        _had_focus[:] = [*(h for h in _had_focus if h != hwnd), hwnd][-HAD_FOCUS:]
 
 
 def _takes_the_keys(clicked: int) -> None:
-    """A click takes the keys along to the window of the app that it is in. Some toolkits don't show that (Qt); when a
-    control gets the focus for the click, that is noted after this."""
-    top, had = root_of(clicked) or clicked, _had_focus.get(thread_of(clicked))
-    if not had or root_of(had[-1]) != top:
-        _remember(top)
+    """A click takes the keys along to the window of the app that it is in, where the control gets them that had them
+    last. Some toolkits don't show that (Qt). When the click gives another control the focus, that is noted after this.
+    One in a palette that is never activated takes nothing along."""
+    top = root_of(clicked) or clicked
+    if not user32.GetWindowLongW(top, GWL_EXSTYLE) & WS_EX_NOACTIVATE:
+        _remember(next((h for h in reversed(list(_had_focus)) if root_of(h) == top and user32.IsWindowVisible(h)), top))
 
 
 def focus_of(top: int) -> int:
@@ -242,7 +261,7 @@ def focus_of(top: int) -> int:
     dialog of it that got it last and is still shown. 0 if that isn't known, or it can't get keys now."""
     if focus := thread_focus(top):
         return focus
-    for last in reversed(_had_focus.get(thread_of(top), [])):
+    for last in reversed(list(_had_focus)):
         home = root_of(last)
         if home and (home == top or w.is_owned_by(home, top)) and user32.IsWindowVisible(last):
             return 0 if w.closed_to_input(last) else last
@@ -261,10 +280,7 @@ GUI_INMENUMODE, GUI_SYSTEMMENUMODE, GUI_POPUPMENUMODE = 0x4, 0x8, 0x10
 
 def in_menu_mode(top_hwnd: int) -> bool:
     """A Win32 menu (menu bar, popup or system menu) is open in top_hwnd's thread."""
-    gti = GUITHREADINFO(cbSize=ctypes.sizeof(GUITHREADINFO))
-    if not user32.GetGUIThreadInfo(thread_of(top_hwnd), ctypes.byref(gti)):
-        return False
-    return bool(gti.flags & (GUI_INMENUMODE | GUI_SYSTEMMENUMODE | GUI_POPUPMENUMODE))
+    return bool(_gui(top_hwnd).flags & (GUI_INMENUMODE | GUI_SYSTEMMENUMODE | GUI_POPUPMENUMODE))
 
 
 def open_menus(top_hwnd: int) -> list[int]:
@@ -352,6 +368,11 @@ def is_button(hwnd: int) -> bool:
     return kind.value == "Button" or is_button_class(hwnd) and bool(dialog_code(hwnd, DLGC_BUTTON) & DLGC_BUTTON)
 
 
+def is_group_box(hwnd: int) -> bool:
+    """The frame around controls in a classic dialog, which is a kind of button to Windows."""
+    return w.class_name(hwnd) == "Button" and user32.GetWindowLongW(hwnd, GWL_STYLE) & BS_TYPE == BS_GROUPBOX
+
+
 def is_password_edit(hwnd: int) -> bool:
     """Also one that a toolkit such as WinForms or Delphi has built on that of Windows."""
     return "edit" in w.class_name(hwnd).lower() and bool(user32.GetWindowLongW(hwnd, GWL_STYLE) & ES_PASSWORD)
@@ -362,13 +383,24 @@ def deepest_child_at(top: int, x: int, y: int) -> int:
     none that is disabled: the click goes to the window behind it."""
     h = top
     for _ in range(32):
-        pt = wt.POINT(x, y)
-        user32.ScreenToClient(h, ctypes.byref(pt))
-        c = user32.ChildWindowFromPointEx(h, pt, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT)
-        if not c or c == h:
+        if not (c := _child_at(h, x, y)):
             return h
         h = c
     return h
+
+
+def _child_at(parent: int, x: int, y: int) -> int:
+    """The child of a window that gets a click at a screen point, or 0. A group box gets none itself. In classic dialogs
+    it lies over the controls that it frames, which are not its children there."""
+    pt = wt.POINT(x, y)
+    user32.ScreenToClient(parent, ctypes.byref(pt))
+    c = user32.ChildWindowFromPointEx(parent, pt, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT)
+    while c and c != parent and is_group_box(c) and not _child_at(c, x, y):
+        c = w.user32.GetWindow(c, GW_HWNDNEXT)
+        while c and not (user32.IsWindowVisible(c) and user32.IsWindowEnabled(c) and w.window_rect(c).contains(x, y)
+                         and not user32.GetWindowLongW(c, GWL_EXSTYLE) & WS_EX_TRANSPARENT):
+            c = w.user32.GetWindow(c, GW_HWNDNEXT)
+    return 0 if c == parent else c or 0
 
 
 def in_client(hwnd: int, x: int, y: int) -> bool:
@@ -399,13 +431,14 @@ def post_click(top: int, x: int, y: int, button: str = "left", count: int = 1) -
     lp = _client_lparam(target, x, y)
     down, up, mk = (WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON) if button == "right" else \
         (WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON)
-    _post(target, WM_MOUSEMOVE, 0, lp)
-    _takes_the_keys(target)
-    _post(target, down, mk, lp)
-    _post(target, up, 0, lp, begun=True)
-    if count == 2 and button == "left":
-        _post(target, WM_LBUTTONDBLCLK, MK_LBUTTON, lp, begun=True)
-        _post(target, WM_LBUTTONUP, 0, lp, begun=True)
+    with without_their_keys(target):
+        _post(target, WM_MOUSEMOVE, 0, lp)
+        _takes_the_keys(target)
+        _post(target, down, mk, lp)
+        _post(target, up, 0, lp, begun=True)
+        if count == 2 and button == "left":
+            _post(target, WM_LBUTTONDBLCLK, MK_LBUTTON, lp, begun=True)
+            _post(target, WM_LBUTTONUP, 0, lp, begun=True)
     return target
 
 
@@ -417,15 +450,16 @@ def post_drag(top: int, x0: int, y0: int, x1: int, y1: int, abort: Callable[[], 
     while the child holds the mouse capture during a real drag. Many apps (Tk among them) read the left
     button from their thread's key state rather than from the message, so it is set down in that
     thread's state while the press and the moves are taken, and up again before the release is posted;
-    a release taken while the state still says down would never be seen. The person's own thread is
-    never attached. If abort raises on the way, the button is let go at the start point, so nothing is
+    a release taken while the state still says down would never be seen. If abort raises on the way, or
+    the person goes to another window of the app, the button is let go at the start point, so nothing is
     dropped midway."""
     from overshoulder.driver.input import drag_path
     target = deepest_child_at(top, x0, y0)
     cls = w.class_name(target)
     if cls in NO_POSTED_MOUSE or cls in NO_POSTED_DRAG:
         raise BackgroundUnsupported(f"{cls} follows the real mouse during a drag; posted messages cannot drag in it")
-    with _keys_down(thread_of(target), [VK_LBUTTON]):
+    held = {k: k == VK_LBUTTON for k in HELD}
+    with _keys_down(target, [VK_LBUTTON]):
         reached = False
         try:
             _post(target, WM_MOUSEMOVE, 0, _client_lparam(target, x0, y0))
@@ -435,6 +469,9 @@ def post_drag(top: int, x0: int, y0: int, x1: int, y1: int, abort: Callable[[], 
             for x, y in drag_path(x0, y0, x1, y1, steps):
                 if abort:
                     abort()
+                if _beside(target):
+                    raise NoAnswer("the person went to another window of the app, so it was let go where it started")
+                _set_keys(held)  # the person may have used their mouse or keys since
                 _post(target, WM_MOUSEMOVE, MK_LBUTTON, _client_lparam(target, x, y), begun=True)
                 time.sleep(step_s)
             time.sleep(hold_s)  # the app takes the last moves, and a drop target sees the hover, before the release
@@ -443,7 +480,10 @@ def post_drag(top: int, x0: int, y0: int, x1: int, y1: int, abort: Callable[[], 
             reached = True
         finally:
             ex, ey = (x1, y1) if reached else (x0, y0)
-            _set_keys({VK_LBUTTON: False})
+            if not reached:  # some apps leave the thing where the last move was
+                user32.PostMessageW(target, WM_MOUSEMOVE, MK_LBUTTON, _client_lparam(target, x0, y0))
+                time.sleep(step_s)
+            _set_keys(dict.fromkeys(HELD, False))
             posted = user32.PostMessageW(target, WM_LBUTTONUP, 0, _client_lparam(target, ex, ey))
             time.sleep(0.2)  # let the app take the release while the state still matches it
         if not posted:
@@ -531,8 +571,8 @@ def give_focus(hwnd: int, kind: str = "", to_press: bool = False) -> bool:
     kind: its control type. A radio button presses itself when it gets the focus, but not from a click: one that
     Windows draws can be told so, and one of .NET looks whether the mouse button is down. to_press: it is only to be
     pressed, for which it need not keep the focus."""
-    them, top, front = thread_of(hwnd), root_of(hwnd), user32.GetForegroundWindow() or 0
-    if user32.IsIconic(top) or front and thread_of(front) == them and root_of(front) != top:
+    top = root_of(hwnd)
+    if user32.IsIconic(top) or _beside(hwnd):
         return False
 
     def there() -> bool:
@@ -548,7 +588,7 @@ def give_focus(hwnd: int, kind: str = "", to_press: bool = False) -> bool:
         if button:
             _sending.SendNotifyMessageW(hwnd, BM_SETDONTCLICK, 1, 0)
         try:
-            with _keys_down(them, [VK_LBUTTON] if button else []):
+            with _keys_down(hwnd, [VK_LBUTTON] if button else []):
                 user32.SetFocus(hwnd)  # comes back when the app has done all it does then
                 now = thread_focus(hwnd)
                 # None has it if the app came in front with that, and the person's window is back there already.
@@ -562,8 +602,8 @@ def give_focus(hwnd: int, kind: str = "", to_press: bool = False) -> bool:
     except NoAnswer:
         moved = False
     if not moved:
-        with contextlib.suppress(BackgroundUnsupported), _keys_down(them, []):
-            pass  # no mouse button is down any more, now that the person may use the dialog
+        with contextlib.suppress(BackgroundUnsupported), _joined(hwnd):
+            _let_go(hwnd)  # no mouse button is down any more, now that the person may use the dialog
         if kind == "RadioButton":
             raise NoAnswer("the app seems to have opened a dialog about the control that had the focus, and may choose "
                            "this one as soon as that is answered")
@@ -580,15 +620,27 @@ def click_button(hwnd: int) -> None:
     has taken the click once it answers the next message (answers)."""
     if not is_button(hwnd):
         raise BackgroundUnsupported("not a Win32 button")
-    if not _sending.SendNotifyMessageW(hwnd, BM_CLICK, 0, 0):
-        raise BackgroundUnsupported(f"the button takes no message (error {ctypes.get_last_error()})")
+    with without_their_keys(hwnd):
+        if not _sending.SendNotifyMessageW(hwnd, BM_CLICK, 0, 0):
+            raise BackgroundUnsupported(f"the button takes no message (error {ctypes.get_last_error()})")
 
 
 _MOD_VKS = {VK_SHIFT, VK_CONTROL, VK_MENU, 0x5B, 0x5C}
 
 
+def _is_held(key: int) -> bool:
+    """Whether somebody holds a key or a button of the mouse down now, whatever window it is for."""
+    if key in (0x01, 0x02) and user32.GetSystemMetrics(SM_SWAPBUTTON):
+        key = 3 - key  # Windows tells which button that is on the mouse, apps mean what it stands for
+    return bool(user32.GetAsyncKeyState(key) & 0x8000)
+
+
 def _set_keys(down: dict[int, bool]) -> None:
     """Change keys in the key state of this thread and the one that it has joined."""
+    for key in down:
+        # What the person has pressed in their own window since shows in this state only when somebody asks for a key.
+        # Without that the app would ask first, and see their keys in place of these.
+        user32.GetKeyState(key)
     state = (ctypes.c_ubyte * 256)()
     user32.GetKeyboardState(state)
     for key, is_down in down.items():
@@ -597,23 +649,69 @@ def _set_keys(down: dict[int, bool]) -> None:
 
 
 @contextlib.contextmanager
-def _keys_down(them: int, keys: list[int]):
-    """Join an app's thread and have these keys down in the key state that it sees, until the end, and none of the
-    others that somebody holds down: joining shows it those that the person holds for their own window just then. It
-    forgets them afterwards, unless they are in the app."""
-    me = kernel32.GetCurrentThreadId()
+def _joined(hwnd: int):
+    """Share the key state and the focus with the app thread of a window."""
+    me, them = kernel32.GetCurrentThreadId(), thread_of(hwnd)
     _ensure_queue()
     if not user32.AttachThreadInput(me, them, True):
         raise BackgroundUnsupported("could not share the target thread's key state")
     try:
+        yield
+    finally:
+        user32.AttachThreadInput(me, them, False)
+
+
+def _let_go(hwnd: int, *keys: int) -> None:
+    """No key is down any more in the key state of an app that we have joined, except those that somebody holds down in
+    the app itself."""
+    front = user32.GetForegroundWindow() or 0
+    theirs = bool(front) and _gui(hwnd).hwndActive == front
+    _set_keys({k: theirs and _is_held(k) for k in {*HELD, *keys}})
+
+
+@contextlib.contextmanager
+def _keys_down(hwnd: int, keys: list[int]):
+    """Have these keys down in the key state that the app of a window sees, until the end, and none of those that the
+    person holds down for their own window just then."""
+    if _beside(hwnd):
+        raise BackgroundUnsupported("the person is in another window of this app, which would get the same keys")
+    with _joined(hwnd):
         _set_keys({k: k in keys for k in {*HELD, *keys}})
         try:
             yield
         finally:
-            theirs = thread_of(user32.GetForegroundWindow() or 0) == them
-            _set_keys({k: theirs and bool(user32.GetAsyncKeyState(k) & 0x8000) for k in {*HELD, *keys}})
-    finally:
-        user32.AttachThreadInput(me, them, False)
+            _let_go(hwnd, *keys)
+
+
+@contextlib.contextmanager
+def without_their_keys(hwnd: int):
+    """For a click that is sent to an app: it would take it for one with the Ctrl, say, that the person holds down for
+    their own window just then. Nothing hides that from another window of the same app, so give them a moment there."""
+    def held() -> bool:
+        return any(map(_is_held, HELD))
+
+    until = clock() + 1
+    while held() and _beside(hwnd) and clock() < until:
+        time.sleep(0.01)
+    if not held():
+        yield
+        return
+    with _keys_down(hwnd, []):
+        yield
+        time.sleep(0.06)  # let the app take it before it can see their keys again
+
+
+def _until_taken(hwnd: int) -> None:
+    """Wait until the app has taken the keys it was just sent, for it looks only then which others are down with them.
+    While it is busy it takes none."""
+    began = clock()
+    ready = began + 0.25
+    while clock() < ready and not _beside(hwnd):
+        if _ask(hwnd, WM_NULL, timeout_s=0.1) == ERROR_TIMEOUT:
+            ready = clock() + 0.25
+        if clock() - began > ANSWER_S:
+            raise NoAnswer(f"the app has not answered for {ANSWER_S:g} s, and may take a letter without its Ctrl")
+        time.sleep(0.01)
 
 
 def post_hotkey(hwnd: int, combo: str) -> None:
@@ -621,7 +719,8 @@ def post_hotkey(hwnd: int, combo: str) -> None:
 
     Apps read Ctrl/Shift/Alt from their thread's key state, which posted modifier messages do not set.
     So this attaches to the target thread, sets those keys in its state, posts the key, then puts the
-    state back. The person's own foreground thread is never attached, so their keyboard is unaffected.
+    state back. The thread of the window in front is attached only if that is the target's own window, so
+    the keyboard of a person who works in another one is unaffected.
     """
     from overshoulder.driver.input import vk_for
     vks = [vk_for(p) for p in combo.split("+") if p.strip()]
@@ -630,11 +729,11 @@ def post_hotkey(hwnd: int, combo: str) -> None:
     if not keys:
         raise ValueError(f"hotkey {combo!r} has no key besides modifiers")
     alt = VK_MENU in mods
-    with _keys_down(thread_of(hwnd), [*mods, *(LEFT[v] for v in mods if v in LEFT)]):  # WPF asks for the left ones
+    with _keys_down(hwnd, [*mods, *(LEFT[v] for v in mods if v in LEFT)]):  # WPF asks for the left ones
         for i, k in enumerate(keys):
             _post(hwnd, WM_SYSKEYDOWN if alt else WM_KEYDOWN, k, 1 | (0x20000000 if alt else 0), begun=i > 0)
             _post(hwnd, WM_SYSKEYUP if alt else WM_KEYUP, k, 0xC0000001 | (0x20000000 if alt else 0), begun=True)
-        time.sleep(0.25)  # let the target read the state while it is set
+        _until_taken(hwnd)
 
 
 # -- keeping the person's foreground --------------------------------------------------------------

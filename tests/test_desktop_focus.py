@@ -3,6 +3,7 @@ app does, their keys must arrive in the letter, and only their own hands may tak
 
 CI runs this file on every change. At a desk it takes the mouse and keyboard for about a minute."""
 
+import contextlib
 import ctypes
 import json
 import os.path
@@ -42,6 +43,15 @@ class Desk:
         self.letter, self.app, self.hands, self.svc, self.token = letter, app, hands, svc, token
         self.lease = svc.acquire(token, f"window:{app.hwnd['main']}")["lease_id"]
         self.back()
+
+    def work_in(self, app):
+        """Take another window for the agent."""
+        self.svc.release(self.token, self.lease)
+        self.lease = self.svc.acquire(self.token, f"window:{app.hwnd['main']}")["lease_id"]
+
+    def ref(self, name):
+        [ref] = [f["ref"] for f in self.svc.find(self.token, self.lease, name=name) if f["name"] == name]
+        return ref
 
     def back(self):
         self.letter.order("front")
@@ -94,10 +104,9 @@ def test_their_keys_do_not_go_to_an_app_that_jumps_in_front(desk, button):
 
 def test_text_for_a_field_of_a_net_app_arrives_there_while_they_type(desk, tmp_path):
     """The app needs no place in front for it. In 0.1.0 it took that place and kept it."""
-    desk.svc.release(desk.token, desk.lease)
     with NetApp(tmp_path) as net:
-        desk.lease = desk.svc.acquire(desk.token, f"window:{net.hwnd['main']}")["lease_id"]
-        [ref] = [f["ref"] for f in desk.svc.find(desk.token, desk.lease, name="Name", control_type="Edit")]
+        desk.work_in(net)
+        ref = desk.ref("Name")
         desk.hands.start(type=LETTER, gap=0.015)
         time.sleep(0.4)
         for _ in range(3):
@@ -108,29 +117,77 @@ def test_text_for_a_field_of_a_net_app_arrives_there_while_they_type(desk, tmp_p
         desk.assert_all_arrived()
 
 
-def test_a_key_they_hold_down_is_no_part_of_an_agents_shortcut(desk):
-    """Home goes to the start of the line. With their Shift it would mark the words, which the next text replaces."""
-    desk.act("type", text="some words")
-    desk.hands.start(keys=["shift"], hold=2.0)
-    time.sleep(0.5)
-    desk.act("hotkey", combo="home")
-    desk.hands.done()
+@pytest.mark.parametrize("theirs", ["used before", "held"])
+def test_their_keys_are_no_part_of_an_agents_shortcut(desk, theirs):
+    """Ctrl and Home go to the start of the text. With their Shift they would mark it all, for the next text to replace.
+    Without the Ctrl they go to the start of the line, as in 0.1.0 when the person had used theirs before."""
+    edit = ctypes.wintypes.HWND(desk.app.hwnd["edit"])
+    ctypes.windll.user32.SendMessageW(edit, 0x0C, 0, "one\r\ntwo")  # WM_SETTEXT
+    ctypes.windll.user32.SendMessageW(edit, 0xB1, 8, 8)  # EM_SETSEL: to its end
+    if theirs == "held":
+        desk.hands.start(keys=["shift"], hold=2.0)
+        time.sleep(0.5)
+    else:
+        desk.hands.do(keys=["ctrl", "end"], hold=0.05)
+    desk.act("hotkey", combo="ctrl+home")
+    if theirs == "held":
+        desk.hands.done()
     desk.act("type", text="now ")
-    assert desk.app.text() == "now some words"
-    desk.assert_all_arrived("")
+    assert desk.app.text() == "now one\r\ntwo"
+    assert desk.front() == desk.letter.hwnd["main"]
+
+
+@pytest.mark.parametrize("held", ["ctrl", "shift"])
+def test_a_click_of_an_agent_is_none_with_the_key_they_hold(desk, tmp_path, held):
+    """Such a click opens another window in a browser, or marks more of a list."""
+    with NetApp(tmp_path, "keys") as net:
+        desk.work_in(net)
+        x, y = w.window_rect(net.hwnd["done"]).center()
+        for n, target in enumerate(({"x": x, "y": y}, {"ref": desk.ref("Done")}), 1):
+            desk.hands.start(keys=[held], hold=2.0)
+            time.sleep(0.5)
+            desk.act("click", **target)
+            desk.hands.done()
+            assert net.wait_pressed(n) == ["Done"] * n
+
+
+def test_a_radio_button_is_pressed_once_after_a_click_of_theirs(desk, tmp_path):
+    """It presses itself when it gets the focus, unless the mouse button is down, and theirs has just gone up."""
+    with NetApp(tmp_path) as net:
+        desk.work_in(net)
+        x, y = w.window_rect(desk.letter.hwnd["edit"]).center()
+        for n, name in enumerate(("Choice", "Plain choice"), 1):
+            desk.hands.do(click=[x, y])
+            desk.act("invoke", ref=desk.ref(name))
+            assert net.wait_pressed(n) == ["Choice", "Plain choice"][:n]
+
+
+def test_an_agents_shortcut_takes_no_keys_from_them_in_another_window_of_its_app(desk):
+    """Both windows have one key state, so what the person types would become shortcuts too."""
+    desk.act("invoke", "New")
+    other = next(x.hwnd for x in w.top_windows() if x.title == "Overshoulder jumper test 2")
+    desk.hands.do(click=[*w.window_rect(other).center()])
+    assert desk.front() == other
+    desk.hands.start(type=LETTER, gap=0.015)
+    for _ in range(8):
+        time.sleep(0.2)
+        with contextlib.suppress(bg.BackgroundUnsupported):
+            bg.post_hotkey(desk.app.hwnd["edit"], "ctrl+home")
+    desk.hands.done()
+    time.sleep(0.3)
+    [desk.app.hwnd["edit"]] = w._enum_children(other)
+    assert desk.app.text() == LETTER
 
 
 @pytest.mark.parametrize("first", ["focus", "click"])
 def test_the_next_text_goes_to_the_control_that_had_the_focus_in_an_app_that_came_in_front(desk, tmp_path, first):
     """It comes there with the focus, and has none any more when their window is back. The first field of the form gets
     it before the one that was clicked."""
-    desk.svc.release(desk.token, desk.lease)
     with NetApp(tmp_path, "on desk") as net:
         desk.back()
-        desk.lease = desk.svc.acquire(desk.token, f"window:{net.hwnd['main']}")["lease_id"]
+        desk.work_in(net)
         for name, letters in (("Fruits", "af"), ("Name", "ff")):
-            [ref] = [f["ref"] for f in desk.svc.find(desk.token, desk.lease, name=name)]
-            desk.act(first, ref=ref)
+            desk.act(first, ref=desk.ref(name))
             for letter in letters:
                 desk.act("type", text=letter)
         [field] = [h for h in w._enum_children(net.hwnd["main"]) if ".edit." in w.class_name(h).lower()]

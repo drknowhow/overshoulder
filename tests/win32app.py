@@ -24,8 +24,8 @@ win32app.py press [PASSWORD]
                          text with a link, a read-only field that is hidden, and one that holds a PASSWORD
 
 win32app.py fields
-    main window          a message field that sends ("sent ...") and empties itself on Enter, a number field, and a
-                         combo box to type in
+    main window          a message field that sends ("sent ...") and empties itself on Enter, a number field with a
+                         group box around it, and a combo box to type in
 
 win32app.py letter
     main window          one text field, for the person to write in
@@ -275,6 +275,7 @@ def fields_only() -> dict:
 
     message = child(main, "Edit", "", 10, 10, 200, 60, 301, 0x4)  # several lines, so Enter reaches it
     subclass(message, chat)
+    child(main, "Button", "Amount", 5, 74, 250, 46, 304, 0x7)  # BS_GROUPBOX: before what it frames, so it is over that
     number = child(main, "Edit", "100", 10, 90, 200, 22, 302)
     child(main, "ComboBox", "", 10, 130, 200, 120, 303, CBS_DROPDOWN)
     show(main)

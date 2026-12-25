@@ -211,7 +211,7 @@ def _is_shown_text(hwnd: int) -> bool:
 
 
 IDOK = 1
-BS_TYPE, BS_GROUPBOX, BS_OWNERDRAW = 0xF, 0x7, 0xB
+BS_OWNERDRAW = 0xB
 BS_DEFAULTS = (0x1, 0xD, 0xF)  # the default button: a plain one, a split one, a command link
 
 
@@ -221,8 +221,8 @@ def _buttons(hwnd: int) -> policy.Buttons:
     may the one with the number of an OK, which Enter presses in a dialog where none is marked."""
     dialog, out = _is_dialog(hwnd), []
     for h in w._enum_children(hwnd):
-        style = w.user32.GetWindowLongW(h, bg.GWL_STYLE) & BS_TYPE
-        if not bg.is_button_class(h) or style == BS_GROUPBOX \
+        style = w.user32.GetWindowLongW(h, bg.GWL_STYLE) & bg.BS_TYPE
+        if not bg.is_button_class(h) or style == bg.BS_GROUPBOX \
                 or not (w.user32.IsWindowVisible(h) and w.user32.IsWindowEnabled(h)):
             continue
         title = w.title(h).replace("&&", "\0")

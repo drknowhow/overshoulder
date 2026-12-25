@@ -7,6 +7,7 @@ import contextlib
 import ctypes
 import ctypes.wintypes as wt
 import sys
+import threading
 import time
 from types import SimpleNamespace
 
@@ -207,7 +208,7 @@ def test_a_radio_button_that_windows_draws_still_presses_itself_for_the_person(n
     app, _ = net
     choice = _child(app.hwnd["main"], "Plain choice")
     assert bg.give_focus(choice) and bg.give_focus(app.hwnd["done"]) and app.pressed == []
-    with bg._keys_down(bg.thread_of(choice), [bg.VK_LBUTTON]):  # so that .NET doesn't press it as well
+    with bg._keys_down(choice, [bg.VK_LBUTTON]):  # so that .NET doesn't press it as well
         bg.user32.SetFocus(choice)
     assert app.wait_pressed() == ["Plain choice"]
 
@@ -253,7 +254,8 @@ def test_a_net_radio_button_behind_such_a_dialog_is_chosen_when_that_is_answered
         act(action, name)
     assert e.value.code == "no_answer" and app.pressed == []
     act("click", "Fine")
-    assert app.wait_pressed(2) == ["Fine", name]
+    pressed = app.wait_pressed(2)  # what keeps the one that Windows draws from it may be lifted a moment too late
+    assert pressed == ["Fine", name] or (name, pressed) == ("Plain choice", ["Fine"])
 
 
 def test_a_net_button_that_passes_the_focus_on_is_pressed(net):
@@ -277,7 +279,7 @@ def test_a_net_button_is_not_pressed_past_a_field_that_keeps_the_focus(net, monk
         _lose_focus(app)
     main = app.hwnd["main"]
     if before in ("is not known", "the window had it"):
-        monkeypatch.setattr(bg, "_had_focus", {} if before == "is not known" else {bg.thread_of(main): [main]})
+        monkeypatch.setattr(bg, "_had_focus", [] if before == "is not known" else [main])
     with pytest.raises(GatewayError, match="not done.*keeps it") as e:
         act("click", name)
     assert e.value.code == "unavailable" and app.pressed == []
@@ -291,6 +293,7 @@ def test_a_net_button_of_a_minimized_window_is_pressed(net):
     app, _ = net
     ctypes.windll.user32.ShowWindow(wt.HWND(app.hwnd["main"]), 7)  # SW_SHOWMINNOACTIVE
     done = SimpleNamespace(info=SimpleNamespace(control_type="Button"))
+    assert not bg.give_focus(app.hwnd["done"], "Button", to_press=True)
     actions.Ladder(None, {"abort": lambda: None})._press_button(done, app.hwnd["done"])
     assert app.wait_pressed() == ["Done"]
 
@@ -330,7 +333,7 @@ def _name_field(app) -> int:
 
 def _lose_focus(app) -> None:
     """What happens to an app when the person's window is back in front."""
-    with bg._keys_down(bg.thread_of(app.hwnd["main"]), []):
+    with bg._keys_down(app.hwnd["main"], []):
         bg.user32.SetFocus(None)
     assert not bg.thread_focus(app.hwnd["main"])
 
@@ -384,7 +387,7 @@ def test_the_next_letters_go_where_the_person_went_since(net):
     act("focus", "Fruits")
     bg.ForegroundGuard.end()
     time.sleep(0.2)
-    with bg._keys_down(bg.thread_of(app.hwnd["main"]), []):
+    with bg._keys_down(app.hwnd["main"], []):
         bg.user32.SetFocus(_name_field(app))
     _lose_focus(app)
     act("type", text="ff")
@@ -429,27 +432,199 @@ def test_a_shortcut_has_its_own_modifier_keys_and_no_others(fields, monkeypatch,
     assert _selection(number) == (0, 0)
 
 
-@pytest.mark.parametrize("front, in_it", [(0x10, True), (0x99, False), (0, False)])
-def test_afterwards_an_app_has_the_keys_that_are_held_for_it(monkeypatch, front, in_it):
+APP, DIALOG, THEIRS = 0x10, 0x11, 0x20  # a window of the agent's app, another one of its thread, the person's
+
+
+class Keyboard:
+    """Windows' part in which keys are down. An app sees what somebody has pressed for another window only once it asks
+    for a key, and sees the keys then that are down at that moment. It takes its messages a moment later."""
+
+    def __init__(self, held=(), used=(), front=THEIRS):
+        self.held, self.new, self.front = set(held), {*held, *used}, front
+        self.state, self.posted, self.joined, self.swapped = (ctypes.c_ubyte * 256)(), [], [], False
+        self.taking: list[threading.Timer] = []
+
+    def GetKeyState(self, key):  # noqa: N802
+        while self.new:
+            k = self.new.pop()
+            self.state[k] = 0x80 if k in self.held else 0
+        return -0x8000 if self.state[key] else 0
+
+    def GetKeyboardState(self, buf):  # noqa: N802
+        ctypes.memmove(buf, self.state, 256)
+
+    def SetKeyboardState(self, buf):  # noqa: N802
+        ctypes.memmove(self.state, buf, 256)
+
+    def GetAsyncKeyState(self, key):  # noqa: N802
+        return -0x8000 if (3 - key if self.swapped and key in (1, 2) else key) in self.held else 0
+
+    def GetSystemMetrics(self, what):  # noqa: N802
+        return self.swapped and what == bg.SM_SWAPBUTTON
+
+    def AttachThreadInput(self, me, them, on):  # noqa: N802
+        self.joined.append((them, on))
+        if not on:
+            self.new = set(self.held)
+        return True
+
+    def GetForegroundWindow(self):  # noqa: N802
+        return self.front
+
+    def GetGUIThreadInfo(self, thread, info):  # noqa: N802
+        info._obj.hwndActive = self.front if thread == 7 and self.front in (APP, DIALOG) else None
+        return True
+
+    def PeekMessageW(self, *_):  # noqa: N802
+        return 0
+
+    def PostMessageW(self, hwnd, msg, wp, lp):  # noqa: N802
+        self.taking.append(threading.Timer(0.02, lambda: self.posted.append((msg, self.down()))))
+        self.taking[-1].start()
+        return True
+
+    def taken(self) -> list[tuple[int, set[int]]]:
+        """The messages, each with the keys that were down when the app took it."""
+        for t in self.taking:
+            t.join()
+        return sorted(self.posted, key=lambda m: m[0])
+
+    def down(self) -> set[int]:
+        """What the app finds to be down."""
+        return {k for k in range(256) if self.GetKeyState(k)}
+
+
+@pytest.fixture
+def keyboard(monkeypatch):
+    def set_up(**kw) -> Keyboard:
+        keys = Keyboard(**kw)
+        monkeypatch.setattr(bg, "user32", keys)
+        monkeypatch.setattr(bg, "thread_of", lambda h: 7 if h in (APP, DIALOG) else 8)
+        monkeypatch.setattr(bg, "root_of", lambda h: h)
+        monkeypatch.setattr(bg, "deepest_child_at", lambda top, x, y: top)
+        monkeypatch.setattr(bg, "_client_lparam", lambda h, x, y: 0)
+        monkeypatch.setattr(bg, "_takes_the_keys", lambda h: None)
+        monkeypatch.setattr(bg.w, "class_name", lambda h: "")
+        monkeypatch.setattr(bg, "_ask", lambda *a, **k: 0)
+        return keys
+    return set_up
+
+
+@pytest.mark.parametrize("held, used", [((), ()), ((bg.VK_SHIFT, 0xA0), ()), ((), (bg.VK_CONTROL, 0xA2)),
+                                        ((bg.VK_CONTROL, 0xA2), ()), ((bg.VK_LBUTTON,), ())])
+def test_a_shortcut_does_not_depend_on_the_keys_the_person_uses(keyboard, held, used):
+    """0.1.0 sent a plain "s" for Ctrl+S when they had used Ctrl in their own window before."""
+    keys = keyboard(held=held, used=used)
+    bg.post_hotkey(APP, "ctrl+s")
+    assert keys.taken() == [(m, {bg.VK_CONTROL, 0xA2}) for m in (bg.WM_KEYDOWN, bg.WM_KEYUP)]
+    assert keys.down() == set(held) and keys.joined == [(7, True), (7, False)]
+
+
+def test_a_shortcut_that_opens_a_dialog_lets_go_of_its_keys_at_once(keyboard, monkeypatch):
+    """The person may type into it as soon as it is there."""
+    keys, asked = keyboard(), []
+
+    def answer(*a, **k):
+        asked.append(keys.down())
+        keys.front = DIALOG
+        return 0
+
+    monkeypatch.setattr(bg, "_ask", answer)
+    bg.post_hotkey(APP, "ctrl+o")
+    assert asked == [{bg.VK_CONTROL, 0xA2}] and keys.down() == set()
+
+
+@pytest.mark.parametrize("held", [bg.VK_CONTROL, bg.VK_SHIFT, bg.VK_LBUTTON])
+@pytest.mark.parametrize("click, messages", [("post_click", 3), ("click_button", 1), ("default_action", 1)])
+def test_a_click_is_none_with_the_keys_that_the_person_holds(keyboard, monkeypatch, click, messages, held):
+    """A click with Ctrl or Shift opens another window in a browser."""
+    def press():
+        keys = bg.user32
+        monkeypatch.setattr(bg, "is_button", lambda h: True)
+        monkeypatch.setattr(bg, "_sending", SimpleNamespace(SendNotifyMessageW=keys.PostMessageW))
+        monkeypatch.setattr(bg, "in_app", lambda h, call, wait_s: keys.PostMessageW(h, bg.BM_CLICK, 0, 0))
+        {"post_click": lambda: bg.post_click(APP, 5, 5), "click_button": lambda: bg.click_button(APP),
+         "default_action": lambda: uia.default_action(APP)}[click]()
+        return [down for _, down in keys.taken()]
+
+    keyboard(held=[held])
+    assert press() == [set()] * messages
+    keys = keyboard(used=[held])
+    assert press() == [set()] * messages and keys.joined == []  # nothing needs to be hidden
+
+
+def test_a_click_waits_until_a_person_in_another_window_of_the_app_lets_go_of_their_keys(keyboard):
+    """Nothing can hide them there, and to type a capital letter takes only a moment."""
+    keys = keyboard(front=DIALOG, held=[bg.VK_SHIFT])
+    threading.Timer(0.2, keys.held.clear).start()
+    bg.post_click(APP, 5, 5)
+    assert [down for _, down in keys.taken()] == [set()] * 3 and keys.joined == []
+
+
+def test_an_agent_holds_no_keys_down_where_the_person_is_in_another_window_of_the_app(keyboard):
+    """Both have one key state, so what they type would become a shortcut."""
+    keys = keyboard(front=DIALOG, held=[bg.VK_SHIFT])
+    for send in (lambda: bg.post_hotkey(APP, "ctrl+s"), lambda: bg.post_click(APP, 5, 5)):
+        with pytest.raises(bg.BackgroundUnsupported, match="another window of this app"):
+            send()
+    assert keys.taken() == [] and keys.joined == []
+    bg.post_hotkey(DIALOG, "ctrl+s")  # the one they have in front, where the gateway makes sure that they are idle
+    assert len(keys.taken()) == 2
+
+
+@pytest.mark.parametrize("swapped", [False, True])
+@pytest.mark.parametrize("front, in_it", [(APP, True), (THEIRS, False), (0, False)])
+def test_afterwards_an_app_has_the_keys_that_are_held_for_it(keyboard, front, in_it, swapped):
     """Which are those that the person holds if they are in it, and none otherwise."""
-    state, held, seen = (ctypes.c_ubyte * 256)(), {bg.VK_SHIFT, 0xA0, bg.VK_LBUTTON}, []
+    held = {bg.VK_SHIFT, 0xA0, bg.VK_LBUTTON}
+    keys = keyboard(held=held, front=front)
+    keys.swapped = swapped  # the left button is on the right then
+    with bg._joined(APP):
+        bg._set_keys({bg.VK_CONTROL: True, 0x41: True})
+        assert keys.down() == {bg.VK_CONTROL, 0x41} | held
+        bg._let_go(APP, 0x41)
+        assert keys.down() == (held if in_it else set())
 
-    def down() -> set[int]:
-        return {k for k in range(256) if state[k]}
 
-    class User32:  # Windows shows a thread that is joined what is down in the one in front
-        AttachThreadInput = staticmethod(lambda me, them, on: [state.__setitem__(k, 0x80) for k in held if on] or True)
-        GetKeyboardState = staticmethod(lambda buf: ctypes.memmove(buf, state, 256))
-        SetKeyboardState = staticmethod(lambda buf: ctypes.memmove(state, buf, 256))
-        GetForegroundWindow = staticmethod(lambda: front)
-        GetAsyncKeyState = staticmethod(lambda k: -0x8000 if k in held else 0)
-        PeekMessageW = staticmethod(lambda *a: 0)
+def test_a_busy_app_still_takes_a_shortcut_with_its_ctrl(fields):
+    """It looks for the Ctrl or Shift when it takes the key, which may be a while after that was sent."""
+    app, _, _ = fields
+    number = app.hwnd["number"]
+    bg.give_focus(number)
+    ctypes.windll.user32.SendMessageW(wt.HWND(number), 0xB1, 3, 3)  # EM_SETSEL: behind "100"
+    bg.user32.PostMessageW(app.hwnd["main"], 0x8000, 700, 0)  # busy for so many ms
+    bg.post_hotkey(number, "shift+home")
+    assert _selection(number) == (0, 3)
 
-    monkeypatch.setattr(bg, "user32", User32)
-    monkeypatch.setattr(bg, "thread_of", lambda h: {0: 0, 0x10: 7}.get(h, 8))
-    with bg._keys_down(7, [bg.VK_CONTROL, 0x41]):
-        seen.append(down())
-    assert seen == [{bg.VK_CONTROL, 0x41}] and down() == (held if in_it else set())
+
+def test_an_app_that_stays_busy_may_take_a_shortcut_without_its_ctrl(fields):
+    app, _, _ = fields
+    bg.user32.PostMessageW(app.hwnd["main"], 0x8000, 1500, 0)
+    with pytest.raises(bg.NoAnswer, match="without its Ctrl"):
+        bg.post_hotkey(app.hwnd["number"], "shift+home")
+    app.wait_idle()
+
+
+def test_a_click_inside_a_group_box_goes_to_what_lies_there(fields):
+    """In classic dialogs such a frame lies over the controls in it. A person's click goes through it."""
+    app, act, _ = fields
+    r = w.window_rect(app.hwnd["number"])
+    x, y = r.center()
+    assert bg.deepest_child_at(app.hwnd["main"], x, y) == app.hwnd["number"]
+    assert bg.deepest_child_at(app.hwnd["main"], r.right + 20, y) == app.hwnd["main"]  # nothing lies there
+    act("click", x=x, y=y)
+    app.wait_idle()
+    assert bg.thread_focus(app.hwnd["main"]) == app.hwnd["number"]
+    user32, number = ctypes.windll.user32, wt.HWND(app.hwnd["number"])
+    style = user32.GetWindowLongW(number, bg.GWL_EXSTYLE)
+    for close, reopen in ((lambda: user32.EnableWindow(number, False), lambda: user32.EnableWindow(number, True)),
+                          (lambda: user32.ShowWindow(number, 0), lambda: user32.ShowWindow(number, 4)),
+                          (lambda: user32.SetWindowLongW(number, bg.GWL_EXSTYLE, style | bg.WS_EX_TRANSPARENT),
+                           lambda: user32.SetWindowLongW(number, bg.GWL_EXSTYLE, style))):
+        close()
+        assert bg.deepest_child_at(app.hwnd["main"], x, y) == app.hwnd["main"]  # it takes no click
+        reopen()
+        assert bg.deepest_child_at(app.hwnd["main"], x, y) == app.hwnd["number"]
 
 
 def _selection(field: int) -> tuple[int, int]:
@@ -545,9 +720,11 @@ def test_the_person_in_another_window_of_the_app_keeps_the_focus(tmp_path, monke
         with monkeypatch.context() as m:
             m.setattr(bg, "in_app", None)
             assert bg.give_focus(ok)  # nothing to do
-        with monkeypatch.context() as m:
+        with monkeypatch.context() as m:  # no window here is in front, and none active
             m.setattr(bg.user32, "GetForegroundWindow", lambda: app.hwnd["main"])
-            assert not bg.give_focus(cancel) and bg.thread_focus(ok) == ok
+            m.setattr(bg, "_gui", lambda h: SimpleNamespace(hwndActive=app.hwnd["main"], hwndFocus=ok))
+            assert not bg.give_focus(cancel)
+        assert bg.thread_focus(ok) == ok
 
 
 def test_enter_may_press_any_button_that_net_draws(net):

@@ -1,6 +1,7 @@
 import subprocess
 import sys
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -21,6 +22,7 @@ from overshoulder.gateway.errors import (  # noqa: E402
     TargetStale,
     Unavailable,
 )
+from overshoulder.scope import OutOfScope  # noqa: E402
 
 
 class FakeScope:
@@ -152,6 +154,10 @@ class Wrapped:
         self.iface_invoke = self.iface_toggle = self.iface_selection_item = self.iface_value = self
         self.Invoke = self.Toggle = self.Select = self.SetValue = fails
 
+    @property
+    def iface_range_value(self):
+        raise NoPatternInterfaceError
+
 
 # A time-out, a broken connection, a control gone during the call, an error that says nothing, and one in its own code.
 NO_PROPER_ANSWER = [0x80131505, 0x800706BE, 0x80040201, 0x80004005, 0x80020009]
@@ -204,6 +210,24 @@ def test_a_control_that_refused_leaves_the_next_method_free(env, monkeypatch, hr
     assert A.Ladder(FakeScope(), p, "background").invoke(object()).to_dict()["method"] == "uia_toggle"
 
 
+def test_no_other_method_follows_an_error_that_nobody_expected(env, monkeypatch):
+    """It doesn't say whether something had gone out by then."""
+    calls, p = env
+
+    def breaks_off(*a, **k):
+        raise OSError("access violation")
+
+    monkeypatch.setattr(A.uia, "invoke", breaks_off)
+    monkeypatch.setattr(A.uia, "toggle", calls.hook("uia_toggle"))
+    monkeypatch.setattr(A.w, "is_window", lambda h: True)
+    with pytest.raises(NoAnswer, match="broke off .OSError: access violation.*sent once.*look first"):
+        A.Ladder(FakeScope(), p, "auto").invoke(object())
+    monkeypatch.setattr(A.bg, "post_text", breaks_off)
+    with pytest.raises(NoAnswer, match="broke off"):
+        A.Ladder(FakeScope(), p, "auto").type_text(None, "abc")
+    assert not {"uia_toggle", "borrow", "real_typing"} & set(calls)
+
+
 def test_a_press_that_closed_its_window_is_an_answer(env, monkeypatch):
     _, p = env
     monkeypatch.setattr(A.uia, "_wrapper", lambda el: Wrapped(0x80040201))
@@ -240,6 +264,7 @@ def test_a_click_that_broke_off_half_way_is_not_sent_again(monkeypatch):
         posted.append(msg)
         return msg != bg.WM_LBUTTONUP
 
+    monkeypatch.setattr(bg, "_is_held", lambda key: False)
     monkeypatch.setattr(bg, "user32", type("U", (), {"PostMessageW": staticmethod(post)}))
     monkeypatch.setattr(bg, "deepest_child_at", lambda top, x, y: top)
     monkeypatch.setattr(bg, "_client_lparam", lambda h, x, y: 0)
@@ -318,6 +343,26 @@ def test_invoke_falls_back_to_toggle_and_select_then_refuses(env, monkeypatch):
     with pytest.raises(PatternUnsupported, match="use click"):
         A.Ladder(FakeScope(), p, "auto").invoke(object())
     assert "real_click" not in calls  # invoke never reaches for the mouse
+
+
+@pytest.mark.parametrize("method", ["input", "auto", "background"])
+def test_invoke_clicks_a_menu_item_only_in_the_background(env, monkeypatch, method):
+    """The gateway has not checked what lies at that point of the screen, as it does for a click."""
+    calls, p = env
+    monkeypatch.setattr(A.uia, "takes_a_click", lambda el: True)
+    monkeypatch.setattr(A.uia, "window_of", lambda el: 0x10)
+    monkeypatch.setattr(A.uia, "toggle", _no_pattern)
+    monkeypatch.setattr(A.uia, "select", _no_pattern)
+    monkeypatch.setattr(A.bg, "post_click", calls.hook("posted_click"))
+    assert A.Ladder(FakeScope(), p, method).invoke(NativeEl(0), BUTTON).method == "posted_click"
+
+    def takes_none(*a):
+        raise bg.BackgroundUnsupported("it takes no posted click")
+
+    monkeypatch.setattr(A.bg, "post_click", takes_none)
+    with pytest.raises(PatternUnsupported, match="takes no posted click.*use click"):
+        A.Ladder(FakeScope(), p, method).invoke(NativeEl(0), BUTTON)
+    assert "borrow" not in calls and "real_click" not in calls
 
 
 def test_select_falls_back_to_invoke(env, monkeypatch):
@@ -596,6 +641,27 @@ def test_keys_are_not_sent_once_the_focus_has_moved(env, monkeypatch, keys, meth
     assert calls.count("sent") == 1
 
 
+@pytest.mark.parametrize("keys", ["hotkey", "type"])
+def test_keys_in_a_screen_scope_go_to_the_window_in_front(env, monkeypatch, keys):
+    """To the control in it that takes them. They were judged for that one, so another window that has come in front
+    since gets none."""
+    calls, p = env
+    front, sent = [0x10], []
+    monkeypatch.setattr(FakeScope, "binding", None)
+    monkeypatch.setattr(A.w, "foreground", lambda: front[0])
+    monkeypatch.setattr(A.bg, "input_window", lambda top: {0x10: 0x20, 0x11: 0x21}.get(top, top))
+    monkeypatch.setattr(A.bg, "post_text", lambda h, text, abort=None: sent.append(h))
+    monkeypatch.setattr(A.bg, "post_hotkey", lambda h, combo: sent.append(h))
+    monkeypatch.setattr(A.Ladder, "_read", staticmethod(lambda el, h: None))
+    ladder = A.Ladder(FakeScope(), p, "background")
+    act = (lambda: ladder.hotkey("ctrl+s")) if keys == "hotkey" else (lambda: ladder.type_text(None, "abc"))
+    act()
+    p["gate"] = lambda: front.__setitem__(0, 0x11)
+    with pytest.raises(TargetChanged):
+        act()
+    assert sent == [0x20]
+
+
 def test_input_method_goes_straight_to_real_input(env, monkeypatch):
     calls, p = env
     monkeypatch.setattr(A.bg, "post_click", calls.hook("posted_click"))
@@ -708,7 +774,7 @@ def test_nothing_slow_comes_between_the_last_check_and_real_input(env, monkeypat
 def test_a_person_who_is_back_while_a_field_gets_the_focus_is_noticed_at_once(env, monkeypatch):
     calls, p = env
     waits = []
-    monkeypatch.setattr(A.time, "sleep", waits.append)
+    monkeypatch.setattr(A.inp, "time", SimpleNamespace(sleep=waits.append))  # its own, not that of other threads
     monkeypatch.setattr(A.uia, "focus", calls.hook("uia_focus"))
     back = {"after": 0}
 
@@ -817,14 +883,18 @@ def _revoked():
     raise Revoked("revoked")
 
 
-@pytest.mark.parametrize("check", ["gate", "judge", "closed"])
-def test_a_press_is_checked_again_when_the_focus_moved_before_it(env, monkeypatch, check):
+@pytest.mark.parametrize("check, error, ends_with", [
+    ("gate", TargetChanged("changed"), TargetChanged), ("judge", TargetChanged("changed"), TargetChanged),
+    ("judge", OutOfScope("hidden now"), OutOfScope),
+    ("judge", COMError(0x80131505 - 2**32, "", (None, None, None, 0, None)), TargetStale),
+    ("closed", None, Unavailable)])
+def test_a_press_is_checked_again_when_the_focus_moved_before_it(env, monkeypatch, check, error, ends_with):
     """The app may take its time to move it: a panic may have come by then, the button be called something else, or
-    its window be closed off by a dialog."""
+    its window be closed off by a dialog. No other method gets past a check that fails."""
     calls, p = env
 
     def refuse():
-        raise TargetChanged("changed")
+        raise error
 
     def give_focus(hwnd, kind, to_press):
         if check == "closed":
@@ -837,7 +907,7 @@ def test_a_press_is_checked_again_when_the_focus_moved_before_it(env, monkeypatc
     monkeypatch.setattr(A.bg, "give_focus", give_focus)
     monkeypatch.setattr(A.bg, "click_button", calls.hook("bm_click"))
     monkeypatch.setattr(A.uia, "invoke", calls.hook("uia_invoke"))
-    with pytest.raises(Unavailable if check == "closed" else TargetChanged):
+    with pytest.raises(ends_with):
         A.Ladder(FakeScope(), p, "background").invoke(NativeEl(0x40))
     assert "bm_click" not in calls and "uia_invoke" not in calls
 

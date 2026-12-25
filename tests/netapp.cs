@@ -8,14 +8,15 @@
 //     a text field "Name" looks at its text as it loses the focus. It keeps the focus if that is "wrong"; if it is
 //     "odd", it opens a dialog with "Fine" and lets the focus go when that is pressed; if it is "new", "Fails" is
 //     called "Delete it all" from then on; if it is "skip", "Done" passes the focus on as soon as it gets it
-// It prints its window handles as one JSON line, then "pressed ..." for each press, and "mouse button down" or "up"
-// as the dialog of "Name" sees it, until stdin closes. Arguments:
+// It prints its window handles as one JSON line, then "pressed ..." for each press, and "mouse button down" or "up" as
+// the dialog of "Name" sees it, until stdin closes. Arguments:
 //     painted    a window with nothing but the painted buttons "Save", "Open" and "Delete"
 //     asks       an empty window and a dialog of it with the label "Details:", the question in a read-only field, a
 //                password field that is read-only too, "OK" and "Cancel"
 //     signs in   a field "User" and a box "Account" with a password field in it, which gets the focus of the box
 //     scrolls    a window too low for its button "Delete all", which it scrolls to when that gets the focus
 //     plain      without the visual styles that nearly every app switches on: its buttons are of another class then
+//     keys       says "pressed ... with Control" if that key is down for the press
 using System;
 using System.Drawing;
 using System.Runtime.InteropServices;
@@ -136,6 +137,7 @@ class Key : Button {
 }
 
 class NetApp : Quiet {
+    public static bool SaysKeys;
     bool done;
 
     class Check : Quiet {
@@ -203,7 +205,10 @@ class NetApp : Quiet {
     Control Place(Control c, string name, int left, Action act) {
         c.Text = name;
         c.SetBounds(left, 60, 80, 40);
-        c.Click += delegate { Say("pressed " + name); act(); };
+        c.Click += delegate {
+            Say("pressed " + name + (SaysKeys && ModifierKeys != Keys.None ? " with " + ModifierKeys : ""));
+            act();
+        };
         Controls.Add(c);
         return c;
     }
@@ -226,6 +231,7 @@ class NetApp : Quiet {
         string kind = args.Length > 0 ? args[0] : "";
         if (kind != "plain") Application.EnableVisualStyles();
         Quiet.OnDesk = kind == "on desk";
+        NetApp.SaysKeys = kind == "keys";
         Application.Run(kind == "painted" ? new Painted() : kind == "asks" ? new Asks() : kind == "scrolls" ? new Scrolls()
                         : kind == "signs in" ? new SignsIn() : (Form)new NetApp());
     }

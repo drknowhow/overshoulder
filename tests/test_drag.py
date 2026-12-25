@@ -2,6 +2,7 @@
 rungs, and how a recorded drag is drawn."""
 
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -84,7 +85,7 @@ def test_an_aborted_drag_lets_go_back_at_the_start(monkeypatch):
 
 def test_a_drag_asks_often_whether_to_go_on(monkeypatch):
     log = []
-    monkeypatch.setattr(inp.time, "sleep", log.append)
+    monkeypatch.setattr(inp, "time", SimpleNamespace(sleep=log.append))  # its own, not that of other threads
     inp.drag(100, 100, 300, 200, abort=lambda: log.append("asked"), steps=4, virtual=VIRTUAL,
              sender=lambda b: log.append("sent") or len(b))
     waits = [x for x in log if not isinstance(x, str)]
@@ -282,6 +283,29 @@ class FakeUser32:
 
     def __init__(self):
         self.down, self.posted, self.attached = False, [], []
+        self.theirs = None  # the button as the person has left it, which shows when somebody asks for a key
+        self.front = 0
+
+    def GetKeyState(self, key):  # noqa: N802
+        if self.theirs is not None:
+            self.down, self.theirs = self.theirs, None
+        return 0
+
+    def GetAsyncKeyState(self, key):  # noqa: N802
+        return 0
+
+    def GetSystemMetrics(self, what):  # noqa: N802
+        return 0
+
+    def GetGUIThreadInfo(self, thread, info):  # noqa: N802
+        info._obj.hwndActive = self.front
+        return True
+
+    def GetWindowLongW(self, hwnd, what):  # noqa: N802
+        return 0
+
+    def IsWindowVisible(self, hwnd):  # noqa: N802
+        return True
 
     def AttachThreadInput(self, me, them, on):  # noqa: N802
         self.attached.append(on)
@@ -295,9 +319,10 @@ class FakeUser32:
         return True
 
     def GetForegroundWindow(self):  # noqa: N802
-        return 0
+        return self.front
 
     def PostMessageW(self, hwnd, msg, wp, lp):  # noqa: N802
+        self.GetKeyState(bg.VK_LBUTTON)  # as the app does when it takes it
         self.posted.append((msg, lp & 0xFFFF, lp >> 16, self.down))
         return True
 
@@ -310,7 +335,7 @@ def posted(monkeypatch):
     monkeypatch.setattr(bg.w, "class_name", lambda h: "WindowsForms10.Window.8.app.0")
     monkeypatch.setattr(bg, "thread_of", lambda h: 7 if h else 0)
     monkeypatch.setattr(bg, "root_of", lambda h: {0x99: 0x90}.get(h, 0x10))
-    monkeypatch.setattr(bg, "_had_focus", {7: [0x99]})  # in a dialog
+    monkeypatch.setattr(bg, "_had_focus", [0x99])  # in a dialog
     monkeypatch.setattr(bg, "_ensure_queue", lambda: None)
     monkeypatch.setattr(bg, "_client_lparam", lambda h, x, y: (y << 16) | x)
     monkeypatch.setattr(bg.time, "sleep", lambda s: None)
@@ -324,7 +349,33 @@ def test_posted_drag_releases_only_after_the_button_state_is_up(posted):
     assert all(m[3] for m in msgs[:-1])  # the press and every move see the button down ...
     assert msgs[-1] == (bg.WM_LBUTTONUP, 110, 70, False)  # ... and the release sees it up, at the drop
     assert posted.attached == [True, False] and not posted.down
-    assert bg._had_focus == {7: [0x99, 0x10]}  # the next keys go to the window that was dragged in
+    assert bg._had_focus == [0x99, 0x10]  # the next keys go to the window that was dragged in
+
+
+def test_the_button_stays_down_for_a_posted_drag_whatever_the_person_does_with_theirs(posted):
+    """They click in their own window before it and all the time."""
+    def abort():
+        posted.theirs = False
+
+    abort()
+    bg.post_drag(0x10, 10, 20, 110, 70, abort=abort, steps=4)
+    assert all(m[3] for m in posted.posted[1:-1]) and posted.posted[-1] == (bg.WM_LBUTTONUP, 110, 70, False)
+
+
+@pytest.mark.parametrize("comes", ["before", "on the way"])
+def test_a_posted_drag_takes_no_keys_from_a_person_in_another_window_of_the_app(posted, comes):
+    """The two windows share one key state, so there the left button would be down as well."""
+    def there():
+        posted.front = 0x99
+
+    if comes == "before":
+        there()
+    with pytest.raises(bg.BackgroundUnsupported if comes == "before" else bg.NoAnswer, match="another window of"):
+        bg.post_drag(0x10, 10, 20, 110, 70, abort=there, steps=4)
+    if comes == "before":
+        assert posted.posted == [] and posted.attached == []
+    else:
+        assert posted.posted[-1] == (bg.WM_LBUTTONUP, 10, 20, False)
 
 
 def test_an_aborted_posted_drag_is_let_go_where_it_started(posted):
@@ -337,7 +388,7 @@ def test_an_aborted_posted_drag_is_let_go_where_it_started(posted):
 
     with pytest.raises(E.LeaseRevoked):
         bg.post_drag(0x10, 10, 20, 110, 70, abort=abort, steps=4)
-    assert posted.posted[-1] == (bg.WM_LBUTTONUP, 10, 20, False)
+    assert posted.posted[-2:] == [(bg.WM_MOUSEMOVE, 10, 20, True), (bg.WM_LBUTTONUP, 10, 20, False)]
     assert posted.attached == [True, False]
 
 

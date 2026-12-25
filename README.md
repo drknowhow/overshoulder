@@ -404,6 +404,12 @@ there. An action can also open another program, such as a browser. That one goes
 because at any other time you may have opened it yourself. Only a key that you press in the very moment a window
 comes in front can still end up there.
 
+Your keys and an agent's stay apart: the Ctrl or Shift that you hold, or have just used, is no part of its
+shortcuts, clicks and drags, and the keys it holds down reach only its app. (An app can still see a key that you hold
+while UI Automation presses one of its controls.) Two windows of the same app share one keyboard, though. While you
+work in one of them, an agent's shortcuts and drags in the other need your real keyboard and mouse, so they wait until
+you pause or are refused.
+
 What works in the background depends on the app. Overshoulder tries, in order: a Win32 control's own
 message (`BM_CLICK`, `WM_SETTEXT`, `EM_REPLACESEL`) or the default action of a .NET button, UI Automation, then
 messages posted to the window (characters, clicks, drags, and hotkeys with their modifiers set in the app's own
@@ -611,9 +617,9 @@ writes `tutorial-2.mlt` with its media in `edit-2/`.
 - Drags in the background work in apps that read the pointer from each message (Win32, WinForms).
   Explorer, list and tree views start drags from the real mouse, and Tk follows the real cursor while
   a button is held, so dragging in them needs real input: borrowed in "borrow" mode, refused in
-  "never" mode. A drop into another window always needs real input. One background drag in the phase 3
-  end-to-end run moved nothing while someone was using the mouse at the same time; the cause is not
-  known ([run 1](https://github.com/drknowhow/overshoulder/tree/main/docs/evidence/phase3-e2e#earlier-runs)). That drag reported `verify.changed: false`.
+  "never" mode. A drop into another window always needs real input. In 0.1.0 a background drag could move
+  nothing while someone used the mouse, as in [run 1](https://github.com/drknowhow/overshoulder/tree/main/docs/evidence/phase3-e2e#earlier-runs)
+  of phase 3: the app saw that the person's own button was up. It no longer does.
 - In four of the six live phone runs, the phone sent a different answer from the one the person meant,
   in both directions. In one of them it approved Delete with Allow and Confirm when the plan was to deny
   it. The cause is not known ([phone check](https://github.com/drknowhow/overshoulder/tree/main/docs/evidence/phase3-phone)). Both later runs passed: one
