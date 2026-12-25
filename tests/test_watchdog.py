@@ -77,8 +77,9 @@ def held():
     """An agent's drag from (10, 20) that has got to (30, 20), whether its program runs, and what was let go."""
     runs, let_go = {7: True}, []
     button = HeldButton(lambda x, y: let_go.append((x, y)), runs.get)
-    button.saw(BUTTON_DOWN[0], 10, 20, OURS | 7 << 32)
-    button.saw(WM_MOUSEMOVE, 30, 20, OURS | 7 << 32)
+    button.gateway = 7
+    button.saw(BUTTON_DOWN[0], 10, 20, OURS)
+    button.saw(WM_MOUSEMOVE, 30, 20, OURS)
     return button, runs, let_go
 
 
@@ -88,13 +89,14 @@ def test_a_button_that_a_drag_left_down_is_let_go_of_where_the_drag_began(held):
     assert let_go == []  # the drag may only be slow
     button.saw(WM_MOUSEMOVE, 90, 90, 0)  # the person moves on
     button.saw(BUTTON_DOWN[1] + 1, 90, 90, 0)  # and lets go of the other button
+    button.gateway = 8  # another one runs by now
     runs[7] = False
     button.look()
     button.look()
     assert let_go == [(10, 20)]
 
 
-@pytest.mark.parametrize("message, extra", [(BUTTON_DOWN[0] + 1, OURS | 7 << 32), (BUTTON_DOWN[0] + 1, 0),
+@pytest.mark.parametrize("message, extra", [(BUTTON_DOWN[0] + 1, OURS), (BUTTON_DOWN[0] + 1, 0),
                                             (BUTTON_DOWN[0], 0)])
 def test_a_button_that_is_up_or_that_the_person_holds_is_left_alone(held, message, extra):
     button, runs, let_go = held
@@ -104,10 +106,15 @@ def test_a_button_that_is_up_or_that_the_person_holds_is_left_alone(held, messag
     assert let_go == []
 
 
+def test_the_mark_fits_into_what_windows_hands_on_for_a_mouse_event():
+    assert OURS < 2**32
+
+
 def test_only_the_button_that_drags_is_let_go_of():
     let_go = []
     button = HeldButton(lambda x, y: let_go.append((x, y)), lambda pid: False)
-    button.saw(BUTTON_DOWN[1], 10, 20, OURS | 7 << 32)
+    button.gateway = 7
+    button.saw(BUTTON_DOWN[1], 10, 20, OURS)
     button.look()
     assert let_go == []
 

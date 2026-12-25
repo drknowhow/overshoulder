@@ -183,8 +183,7 @@ def test_an_agent_fills_in_a_web_page_while_they_type(desk, tmp_path, monkeypatc
         desk.hands.done()
         assert desk.read("Subject") == "Hello again"
         desk.assert_all_arrived(LETTER * 2)
-        w.user32.SwitchToThisWindow(page.hwnd["main"], True)
-        desk.until_front(page)
+        assert bg.set_foreground(page.hwnd["main"])
         subject, message = (desk.svc.cache.get(desk.ref(name)) for name in ("Subject", "Message"))
         uia.focus(subject)
         time.sleep(0.3)

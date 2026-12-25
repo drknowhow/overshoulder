@@ -10,7 +10,6 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wt
 import math
-import os
 import time
 from collections.abc import Callable, Iterable
 
@@ -34,17 +33,12 @@ MOUSEEVENTF_ABSOLUTE = 0x8000
 SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN = 76, 77, 78, 79
 
 VK_RETURN = 0x0D
-OURS = 0x4F564552  # what we write on every event we inject, so that input hooks can tell it from everyone else's
-MARK = OURS | os.getpid() << 32  # and which of our programs it was
+OURS = 0x4F564552  # what we write on every event we inject, so that input hooks can tell it from everyone else's.
+# No more fits: for a mouse event Windows hands on 32 bits.
 
 
 def is_ours(extra_info: int) -> bool:
-    return extra_info & 0xFFFFFFFF == OURS
-
-
-def sender_of(extra_info: int) -> int:
-    """The process that injected an event of ours."""
-    return extra_info >> 32
+    return extra_info == OURS
 
 
 class KEYBDINPUT(ctypes.Structure):
@@ -207,7 +201,7 @@ def send(events: Iterable[INPUT]) -> int:
     _note_person_input()
     arr = (INPUT * len(events))(*events)
     for e in arr:
-        (e.ki if e.type == INPUT_KEYBOARD else e.mi).dwExtraInfo = MARK
+        (e.ki if e.type == INPUT_KEYBOARD else e.mi).dwExtraInfo = OURS
     _mark_injected()  # before it too, as in move_cursor
     sent = ctypes.windll.user32.SendInput(len(events), arr, ctypes.sizeof(INPUT))
     _mark_injected()

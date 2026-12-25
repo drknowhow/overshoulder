@@ -998,7 +998,7 @@ def test_everything_we_send_carries_our_mark(monkeypatch):
     sent = []
     monkeypatch.setattr(ctypes.windll.user32, "SendInput", lambda n, arr, size: sent.extend(arr) or n)
     inp.send([inp._key(0x41), inp.INPUT(type=inp.INPUT_MOUSE, mi=inp.MOUSEINPUT(0, 0, 0, 1, 0, 0))])
-    assert [e.ki.dwExtraInfo if e.type == inp.INPUT_KEYBOARD else e.mi.dwExtraInfo for e in sent] == [inp.MARK] * 2
+    assert [e.ki.dwExtraInfo if e.type == inp.INPUT_KEYBOARD else e.mi.dwExtraInfo for e in sent] == [inp.OURS] * 2
 
 
 @pytest.mark.parametrize("vk, alt, ctrl, switches", [
@@ -1115,7 +1115,8 @@ def test_what_they_type_counts_before_it_arrives_and_what_opens_a_window_only_af
     desk.key(A)
     desk.last += 80
     down = watch.key_tick
-    desk.watch._key(UP, ctypes.addressof(person.KBDLLHOOKSTRUCT(A, 0, 0, desk.last, 0)))
+    up = person.KBDLLHOOKSTRUCT(A, 0, 0, desk.last, 0)
+    desk.watch._key(UP, ctypes.addressof(up))
     assert watch.key_tick == desk.last > down
 
 

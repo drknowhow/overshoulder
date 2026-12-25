@@ -158,7 +158,7 @@ class Operator:
 # -- low-level hooks and hotkey (runs on its own thread with a message loop) ----------------------
 
 from overshoulder.driver import windows as w  # noqa: E402
-from overshoulder.driver.input import click_inputs, is_ours, send, sender_of  # noqa: E402
+from overshoulder.driver.input import click_inputs, is_ours, send  # noqa: E402
 from overshoulder.driver.person import (  # noqa: E402,F401  (re-exported for tests)
     HOOKPROC,
     KBDLLHOOKSTRUCT,
@@ -214,13 +214,14 @@ class HeldButton:
 
     def __init__(self, let_go=_put_back, running=w.is_running):
         self._let_go, self._running = let_go, running
-        self._held: tuple[int, int, int] | None = None  # the program that pressed it, and where
+        self.gateway = 0  # its process, from its last answer to a sign of life; only it drags
+        self._held: tuple[int, int, int] | None = None  # the gateway that pressed it, and where
 
     def saw(self, message: int, x: int, y: int, extra_info: int) -> None:
         """A mouse event, of the agent's or anyone else's. Only the left button drags."""
         if message in (WM_LBUTTONDOWN, WM_LBUTTONUP):  # up again, or pressed, perhaps by the person themselves
-            pid = sender_of(extra_info) if message == WM_LBUTTONDOWN and is_ours(extra_info) else 0
-            self._held = (pid, x, y) if pid else None
+            ours = message == WM_LBUTTONDOWN and is_ours(extra_info) and self.gateway
+            self._held = (self.gateway, x, y) if ours else None
 
     def look(self) -> None:
         if self._held is None or self._running(self._held[0]):
@@ -245,7 +246,7 @@ class PanicKey:
 
     def __init__(self, hotkey: str, on_panic, on_physical):
         self.hotkey, self.on_panic, self.on_physical = hotkey, on_panic, on_physical
-        self._button = HeldButton()
+        self.button = HeldButton()
         self._mods, self._vk = parse_hotkey(hotkey)
         self.held = False
         self._ran = time.monotonic()  # when the thread last came round
@@ -285,7 +286,7 @@ class PanicKey:
 
         def button(message, lparam) -> None:
             m = ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-            self._button.saw(message, m.pt.x, m.pt.y, m.dwExtraInfo)
+            self.button.saw(message, m.pt.x, m.pt.y, m.dwExtraInfo)
 
         keys, mouse = hook(physical_key), hook(physical_mouse, button)
         hmod = kernel32.GetModuleHandleW(None)
@@ -303,7 +304,7 @@ class PanicKey:
                 if msg.message == WM_HOTKEY:
                     self.on_panic()
                 elif msg.message == WM_TIMER:
-                    self._button.look()
+                    self.button.look()
                     if not self.held:
                         self._take()
                 user32.TranslateMessage(ctypes.byref(msg))
@@ -415,6 +416,7 @@ def run(port: int | None = None, hotkey: str = DEFAULT_HOTKEY, idle_resume_s: fl
     def poll():
         root.after(TICK_MS, poll)  # first, so that a fault below doesn't end the signs of life
         status = op.beat(key.state())
+        key.button.gateway = (status or {}).get("pid") or key.button.gateway
         with lock:
             decision = state.decide(time.monotonic(), status)
         if decision == "pause":

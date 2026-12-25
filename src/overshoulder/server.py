@@ -12,6 +12,7 @@ import asyncio
 import hmac
 import json
 import logging
+import os
 import secrets
 import threading
 import time
@@ -173,10 +174,10 @@ class Daemon:
         self._stop.set()
 
     def person_status(self) -> dict:
-        """The gateway's status for the person, whose pauses also say what to do about them. Agents get
-        gw.status()."""
+        """The gateway's status for the person, whose pauses also say what to do about them, and for the watchdog, which
+        looks after a drag if this process ends. Agents get gw.status()."""
         leases = self.gw.leases
-        return _sendable({**self.gw.status(), "paused": leases.paused_reason(for_person=True),
+        return _sendable({**self.gw.status(), "pid": os.getpid(), "paused": leases.paused_reason(for_person=True),
                           "pauses": leases.pauses(for_person=True)})
 
     # -- auth and lease plumbing ---------------------------------------------------------------
