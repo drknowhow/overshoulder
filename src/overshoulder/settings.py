@@ -43,6 +43,8 @@ class Settings:
     wait_processes: list[str] = field(default_factory=list)
     input_mode: str = DEFAULT_INPUT_MODE
     borrow_idle_s: int = MIN_BORROW_IDLE_S
+    # Agents stop while the person is in the window they work in, and look at it again before they go on.
+    yield_window: bool = True
     # Agents may read text on screen with Windows OCR to find controls UI Automation can't see.
     ocr_enabled: bool = True
     # Agents may ask a vision model where a described control is (vision.py): "off", "local" or "cloud".

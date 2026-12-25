@@ -67,6 +67,7 @@ class PhoneSettings:
     answer_key: str = ""  # HMAC key for ntfy answers; never sent anywhere
     share_title: bool = False
     share_screenshot: bool = False
+    ask_final: bool = False  # also ask the phone about what can't be undone, such as Send, Delete or Pay
     timeout_s: int = 60
 
     def ensure_secrets(self, renew_topics: bool = False) -> PhoneSettings:
@@ -134,6 +135,9 @@ class Question:
     request: dict = field(default_factory=dict)  # the gateway's request, which stays on this PC
     title: str = ""  # only when the person shares window titles
     screenshot: bytes | None = None  # PNG, only when the person shares screenshots
+
+    def closed(self, stop: threading.Event) -> bool:
+        return stop.is_set() or self.expires_at <= time.time()
 
 
 def _whole(text: object) -> str:
@@ -383,8 +387,11 @@ class Ntfy:
             return None
         threading.Thread(target=self._read, args=(resp, q.id, got), daemon=True).start()
         try:
+            if q.closed(stop):  # connecting can take a while
+                return None
             try:
                 self.publish(q, confirm)
+                self.sent_at = time.monotonic()
             except (OSError, ChannelError) as e:
                 self.last_error = str(e)
                 return None
@@ -461,10 +468,13 @@ class Webhook:
             return None
 
     def ask(self, q: Question, stop: threading.Event) -> bool | None:
+        if q.closed(stop):
+            return None
         answered = None
         try:
             try:
                 status, body = self._post(self.payload(q))
+                self.sent_at = time.monotonic()
             except OSError as e:
                 self.last_error = f"webhook unreachable: {e}"
                 return None

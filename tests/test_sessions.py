@@ -200,3 +200,25 @@ def test_recordings_are_distinct_and_only_finished_ones_are_shared(desk, monkeyp
     assert stopped.wait(3)
     assert not svc._recordings
     assert svc.own_recording(token, second) == Path(second)
+
+
+def test_two_nos_before_a_first_lease_stop_the_client(tmp_path):
+    """A refusal hands out no session key, so the next try is a new session."""
+    asked = []
+
+    def no(req):
+        req["answered_by"] = "desktop"
+        asked.append(req["client"])
+        return False
+
+    gw = gateway_for_tests(tmp_path, checks=ok_checks(), scope_factory=lambda spec: FakeScope(),
+                           approver=CallbackApprover(no))
+    token = gw.registry.add("editor", window="approve")
+    client = gw.registry.authenticate(token)
+    for _ in range(4):
+        with pytest.raises((E.ApprovalDenied, E.Paused)):
+            gw.acquire(token, "window:16", request=gw.leases.request(client, None, start=True))
+    assert len(asked) == 2
+    with pytest.raises(E.Paused, match="until they let it go on"):
+        gw.leases.check_stopped(None, "editor")
+    gw.leases.check_stopped(None, "someone else")

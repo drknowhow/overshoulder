@@ -20,6 +20,7 @@ from test_gateway import FakeScope, ok_checks  # noqa: E402
 from overshoulder import approvals, phone, settings_page  # noqa: E402
 from overshoulder.driver.windows import Rect  # noqa: E402
 from overshoulder.gateway import errors as E  # noqa: E402
+from overshoulder.gateway import policy  # noqa: E402
 from overshoulder.gateway.core import Target, gateway_for_tests  # noqa: E402
 
 REQUEST = {"kind": "action", "client": "agent-a", "action": "click", "reason": "click on 'Send'",
@@ -471,7 +472,7 @@ def test_settings_approver_asks_the_desk_and_the_phone_channels_switched_on(monk
             seen.append(also)
 
     monkeypatch.setattr(approvals, "DesktopBox", Box)
-    s = ntfy_settings(ntfy.base, timeout_s=10)
+    s = ntfy_settings(ntfy.base, timeout_s=10, ask_final=True)
     a = approvals.SettingsApprover(load=lambda: s)
     result = {}
     t = threading.Thread(target=lambda: result.update(ok=a.approve(dict(REQUEST))), daemon=True)
@@ -486,6 +487,94 @@ def test_a_panic_is_lifted_at_the_pc_and_not_from_the_phone(monkeypatch, ntfy):
     monkeypatch.setattr(approvals, "DesktopBox", lambda also="": Fake("desktop", also == "", after=0.3))
     a = approvals.SettingsApprover(load=lambda: ntfy_settings(ntfy.base, timeout_s=10))
     assert a.approve({**REQUEST, "kind": "resume"}) and a.last["by"] == "desktop" and not ntfy.messages
+
+
+@pytest.mark.parametrize("reason, at_the_pc", [
+    ("click on 'Send'", True), ("invoke on 'Delete'", True), ("click on 'Save'", False),
+    ("click on 'Yes' in a dialog that says 'The file will be deleted'", True),
+    ("Enter in a text field may submit a form", False),
+])
+def test_what_can_not_be_undone_is_asked_at_the_pc_alone(monkeypatch, ntfy, reason, at_the_pc):
+    boxes = []
+    monkeypatch.setattr(approvals, "DesktopBox", lambda also="": boxes.append(also) or Fake("desktop", True, after=0.3))
+    a = approvals.SettingsApprover(load=lambda: ntfy_settings(ntfy.base, timeout_s=10))
+    request = {"kind": "action", "client": "claude 1", "reason": reason}
+    assert a.approve(request) and request.get("only_here", False) is at_the_pc
+    assert boxes == ["" if at_the_pc else "your phone (ntfy)"] and bool(ntfy.messages) is not at_the_pc
+
+
+@pytest.mark.parametrize("combo", ["delete", "del", "shift+delete", "shift+del", "ctrl+enter"])
+def test_a_key_that_deletes_or_sends_is_final_however_it_is_spelled(combo):
+    reason = policy.approval_reason("hotkey", params={"combo": combo})
+    assert policy.cannot_be_undone({"kind": "action", "reason": reason})
+
+
+def test_a_question_that_was_closed_while_the_phone_was_being_reached_is_not_sent(ntfy, monkeypatch):
+    channel, stop = phone.Ntfy(ntfy_settings(ntfy.base)), threading.Event()
+    connect = channel._stream
+    monkeypatch.setattr(channel, "_stream", lambda since: (connect(since), stop.set())[0])
+    q = phone.make_question(dict(REQUEST), phone.PhoneSettings(), 10)
+    assert channel.ask(q, stop) is None and not ntfy.messages
+
+
+def test_the_time_between_two_questions_counts_from_when_the_phone_rang(monkeypatch):
+    monkeypatch.setattr(approvals, "PHONE_GAP_S", 0.4)
+    rang = []
+
+    class Slow(Fake):
+        def ask(self, q, stop):
+            time.sleep(0.3)  # the line
+            self.sent_at = time.monotonic()
+            rang.append(self.sent_at)
+            return True
+
+    monkeypatch.setattr(approvals, "DesktopBox", lambda also="": Fake("desktop", None))
+    monkeypatch.setattr(approvals.phone, "channels_for", lambda s: [Slow("ntfy", True)])
+    a = approvals.SettingsApprover(load=lambda: phone.PhoneSettings(timeout_s=10))
+    for _ in range(2):
+        assert a.approve({"kind": "lease", "reason": "the whole screen"})
+    assert rang[1] - rang[0] > 0.65
+
+
+def test_the_phone_gets_its_questions_some_seconds_apart(monkeypatch):
+    monkeypatch.setattr(approvals, "PHONE_GAP_S", 0.6)
+    asked = []
+
+    class Phone(Fake):
+        def ask(self, q, stop):
+            asked.append(time.monotonic())
+            return super().ask(q, stop)
+
+    monkeypatch.setattr(approvals, "DesktopBox", lambda also="": Fake("desktop", None))
+    monkeypatch.setattr(approvals.phone, "channels_for", lambda s: [Phone("ntfy", True)])
+    a = approvals.SettingsApprover(load=lambda: phone.PhoneSettings(timeout_s=10))
+    for _ in range(2):
+        assert a.approve({"kind": "lease", "reason": "the whole screen"})
+    assert asked[1] - asked[0] > 0.55
+    # The desk is asked at once, and an answer there ends the wait.
+    monkeypatch.setattr(approvals, "DesktopBox", lambda also="": Fake("desktop", False, after=0.05))
+    began = time.monotonic()
+    assert not a.approve({"kind": "lease", "reason": "the whole screen"})
+    assert time.monotonic() - began < 0.5 and len(asked) == 2
+
+
+def test_a_panic_closes_the_question_that_is_open_and_those_that_wait():
+    desk = Fake("desktop")
+    c, requests = chain(desk, timeout=20), [dict(REQUEST), dict(REQUEST)]
+    answers = []
+    threads = [threading.Thread(target=lambda r=r: answers.append(c.approve(r)), daemon=True) for r in requests]
+    for t in threads:
+        t.start()
+        time.sleep(0.2)
+    began = time.monotonic()
+    c.cancel()
+    for t in threads:
+        t.join(5)
+    assert answers == [False, False] and time.monotonic() - began < 1 and desk.stopped
+    assert all(r["cancelled"] and r["answered_by"] is None for r in requests)
+    later = chain(Fake("desktop", True))
+    later.cancel()  # nothing was open
+    assert later.approve(dict(REQUEST))
 
 
 # -- the gateway --------------------------------------------------------------------------------------

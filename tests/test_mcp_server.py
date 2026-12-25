@@ -136,6 +136,11 @@ def test_only_the_holder_can_wait_inside_a_busy_window(daemon, monkeypatch):
     assert not call(port, token, "wait_for", args)["fired"] and not looked
     assert call(port, token, "wait_for", {**args, "session": key})["fired"] and looked == [16]
 
+    for _ in range(2):
+        d.gw.leases.answered("mcp-test", False)
+    assert "until they let it go on" in str(call(port, token, "wait_for", args)["error"])
+    d.gw.leases.let_go_on(["mcp-test"])
+
     waiter = waits.Waiter([{"kind": "window_appears", "process": "notes.exe"}], settings.load_or_default(),
                           busy=d.svc.busy_windows(None))
     call(port, token, "release_scope", {"session": key})

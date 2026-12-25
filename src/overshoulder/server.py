@@ -66,11 +66,15 @@ INSTRUCTIONS = """Overshoulder lets you see and operate desktop apps on this Win
    showed up, and expect={"area_changed": true} that the target's area changed.
 4. Typing goes to the focused control in your scope; pass ref to focus a control first.
 5. Refusals are deliberate (out_of_scope, denied, approval_denied, narrowed, paused, lease_revoked,
-   needs_real_input, person_active): observe again or stop; never try to work around them. While the
+   needs_real_input, person_active, look_first): observe again or stop; never try to work around them. While the
    person uses the mouse or keyboard, background actions go on, but an action that needs their real
    input waits (up to ~30 s) for them to stop; person_active or paused after that means they are still
    busy, so retry later. If they start using the mouse or keyboard during such an action, it stops. A
-   person can press the panic key at any time; after a panic only they can resume.
+   person can press the panic key at any time; after a panic only they can resume. They can also step
+   into your window: nothing you send gets there until they have left it, and then look_first means that
+   they changed it since you last looked: observe, and decide again what is still to do.
+   approval_denied means No. Don't ask for the same thing in another way: after two No's in a row you
+   are stopped until the person lets you go on.
    Three are about the app: no_answer means your action was sent once and may have worked, so look first
    (observe, screenshot, wait_for) and never just repeat it; the same goes for any result whose verify
    says changed: false. app_busy means the app is not answering and nothing was sent: wait, look again.
@@ -167,10 +171,11 @@ class Daemon:
         st.load_or_default()  # records the settings as they are as the last good ones
         phone.load()  # makes the phone secrets now, so making them later is not a change
         box = MessageBoxApprover()
+        gw.boxes.append(box)
 
         def ask_box(req):  # True, False, or None when the box closed unanswered
-            box.approve(req)
-            return box.last.get("answer")
+            yes = box.approve(req)
+            return yes if req.get("answered_by") else None
 
         g = ConfigGuard({"settings": st.settings_path(), "phone": phone.phone_path(), "clients": gw.registry.path},
                         ask or ask_box, lambda r: gw.pause(r, "config"), lambda r: gw.unpause("config"),
@@ -530,6 +535,10 @@ class Daemon:
                         silent_since = None
                     if pauses:
                         raise WaitError(f"agents are paused ({next(iter(pauses.values()))}), so the wait stopped")
+                    try:
+                        d.gw.leases.check_stopped(request, client.name)
+                    except Paused as e:
+                        raise WaitError(str(e)) from e
                     return (st.load_or_default(), d.gw.hidden_for(client.name, request).deny_processes,
                             d.gw.registry.wait_roots_for(d.gw.registry.get(client.name)),
                             d.svc.busy_windows(request))

@@ -669,7 +669,11 @@ def main(argv: list[str] | None = None) -> int:
         out = _ask_gateway("resume", a.port, timeout=660)  # the person may take a while to answer
         print(json.dumps(out, indent=2))
         if not out.get("ok"):
-            print(f"still paused: {out['status']['paused']}", file=sys.stderr)
+            if out["status"].get("paused"):
+                print(f"still paused: {out['status']['paused']}", file=sys.stderr)
+            if stopped := out["status"].get("stopped"):
+                print(f"still stopped: {', '.join(stopped)}. It needs your Yes in the box on this PC's screen",
+                      file=sys.stderr)
             # A gateway from before an update sends no "pauses".
             if {"panic", "config"} & (out["status"].get("pauses") or {}).keys():
                 print("a panic, and settings changed outside Overshoulder, need your Yes in the box on this PC's "

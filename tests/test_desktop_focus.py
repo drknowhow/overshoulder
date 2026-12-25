@@ -27,7 +27,7 @@ from overshoulder.driver import background as bg  # noqa: E402
 from overshoulder.driver import input as inp  # noqa: E402
 from overshoulder.driver import uia  # noqa: E402
 from overshoulder.driver import windows as w  # noqa: E402
-from overshoulder.gateway import policy  # noqa: E402
+from overshoulder.gateway import core, policy  # noqa: E402
 from overshoulder.gateway.errors import GatewayError  # noqa: E402
 
 LETTER = "the quick brown fox jumps over the lazy dog and types on without looking up " * 3
@@ -356,6 +356,39 @@ def test_a_window_they_go_to_themselves_stays_in_front(desk):
         assert desk.front() == desk.app.hwnd["main"]
         desk.back()
         time.sleep(2.5)
+
+
+def test_they_can_step_into_the_agents_window(desk, monkeypatch):
+    """A click or a key there stops the agent, and it has to look again. Moving the mouse over it does neither."""
+    monkeypatch.setattr(core, "STILL_S", 0.5)
+    desk.svc.gw.human_wait_s = 0
+    r = w.window_rect(desk.app.hwnd["main"])
+
+    def look():
+        return desk.svc.find(desk.token, desk.lease, control_type="Document")[0]["ref"]
+
+    def step(refused=""):
+        with pytest.raises(GatewayError) if refused else contextlib.nullcontext() as e:
+            desk.act("type", ref=field, text="a")
+        assert not refused or e.value.code == refused
+
+    field = look()
+    desk.hands.do(move=[r.left + 200, r.top + 200])
+    step()
+    for go_in in (dict(click=[r.left + 200, r.top + 200]), dict(type="b", gap=0.02)):
+        if "type" in go_in:
+            desk.hands.do(keys=["alt", "tab"], hold=0.3)
+            desk.until_front(desk.app)
+            step()  # only looking at it
+        desk.hands.do(**go_in)
+        time.sleep(0.2)
+        step("person_active")
+        desk.back()
+        time.sleep(1.2)
+        step("look_first")
+        field = look()
+        step()
+    assert desk.app.text().count("a") == 4
 
 
 def test_when_they_come_back_every_key_is_theirs(desk):

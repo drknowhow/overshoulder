@@ -137,6 +137,7 @@ class Ladder:
         guard = bg.ForegroundGuard(hwnd, self.scope)
         self.out.guards.append(guard)
         with guard:
+            self.p["abort"]()  # the last thing before it goes out: a panic, or the person in the window
             return fn()
 
     def _send(self, name: str, hwnd: int, fn, control: int = 0, el=None):

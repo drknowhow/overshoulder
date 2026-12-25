@@ -79,7 +79,7 @@ def ok_checks(**over):
                 foreground=lambda: PERSON_WINDOW, bring_forward=lambda h: True,
                 desk_state=lambda: ((7, 8), PERSON_WINDOW),
                 restore_desk=lambda s: {"cursor": True, "foreground": True}, hold_front=lambda *a: None,
-                person_watch=FakeWatch, follow_focus=lambda: None,
+                person_watch=FakeWatch, follow_focus=lambda: None, watch_acts=lambda did: None,
                 left_open=lambda s, front: False,
                 window_processes=lambda h: ["app.exe"], pid_process=lambda pid: "app.exe",
                 dialog_text=lambda h: "", buttons=lambda h: [], menu_items=lambda h: [], file_dialog=lambda h: False,
@@ -188,10 +188,11 @@ def test_background_and_read_actions_go_on_while_the_person_uses_the_pc(gw):
 
 
 def test_background_work_stops_when_the_person_works_in_the_agents_window(gw):
+    """Also where Windows doesn't let us watch for their clicks and keys. With that, see test_presence.py."""
     g, token, lease_id, _ = gw
     g.pause("human input")
     g.checks.foreground = lambda: 0x10  # the person clicked into the scope's window
-    with pytest.raises(E.Paused):
+    with pytest.raises(E.PersonActive):
         g.run(token, lease_id, "type", lambda t, p: p["abort"](), params={"text": "hi"})
 
 
@@ -2629,3 +2630,99 @@ def test_a_newer_panic_is_not_lifted_by_a_yes_to_an_older_one(gw):
     g.approver = policy.CallbackApprover(yes_but_panic_again)
     assert not g.resume()
     assert "second" in g.status()["paused"]
+
+
+# -- the person's answers ------------------------------------------------------------------------------
+
+class Desk:
+    """A person at the box who gives these answers; None closes it without one."""
+
+    def __init__(self, *answers):
+        self.answers, self.asked = list(answers), []
+
+    def approve(self, request):
+        self.asked.append(request)
+        answer = self.answers.pop(0)
+        request["answered_by"] = None if answer is None else "desktop"
+        return bool(answer)
+
+
+def _asked_gateway(tmp_path, *answers):
+    desk = Desk(*answers)
+    g = gateway_for_tests(tmp_path, checks=ok_checks(), scope_factory=lambda spec: FakeScope(), approver=desk)
+    token = g.registry.add("agent-a", window="allow")
+    client = g.registry.authenticate(token)
+
+    def session():
+        request = g.leases.request(client, None, start=True)
+        return request.session, g.acquire(token, "window:16", request=request)["lease_id"]
+
+    def press(lease, name="Send"):
+        return g.run(token, lease, "click", lambda t, p: "done", target=_on_screen("Button", name))
+
+    return g, desk, session, press
+
+
+def test_two_noes_in_a_row_stop_an_agent_until_the_person_lets_it_go_on(tmp_path):
+    g, desk, session, press = _asked_gateway(tmp_path, False, False, False, True, True)
+    who, lease = session()
+    with pytest.raises(E.ApprovalDenied) as first:
+        press(lease)
+    assert "stopped" not in str(first.value) and g.status()["stopped"] == []
+    with pytest.raises(E.ApprovalDenied, match="twice in a row, so it is stopped"):
+        press(lease)
+    assert g.status()["stopped"] == ["agent-a 1"]
+    with pytest.raises(E.Paused, match="No to agent-a 1 twice"):
+        press(lease, "Bold")  # nothing that would be asked about
+    g.leases.revoke("test")
+    with pytest.raises(E.Paused):  # nor as someone new
+        session()
+    assert not g.resume() and g.status()["stopped"] == ["agent-a 1"], "they said No once more"
+    assert g.resume() and g.status()["stopped"] == []
+    assert [r["kind"] for r in desk.asked] == ["action", "action", "resume", "resume"]
+    _, lease = session()
+    assert press(lease)["ok"]
+
+
+def test_a_yes_between_two_noes_and_a_question_nobody_answered_stop_nobody(tmp_path):
+    g, _, session, press = _asked_gateway(tmp_path, False, True, False, None, None)
+    _, lease = session()
+    for expected in (False, True, False, False, False):
+        if expected:
+            press(lease)
+        else:
+            with pytest.raises(E.ApprovalDenied):
+                press(lease)
+    assert g.status()["stopped"] == []
+    assert press(lease, "Bold")["ok"]
+
+
+def test_another_client_goes_on_while_one_is_stopped(tmp_path):
+    g, _, session, press = _asked_gateway(tmp_path, False, False)
+    _, lease = session()
+    for _ in range(2):
+        with pytest.raises(E.ApprovalDenied):
+            press(lease)
+    g.leases.revoke("test")
+    other = g.registry.add("agent-b", window="allow")
+    lease = g.acquire(other, "window:16", request=g.leases.request(g.registry.authenticate(other), None, start=True))
+    assert g.run(other, lease["lease_id"], "click", lambda t, p: 1, target=_on_screen("Button", "Bold"))["ok"]
+
+
+def test_a_panic_ends_a_question_and_the_agent_hears_of_the_panic(tmp_path):
+    from overshoulder.approvals import ApproverChain
+
+    class Box:
+        name = "desktop"
+
+        def ask(self, q, stop):
+            stop.wait(3)
+
+    g, _, session, press = _asked_gateway(tmp_path)
+    g.approver = ApproverChain(lambda: [Box()], 3)
+    _, lease = session()
+    threading.Timer(0.3, g.panic).start()
+    began = time.monotonic()
+    with pytest.raises(E.LeaseRevoked, match="panic"):
+        press(lease)
+    assert time.monotonic() - began < 2 and g.status()["stopped"] == []
