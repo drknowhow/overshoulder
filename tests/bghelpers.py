@@ -15,6 +15,16 @@ kernel32 = ctypes.windll.kernel32
 user32.GetForegroundWindow.restype = wt.HWND
 
 
+def live_service(tmp_path, **kw):
+    """A Service whose agents work on real windows, with every check but one: on CI's machine all programs run
+    elevated, and an agent may not touch those."""
+    from overshoulder.gateway.core import gateway_for_tests
+    from overshoulder.service import Service
+    s = Service(gateway_for_tests(tmp_path, **kw), shots_dir=tmp_path / "shots")
+    s.gw.checks.not_elevated = lambda pid: None
+    return s
+
+
 class InjectedCounter:
     """Counts injected vs physical mouse/keyboard events with low-level hooks on their own thread. The key that
     no keyboard has, with which a window is brought back in front, reaches no app and counts as neither."""

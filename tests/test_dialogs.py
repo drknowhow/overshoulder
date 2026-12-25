@@ -9,14 +9,12 @@ import pytest
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows-only driver")
 
-from bghelpers import Win32App  # noqa: E402
+from bghelpers import Win32App, live_service  # noqa: E402
 
 from overshoulder import settings as st  # noqa: E402
 from overshoulder.driver import uia  # noqa: E402
 from overshoulder.driver import windows as w  # noqa: E402
 from overshoulder.gateway import errors as E  # noqa: E402
-from overshoulder.gateway.core import gateway_for_tests  # noqa: E402
-from overshoulder.service import Service  # noqa: E402
 
 
 @pytest.fixture
@@ -41,7 +39,7 @@ class Person:
 def agent(app, tmp_path):
     """(service, token, lease id, person), with the test app's main window taken as the scope."""
     person = Person()
-    s = Service(gateway_for_tests(tmp_path, approver=person), shots_dir=tmp_path / "shots")
+    s = live_service(tmp_path, approver=person)
     token = s.gw.registry.add("agent", window="allow")
     lease = s.acquire(token, f"window:{app.hwnd['main']}")["lease_id"]
     yield s, token, lease, person

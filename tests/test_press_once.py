@@ -11,12 +11,10 @@ import pytest
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows-only driver")
 
-from bghelpers import Win32App  # noqa: E402
+from bghelpers import Win32App, live_service  # noqa: E402
 
 from overshoulder.driver import background as bg  # noqa: E402
-from overshoulder.gateway.core import gateway_for_tests  # noqa: E402
 from overshoulder.gateway.errors import GatewayError  # noqa: E402
-from overshoulder.service import Service  # noqa: E402
 
 SLOW_S = 3.4  # 0.1.0 pressed again after 3 s
 
@@ -25,7 +23,7 @@ SLOW_S = 3.4  # 0.1.0 pressed again after 3 s
 def slow(tmp_path, monkeypatch):
     """(app, act, look): the slow app, act(action, ...) and look() on it as an agent."""
     monkeypatch.setattr(bg, "ANSWER_S", 1.0, raising=False)
-    s = Service(gateway_for_tests(tmp_path), shots_dir=tmp_path / "shots")
+    s = live_service(tmp_path)
     token = s.gw.registry.add("agent", window="allow")
     with Win32App("slow", SLOW_S) as app:
         lease = s.acquire(token, f"window:{app.hwnd['main']}")["lease_id"]

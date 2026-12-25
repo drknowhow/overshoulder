@@ -17,15 +17,13 @@ import pytest
 pytestmark = [pytest.mark.desktop,
               pytest.mark.skipif(sys.platform != "win32", reason="Windows-only driver")]
 
-from bghelpers import Hands, Win32App, cursor  # noqa: E402
+from bghelpers import Hands, Win32App, cursor, live_service  # noqa: E402
 
 from overshoulder import approvals, phone  # noqa: E402
 from overshoulder import settings as st  # noqa: E402
 from overshoulder.driver import input as inp  # noqa: E402
 from overshoulder.driver import windows as w  # noqa: E402
-from overshoulder.gateway.core import gateway_for_tests  # noqa: E402
 from overshoulder.gateway.errors import GatewayError  # noqa: E402
-from overshoulder.service import Service  # noqa: E402
 
 LETTER = "the quick brown fox jumps over the lazy dog and types on without looking up " * 3
 
@@ -75,10 +73,7 @@ class Desk:
 
 @pytest.fixture
 def desk(tmp_path):
-    svc = Service(gateway_for_tests(tmp_path, settings_source=lambda: st.Settings(input_mode="borrow",
-                                                                                  borrow_idle_s=0.5)),
-                  shots_dir=tmp_path / "shots")
-    svc.gw.checks.not_elevated = lambda pid: None  # everything on CI's machine runs elevated
+    svc = live_service(tmp_path, settings_source=lambda: st.Settings(input_mode="borrow", borrow_idle_s=0.5))
     with Win32App("letter") as letter, Win32App("jumper") as app, Hands() as hands:
         d = Desk(letter, app, hands, svc, svc.gw.registry.add("agent", window="allow"))
         yield d
