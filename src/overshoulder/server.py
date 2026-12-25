@@ -78,6 +78,8 @@ INSTRUCTIONS = """Overshoulder lets you see and operate desktop apps on this Win
    taken_over means that the person has the window for themselves now. You keep your place: try again later, or
    ask them, and look at the window before you go on.
    not_your_turn means that another agent acts in the window now, and you watch it.
+   other_desktop means that work in the window would switch the person's screen to another desktop: ask them to
+   move it to the one they are on.
    approval_denied means No. Don't ask for the same thing in another way: after two No's in a row you
    are stopped until the person lets you go on.
    Three are about the app: no_answer means your action was sent once and may have worked, so look first
@@ -287,7 +289,8 @@ class Daemon:
         @mcp.tool()
         async def windows(ctx: Context, title_re: str | None = None, process: str | None = None,
                           session: str | None = None) -> dict:
-            """List candidate windows. in_use names the session holding one."""
+            """List candidate windows. in_use names the session holding one. desktop: "Agents" is one that the person
+            put on a Windows desktop for agents, out of their sight: only background methods work there."""
             return await authed(ctx, session, lambda token, req: {
                 "windows": d.svc.windows(token, title_re, process, request=req)})
 

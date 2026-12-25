@@ -18,7 +18,7 @@ from pathlib import Path
 from overshoulder import catalog, changes, hints, learn, live, locate, notes, share, vision
 from overshoulder import scope as sc
 from overshoulder.actions import Ladder
-from overshoulder.driver import capture, ocr, uia
+from overshoulder.driver import capture, desktops, ocr, uia
 from overshoulder.driver import input as inp
 from overshoulder.driver import windows as w
 from overshoulder.driver.display import enable_dpi_awareness
@@ -125,11 +125,19 @@ class Service:
         client = self.gw.registry.authenticate(token)
         hidden = self.gw.hidden_for(client.name, request)
         held = sorted(self.gw.leases.all(), key=lambda a: a.watches)  # the one that acts there comes first
+        away: set[int] = set()
+
+        def for_agents(hwnd: int) -> bool:
+            if desktops.is_for_agents(hwnd):
+                away.add(hwnd)
+            return hwnd in away
+
+        also = {"also": for_agents} if getattr(self.gw.settings_source(), "agents_desktop", True) else {}
         return [{"hwnd": x.hwnd, "title": x.title, "process": x.process, "class": x.class_name,
                  "rect": [x.bounds.left, x.bounds.top, x.bounds.right, x.bounds.bottom],
                  "in_use": next((a.label for a in held if a.scope.inner.owns_window(x.hwnd)), None),
-                 "scope": f"window:{x.hwnd}"}
-                for x in sc.find_windows(title_re=title_re, process=process)
+                 "scope": f"window:{x.hwnd}", **({"desktop": desktops.NAME} if x.hwnd in away else {})}
+                for x in sc.find_windows(title_re=title_re, process=process, **also)
                 if not hidden.denies(x.process) and not self.gw.taken.holds(x.hwnd)]
 
     def acquire(self, token: str, scope: str, ttl_s: float = 60, log_text: bool = False,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
+from collections.abc import Callable
 from dataclasses import dataclass
 
 user32 = ctypes.windll.user32
@@ -140,11 +141,19 @@ def frame_bounds(hwnd: int) -> Rect:
     return Rect(r.left, r.top, r.right, r.bottom)
 
 
-def is_cloaked(hwnd: int) -> bool:
+BY_SHELL = 2  # on another desktop, or an app that Windows has put to sleep
+
+
+def cloak(hwnd: int) -> int:
+    """Who hides a window that says it is shown (BY_SHELL), or 0."""
     v = wt.DWORD()
     if dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(v), ctypes.sizeof(v)):
-        return False
-    return bool(v.value)
+        return 0
+    return v.value
+
+
+def is_cloaked(hwnd: int) -> bool:
+    return bool(cloak(hwnd))
 
 
 def root_owner(hwnd: int) -> int:
@@ -233,6 +242,15 @@ def _enum_children(hwnd: int) -> list[int]:
     return out
 
 
+def windows_inside(hwnd: int) -> dict[int, list[int]]:
+    """The windows inside a window that are not hidden, at any depth, by the window that each is right in."""
+    out: dict[int, list[int]] = {}
+    for h in _enum_children(hwnd):
+        if user32.IsWindowVisible(h):
+            out.setdefault(user32.GetAncestor(h, GA_PARENT), []).append(h)
+    return out
+
+
 def hosted_app_pid(hwnd: int) -> int | None:
     """For a UWP window hosted by ApplicationFrameHost, the pid of the app's CoreWindow."""
     if class_name(hwnd) != "ApplicationFrameWindow":
@@ -254,15 +272,15 @@ class WindowInfo:
     bounds: Rect
 
 
-def top_windows() -> list[WindowInfo]:
-    """Visible, uncloaked, titled top-level windows in z-order (topmost first)."""
+def top_windows(also: Callable[[int], bool] = lambda hwnd: False) -> list[WindowInfo]:
+    """Visible, uncloaked, titled top-level windows in z-order (topmost first). also: which cloaked ones to list."""
     out: list[WindowInfo] = []
 
     @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
     def _cb(h, _lp):
-        if user32.IsWindowVisible(h) and not is_cloaked(h) and not user32.GetWindow(h, GW_OWNER) and not is_overlay(h):
+        if user32.IsWindowVisible(h) and not user32.GetWindow(h, GW_OWNER) and not is_overlay(h):
             t = title(h)
-            if t:
+            if t and (not is_cloaked(h) or also(h)):
                 pid = app_pid(h)
                 out.append(WindowInfo(h, t, class_name(h), pid, program_of(pid), frame_bounds(h)))
         return True
@@ -289,12 +307,13 @@ def visible_windows() -> list[tuple[int, Rect]]:
 
 def owned_windows(hwnd: int) -> list[tuple[int, Rect]]:
     """The visible dialogs and popups a window owns, directly or through another, with their frames,
-    topmost first."""
+    topmost first. Those of a window on another desktop are hidden with it, and count."""
     out: list[tuple[int, Rect]] = []
+    hidden = is_cloaked(hwnd)
 
     @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
     def _cb(h, _lp):
-        if user32.IsWindowVisible(h) and is_owned_by(h, hwnd) and not is_cloaked(h):
+        if user32.IsWindowVisible(h) and is_owned_by(h, hwnd) and (hidden or not is_cloaked(h)):
             r = frame_bounds(h)
             if not r.empty:
                 out.append((h, r))

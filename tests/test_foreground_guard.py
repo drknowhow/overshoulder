@@ -160,6 +160,46 @@ def test_while_nobody_uses_the_pc_the_action_is_finished_first(desk):
     assert desk.front == LETTER and guard.result.restored
 
 
+def test_an_app_on_another_desktop_goes_back_at_once_and_is_remembered(desk, monkeypatch):
+    """Their screen would switch there 20 ms after it came in front."""
+    monkeypatch.setattr(bg, "_jumped", set())
+    desk.idle = 60.0
+    with _guard():
+        desk.after(APP)
+    assert not bg.jumped(APP)  # it is on their own desktop
+    monkeypatch.setattr(bg.w, "is_cloaked", lambda h: h == APP)
+    with _guard() as guard:
+        assert not bg.jumped(APP) and desk.after(APP, LETTER) == LETTER
+    assert guard.result.restored and bg.jumped(APP) and not bg.jumped(LETTER)
+
+
+@pytest.mark.parametrize("idle, stays", [(60.0, False), (0.0, True)])
+def test_an_app_on_another_desktop_comes_from_the_taskbar_only_right_after_a_press(desk, monkeypatch, idle, stays):
+    """With the taskbar or Start in front they may take their time to choose a window, but to go to another desktop
+    they do something just then."""
+    monkeypatch.setattr(bg, "_jumped", set())
+    monkeypatch.setattr(bg.w, "is_cloaked", lambda h: h == APP)
+    desk.front, desk.idle = TASKBAR, idle
+    with _guard():
+        assert desk.after(APP, None if stays else TASKBAR) == (APP if stays else TASKBAR)
+    assert bg.jumped(APP) is not stays
+
+
+@pytest.mark.parametrize("cloaked, stays", [({APP}, False), ({LETTER}, True)])
+def test_without_their_window_the_empty_desktop_keeps_their_screen_there(desk, monkeypatch, cloaked, stays):
+    """Theirs has closed; or they switched to the other desktop themselves, where the app is in view."""
+    monkeypatch.setattr(bg, "_jumped", set())
+    monkeypatch.setattr(bg.w, "is_cloaked", lambda h: h == APP)
+    monkeypatch.setattr(bg, "user32", SimpleNamespace(
+        GetForegroundWindow=lambda: desk.front, IsIconic=lambda h: False, GetShellWindow=lambda: FOLDER))
+    with _guard():
+        monkeypatch.setattr(bg.w, "is_cloaked", lambda h: h in cloaked)
+        if not stays:
+            desk.gone.add(LETTER)
+        assert desk.after(APP, None if stays else FOLDER) == (APP if stays else FOLDER)
+    assert bg.jumped(APP) is not stays
+
+
 def test_a_key_arrives_in_their_own_window_even_then(desk):
     desk.idle = 60.0
     with _guard():

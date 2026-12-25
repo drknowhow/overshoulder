@@ -32,8 +32,9 @@ win32app.py letter
 
 win32app.py jumper
     main window          "Jump" comes in front, "Hang" does and is busy for a second then, "Later" comes 0.7 s
-                         after it was pressed, "New" opens another window in front; a File menu with "Nothing"
-                         and "Delete everything"; a text field
+                         after it was pressed, "New" opens another window in front, "Ask" opens a "Question" dialog
+                         with a password in it and "Done", which closes it; a File menu with "Nothing" and "Delete
+                         everything"; a text field
 
 It prints its window handles as one JSON line, then a line for each thing that happens to it ("pressed Slow",
 "text abc", and in the jumper "key 0x41" for each key that reaches it), until stdin closes. A line "busy SECONDS"
@@ -356,7 +357,15 @@ def jumper() -> dict:
         show(other)
         come_front(other)
 
-    for i, (name, act) in enumerate((("Jump", come_front), ("Hang", hang), ("New", new),
+    def ask(h):
+        dialog = user32.CreateWindowExW(0, "#32770", "Question", WS_POPUP | WS_CAPTION, 600, 180, 220, 110, h, None,
+                                        None, None)
+        subclass(dialog, on_button)
+        child(dialog, "Button", "Done", 10, 20, 70, 24, 201, act=user32.DestroyWindow)
+        child(dialog, "Edit", "secret", 90, 20, 100, 24, 309, 0x20)  # ES_PASSWORD
+        show(dialog)
+
+    for i, (name, act) in enumerate((("Jump", come_front), ("Hang", hang), ("New", new), ("Ask", ask),
                                      ("Later", lambda h: user32.SetTimer(h, 1, 700, None)))):
         child(main, "Button", name, 5 + 75 * i, 10, 70, 24, 101 + i, act=act)
     menu, file = user32.CreateMenu(), user32.CreatePopupMenu()

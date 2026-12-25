@@ -75,17 +75,20 @@ class Fired:
     condition: dict
     detail: str
     hwnd: int = 0  # the window it was seen in
+    process: str = ""  # and its program
 
 
-def _windows():
+def _windows(agents_desktop: bool = False):
+    from overshoulder.driver import desktops
     from overshoulder.driver import windows as w
-    return w.top_windows()
+    return w.top_windows(desktops.is_for_agents) if agents_desktop else w.top_windows()
 
 
-def _match_windows(cond: dict, allowed: list[str], hidden=frozenset(), busy=None):
+def _match_windows(cond: dict, settings: Settings, hidden=frozenset(), busy=None):
     rx = re.compile(cond["title_re"], re.IGNORECASE) if cond.get("title_re") else None
     out = []
-    for info in _windows():
+    allowed = settings.wait_processes
+    for info in _windows(settings.agents_desktop):
         if busy and busy(info.hwnd):
             continue
         if allowed and info.process.lower() not in allowed:
@@ -153,15 +156,14 @@ class Waiter:
 
     def _baseline(self, c: dict) -> dict:
         kind = c["kind"]
-        allowed = self.settings.wait_processes
         if kind == "window_appears":
             # A window becoming free is not a new window.
-            return {"seen": {i.hwnd for i in _match_windows(c, allowed, self.hidden)}}
+            return {"seen": {i.hwnd for i in _match_windows(c, self.settings, self.hidden)}}
         if kind in ("window_closes", "title_changes"):
-            wins = _match_windows(c, allowed, self.hidden, self.busy)
+            wins = _match_windows(c, self.settings, self.hidden, self.busy)
             if not wins:
                 raise WaitError(f"no window matches {c}; it has to exist when the wait starts")
-            return {"hwnds": {i.hwnd for i in wins}, "titles": {i.hwnd: i.title for i in wins}}
+            return {"windows": wins}
         if kind == "file":
             p = c["_path"]
             return {"exists": p.exists(), "mtime": p.stat().st_mtime if p.exists() else None}
@@ -175,32 +177,41 @@ class Waiter:
 
     def may_tell(self, fired: Fired) -> bool:
         """Whether that window may still be seen, after a refresh()."""
-        return not (fired.hwnd and self.busy and self.busy(fired.hwnd))
+        return self._may_see(fired.hwnd, fired.process)
 
-    def _check_one(self, c: dict, st: dict) -> tuple[str, int] | tuple[str] | None:
-        """What happened, and in which window."""
+    def _may_see(self, hwnd: int, process: str) -> bool:
+        """Whether the client may know of a window, by the settings and limits as they are now. One that has closed has
+        no handle any more (0)."""
+        from overshoulder.driver import desktops
+        name, allowed = process.lower(), self.settings.wait_processes
+        return not (name in self.hidden or allowed and name and name not in allowed
+                    or hwnd and (self.busy and self.busy(hwnd)
+                                 or not self.settings.agents_desktop and desktops.is_for_agents(hwnd)))
+
+    def _check_one(self, c: dict, st: dict) -> tuple[str, int, str] | tuple[str] | None:
+        """What happened, and in which window of which program."""
         kind = c["kind"]
-        allowed = self.settings.wait_processes
         if kind == "window_appears":
-            for info in _match_windows(c, allowed, self.hidden):
+            for info in _match_windows(c, self.settings, self.hidden):
                 if info.hwnd not in st["seen"]:
                     if not self.busy or not self.busy(info.hwnd):
-                        return f"window opened: {info.title!r} ({info.process})", info.hwnd
+                        return f"window opened: {info.title!r} ({info.process})", info.hwnd, info.process
                     st["seen"].add(info.hwnd)
             return None
         if kind == "window_closes":
             from overshoulder.driver import windows as w
-            gone = [h for h in st["hwnds"] if not (self.busy and self.busy(h)) and not w.is_window(h)]
-            return (f"window closed: {st['titles'][gone[0]]!r}",) if gone else None
+            gone = next((i for i in st["windows"] if not w.is_window(i.hwnd) and self._may_see(0, i.process)
+                         and not (self.busy and self.busy(i.hwnd))), None)
+            return (f"window closed: {gone.title!r}", 0, gone.process) if gone else None
         if kind == "title_changes":
             from overshoulder.driver import windows as w
             to = re.compile(c["to_re"], re.IGNORECASE) if c.get("to_re") else None
-            for h, before in st["titles"].items():
-                if (self.busy and self.busy(h)) or not w.is_window(h):
+            for i in st["windows"]:
+                if not w.is_window(i.hwnd) or not self._may_see(i.hwnd, i.process):
                     continue
-                now = w.title(h)
-                if (to and to.search(now)) or (not to and now != before):
-                    return f"title changed: {before!r} -> {now!r}", h
+                now = w.title(i.hwnd)
+                if (to and to.search(now)) or (not to and now != i.title):
+                    return f"title changed: {i.title!r} -> {now!r}", i.hwnd, i.process
             return None
         if kind == "file":
             p = c["_path"]
@@ -215,7 +226,7 @@ class Waiter:
         # element and text kinds look inside matching windows
         from overshoulder.driver import background as bg
         from overshoulder.driver import uia
-        for win in _match_windows(c, allowed, self.hidden, self.busy):
+        for win in _match_windows(c, self.settings, self.hidden, self.busy):
             if uia.unreadable(win.hwnd) or not bg.answers(win.hwnd, BUSY_S):
                 continue  # reading a busy app would hold the desktop until it is back; look again next poll
             try:
@@ -223,9 +234,10 @@ class Waiter:
             except Exception:
                 continue  # window changed mid-walk; try again next poll
             if kind == "element_appears" and hits:
-                return f"{hits[0].info.control_type} {hits[0].info.name!r} appeared in {win.title!r}", win.hwnd
+                what = f"{hits[0].info.control_type} {hits[0].info.name!r}"
+                return f"{what} appeared in {win.title!r}", win.hwnd, win.process
             if kind == "element_gone" and not hits:
-                return f"element gone from {win.title!r}", win.hwnd
+                return f"element gone from {win.title!r}", win.hwnd, win.process
             if kind == "text_contains":
                 for el in hits or []:
                     try:
@@ -234,7 +246,7 @@ class Waiter:
                         continue
                     hay = " ".join(str(v) for v in got.values())
                     if c.get("text", "") in hay:
-                        return f"{c.get('text')!r} shown in {win.title!r}", win.hwnd
+                        return f"{c.get('text')!r} shown in {win.title!r}", win.hwnd, win.process
         return None
 
 
