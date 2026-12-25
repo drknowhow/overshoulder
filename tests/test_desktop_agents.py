@@ -52,8 +52,8 @@ class Two:
 
     def go_back(self, app):
         """Name the desktop that the app is on, and go to the person's."""
-        with desktops._manager() as manager:
-            desktop = manager.GetWindowDesktopId(app.hwnd["main"])
+        desktop = desktops._ask(lambda manager: str(manager.GetWindowDesktopId(app.hwnd["main"])), unsaid="")
+        assert desktop
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, rf"{desktops._NAMES}\{desktop}") as key:
             winreg.SetValueEx(key, "Name", 0, winreg.REG_SZ, "Agents")
         press(CTRL, WIN, LEFT)

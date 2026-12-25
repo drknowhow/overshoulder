@@ -488,8 +488,8 @@ Agents can also work out of your sight, on a Windows desktop of their own. Press
 your desktop (untick it in `overshoulder settings` if you don't want that), and work in them only in the background, as
 your mouse or keyboard would take your screen there. Two kinds of apps have to stay with you, and an agent is told so
 (`other_desktop`): browsers and apps built like one, whose picture stands still there, and apps that come in front by
-themselves. When one does that, your own window goes back in front at once, before Windows switches your screen, and
-the agent leaves the app alone from then on. Windows on your other desktops are not listed.
+themselves. When one does that, your own window goes back in front at once, as a rule before Windows has switched your
+screen, and the agent leaves the app alone from then on. Windows on your other desktops are not listed.
 
 Your keys and an agent's stay apart: the Ctrl or Shift that you hold, or have just used, is no part of its
 shortcuts, clicks, drags and text, and the keys it holds down reach only its app. (An app can still see a key that you
