@@ -197,8 +197,9 @@ class Waiter:
             return None
         # element and text kinds look inside matching windows
         from overshoulder.driver import background as bg
+        from overshoulder.driver import uia
         for win in _match_windows(c, allowed, self.hidden):
-            if not bg.answers(win.hwnd, BUSY_S):
+            if uia.unreadable(win.hwnd) or not bg.answers(win.hwnd, BUSY_S):
                 continue  # reading a busy app would hold the desktop until it is back; look again next poll
             try:
                 hits = _elements(win.hwnd, c)
@@ -209,7 +210,6 @@ class Waiter:
             if kind == "element_gone" and not hits:
                 return f"element gone from {win.title!r}"
             if kind == "text_contains":
-                from overshoulder.driver import uia
                 for el in hits or []:
                     try:
                         got = uia.read(el)

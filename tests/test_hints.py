@@ -111,7 +111,12 @@ def test_typing_goes_straight_to_the_method_that_worked(env, monkeypatch):  # no
 
 def test_a_method_tried_last_is_still_tried(env, monkeypatch):  # noqa: F811
     calls, p = env
-    _typing(monkeypatch, calls, ["x", "x", "xy"])  # posted characters never arrive
+    _typing(monkeypatch, calls, ["x", "xy"])
+
+    def reaches_nothing(*a, **k):
+        raise A.bg.BackgroundUnsupported("no such window")
+
+    monkeypatch.setattr(A.bg, "post_text", reaches_nothing)
     prof = _prof()
     _way(prof, "type@focus.replace_selection", 0, 2)
     ladder = A.Ladder(FakeScope(), p, "background", order=lambda r: hints.order(prof, "type", "focus", r))

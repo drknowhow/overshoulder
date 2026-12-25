@@ -486,7 +486,7 @@ class Service:
             el = self.cache.get(ref) if ref else None
             ladder = Ladder(scope, p, method, order=self._order_for(lease_id, scope, action, t))
             if action == "invoke":
-                out = ladder.invoke(_need(el, action))
+                out = ladder.invoke(_need(el, action), t)
             elif action == "toggle":
                 out = ladder.pattern("uia_toggle", lambda: {"toggle": uia.toggle(_need(el, action))},
                                      ladder._window(el))
@@ -505,7 +505,7 @@ class Service:
                     uia.activate(scope.binding.hwnd)
                 out = ladder._done("activate", background=False)
             elif action == "drag":
-                out = ladder.drag(t, p["to_target"])
+                out = ladder.drag(t, p["to_target"], [el, self.cache.get(to_ref) if to_ref else None])
             elif action in ("click", "double_click", "right_click"):
                 if t is None:
                     raise ValueError(f"{action} needs a ref or x/y")
@@ -520,6 +520,10 @@ class Service:
         def verify(t: Target | None, p: dict, result):
             time.sleep(0.35)
             scope = self._scope(lease_id)
+            binding = getattr(scope, "binding", None)
+            for h in {getattr(binding, "hwnd", 0), t.hwnd if t is not None else 0} - {0, None}:
+                if not self.gw.checks.answers(h):  # a look at it would last as long as it is busy
+                    raise TimeoutError("the app has not answered since")
             ran = {"method": (result or {}).get("method"), "background": (result or {}).get("background")}
             after = None if _gone(scope) else self._pixels(scope, settled)
             if after is None and _gone(scope):
@@ -578,9 +582,13 @@ class Service:
             st = uia.element_state(el)
             if st is None:
                 return None
+            hwnd = el.root_hwnd
+            over = w.app_window_at(hwnd, *st["rect"].center())
+            if over != hwnd and uia.window_of(el) == over:  # an item of a menu that was listed under the menu bar
+                hwnd = over
             return Target("element", rect=st["rect"], name=st["name"], control_type=st["type"],
                           automation_id=st["auto_id"], is_password=st["password"], pid=st["pid"],
-                          hwnd=el.root_hwnd, ref=ref)
+                          hwnd=hwnd, ref=ref)
 
         t = fresh()
         if t is None:

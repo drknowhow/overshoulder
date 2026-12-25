@@ -194,6 +194,17 @@ def test_a_menu_left_open_for_the_agent_goes_when_they_type(desk):
     assert cursor() == at
 
 
+def test_the_letter_of_a_menu_item_asks_as_a_click_on_it_does(desk):
+    time.sleep(0.6)
+    r = w.window_rect(desk.app.hwnd["main"])
+    desk.act("click", x=r.left + 25, y=r.top + 42, method="input")  # the File menu
+    with pytest.raises(GatewayError, match="not approved.*'Delete everything'"):
+        desk.act("hotkey", combo="d")
+    assert desk.app.pressed == []
+    desk.act("hotkey", combo="n")
+    assert desk.app.wait_pressed() == ["Nothing"]
+
+
 def test_the_outline_and_the_agents_pointer_take_no_keyboard(desk, monkeypatch):
     """The real watchdog, asking a gateway that moves its scope and pointer about."""
     asked = [0]

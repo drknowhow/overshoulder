@@ -118,7 +118,8 @@ _AFFIRMATIVE = re.compile(
     r"go|do it)\W*$", re.IGNORECASE)
 _VK_CTRL, _VK_SHIFT, _VK_ALT, _VK_WIN, _VK_RWIN = 0x11, 0x10, 0x12, 0x5B, 0x5C
 _VK_TAB, _VK_ESC, _VK_DEL, _VK_ENTER, _VK_F4 = 0x09, 0x1B, 0x2E, 0x0D, 0x73
-_VK_Q, _VK_S, _VK_W = 0x51, 0x53, 0x57
+_VK_Q, _VK_S, _VK_W, _VK_SPACE = 0x51, 0x53, 0x57, 0x20
+_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")  # all but tab and the line breaks
 
 # Combos that act on the shell rather than the focused window, so they would leave the scope.
 _SCOPE_ESCAPES = [
@@ -144,6 +145,11 @@ POINTED_ACTIONS = frozenset({"click", "double_click", "right_click", "drag"})
 # "bin" is left out: build folders are called that.
 _DISCARD_DROP = re.compile(r"\b(recycle bin|trash|wastebasket|deleted items)\b", re.IGNORECASE)
 _SINGLE_LINE = frozenset({"edit", "combobox", "spinner"})
+# Controls that Space presses while they have the focus, and Enter too. In a dialog Enter presses only the first
+# ones; with the focus on another control it presses the default button.
+_PUSHED = frozenset({"button", "splitbutton", "hyperlink", "menuitem"})
+PRESSABLE = _PUSHED | {"checkbox", "radiobutton", "tabitem", "listitem", "treeitem"}
+_MODIFIERS = frozenset({_VK_CTRL, _VK_SHIFT, _VK_ALT, _VK_WIN, _VK_RWIN})
 
 
 def combo_keys(combo: str) -> frozenset[int]:
@@ -157,6 +163,8 @@ def require_hotkey_allowed(combo: str) -> None:
         raise Denied(f"hotkey {combo!r} uses the Windows key, which acts outside any scope")
     if any(esc <= keys for esc in _SCOPE_ESCAPES):  # alt+shift+tab and ctrl+alt+tab switch windows too
         raise Denied(f"hotkey {combo!r} switches or leaves the active window")
+    if len(keys - _MODIFIERS) > 1:  # each would be pressed in turn, and only one of them is judged
+        raise Denied(f"hotkey {combo!r} holds more than one key besides Ctrl, Shift and Alt; send one after the other")
 
 
 def _printable_vk(vk: int) -> bool:
@@ -188,11 +196,14 @@ def require_hotkey_not_into_password(combo: str, is_password: bool | None) -> No
                      "could not be checked); agents never do that")
 
 
-def require_no_tab_in_text(action: str, params: dict) -> None:
+def require_plain_text(action: str, params: dict) -> None:
     """A tab inside typed text moves focus mid-string, possibly into a password field the type check never
-    saw, so it has to be its own hotkey."""
-    if action == "type" and "\t" in str(params.get("text", "")):
+    saw, so it has to be its own hotkey. The other control characters are keys too: Ctrl+V, Esc, Backspace."""
+    text = str(params.get("text", "")) if action == "type" else ""
+    if "\t" in text:
         raise Denied("text to type may not hold a tab; type each field on its own, with hotkey('tab') between")
+    if _CONTROL.search(text):
+        raise Denied("text to type may not hold control characters; press such a key with hotkey")
 
 
 _VK_APPS, _VK_F10 = 0x5D, 0x79
@@ -214,12 +225,79 @@ def dialog_reason(action: str, button: str, dialog_text: str | None) -> str | No
     is a dialog whose text could not be read, which is asked about too."""
     if action not in _CLICK_ACTIONS or not is_affirmative(button):
         return None
+    return _dialog_says(f"{action} on {button!r}", dialog_text)
+
+
+def _dialog_says(doing: str, dialog_text: str | None) -> str | None:
     if dialog_text is None:
-        return f"{action} on {button!r} in a dialog whose text could not be read"
+        return f"{doing} in a dialog whose text could not be read"
     if _CONSEQUENTIAL.search(dialog_text):
         shown = " ".join(dialog_text.split())
-        return f"{action} on {button!r} in a dialog that says {shown[:200]!r}"
+        return f"{doing} in a dialog that says {shown[:200]!r}"
     return None
+
+
+def _characters(action: str, params: dict) -> set[str]:
+    """What the keys of an action send to the control that has the focus, in capitals: "\\r" for Enter, "?" for a
+    key whose character depends on the keyboard. Nothing for a shortcut such as Ctrl+B."""
+    if action == "type":
+        return set(str(params.get("text", "")).replace("\n", "\r").upper())
+    keys = combo_keys(str(params.get("combo", "")))
+    ctrl, alt = _VK_CTRL in keys, _VK_ALT in keys
+    out = set()
+    for vk in keys - _MODIFIERS:
+        if vk == _VK_ENTER:
+            out.add("\r")
+        elif vk == _VK_SPACE:
+            out |= set() if alt else {" "}  # Alt+Space opens the window's menu
+        elif _printable_vk(vk) and (alt or not ctrl):
+            digit = vk - 0x30 if 0x60 <= vk <= 0x69 else vk  # one of the number pad
+            out.add(chr(digit) if digit <= 0x5A else "?")
+    return out
+
+
+Buttons = list[tuple[str, str | None]]  # each one's name, and the characters that press it, None if not known
+
+
+def keys_reason(action: str, params: dict, name: str, kind: str, menu: Callable[[], Buttons | None],
+                window: Callable[[], tuple[str | None, Buttons]]) -> str | None:
+    """Why keys need approval: for what they press, judged as a click on it is. Enter and Space press the control that
+    has the focus (its name and control type), Enter in a dialog the default button, and a letter the button it is
+    marked on, though in a text field only with Alt. window() gives the text of the dialog that gets the keys, as for
+    dialog_reason, and its buttons. While a menu is open its items get the keys instead: menu() gives them, None if
+    they can't be read."""
+    chars, kind = _characters(action, params), kind.lower()
+    if not chars:
+        return None
+    combo = str(params.get("combo", ""))
+    doing = f"hotkey {combo}" if action == "hotkey" else "typing"
+    names, items = [], menu()
+    if items is None:
+        return f"{doing} while a menu is open whose items could not be read"
+    if items:
+        names, window = _pressed_by(chars, items), lambda: ("", [])
+        chars = set()
+    elif kind in PRESSABLE and chars & {"\r", " "}:
+        names.append(name)
+        chars -= {"\r", " "} if kind in _PUSHED else {" "}
+    elif kind in _SINGLE_LINE | {"document"} and (action == "type" or _VK_ALT not in combo_keys(combo)):
+        chars &= {"\r"}  # the rest is text
+    if not chars and not names:
+        return None
+    text, buttons = window()
+    if chars and text is None:
+        return _dialog_says(doing, None)
+    for button in names + _pressed_by(chars, buttons):
+        what = f"{doing}, which can press {button!r}"
+        if _CONSEQUENTIAL.search(button):
+            return what
+        if is_affirmative(button) and (reason := _dialog_says(f"{what},", text)):
+            return reason
+    return None
+
+
+def _pressed_by(chars: set[str], buttons: Buttons) -> list[str]:
+    return [name for name, keys in buttons if chars and (keys is None or chars & set(keys))]
 
 
 def approval_reason(action: str, target_name: str = "", params: dict | None = None,
@@ -241,11 +319,11 @@ def approval_reason(action: str, target_name: str = "", params: dict | None = No
         keys = combo_keys(combo)
         if keys in _CONSEQUENTIAL_KEYS:
             return f"hotkey {combo}"
-        if keys == frozenset({_VK_ENTER}) and focused_type.lower() in _SINGLE_LINE:
+        if _VK_ENTER in keys and focused_type.lower() in _SINGLE_LINE:
             return "Enter in a single-line field may submit a form"
         if keys in _PASTE_KEYS and focused_type.lower() in _SINGLE_LINE:
             return "a paste into a single-line field may hold a line break and submit a form"
-    if action == "type" and "\n" in str(params.get("text", "")) and focused_type.lower() in _SINGLE_LINE:
+    if action == "type" and re.search(r"[\r\n]", str(params.get("text", ""))) and focused_type.lower() in _SINGLE_LINE:
         return "Enter in a single-line field may submit a form"
     return None
 

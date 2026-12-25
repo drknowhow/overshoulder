@@ -71,6 +71,10 @@ user32.BringWindowToTop.argtypes = [wt.HWND]
 user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
 user32.AttachThreadInput.argtypes = [wt.DWORD, wt.DWORD, wt.BOOL]
 user32.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
+user32.GetClientRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+user32.RealGetWindowClassW.argtypes = [wt.HWND, wt.LPWSTR, wt.UINT]
+user32.FindWindowExW.argtypes = [wt.HWND, wt.HWND, wt.LPCWSTR, wt.LPCWSTR]
+user32.FindWindowExW.restype = wt.HWND
 
 # Window classes whose input does not come through posted mouse messages (UWP/XAML core windows).
 NO_POSTED_MOUSE = frozenset({"Windows.UI.Core.CoreWindow", "ApplicationFrameInputSinkWindow"})
@@ -144,6 +148,15 @@ def in_menu_mode(top_hwnd: int) -> bool:
     return bool(gti.flags & (GUI_INMENUMODE | GUI_SYSTEMMENUMODE | GUI_POPUPMENUMODE))
 
 
+def open_menus(top_hwnd: int) -> list[int]:
+    """The windows of the Win32 menus that are open in top_hwnd's thread. The first one has no owner."""
+    out, h = [], 0
+    while in_menu_mode(top_hwnd) and (h := user32.FindWindowExW(None, h, "#32768", None) or 0):
+        if user32.IsWindowVisible(h) and thread_of(h) == thread_of(top_hwnd):
+            out.append(h)
+    return out
+
+
 def _first_child(top: int, cls: str) -> int:
     found = []
 
@@ -198,6 +211,13 @@ def is_edit_class(hwnd: int) -> bool:
     return w.class_name(hwnd).lower().startswith(EDIT_CLASSES)
 
 
+def is_button(hwnd: int) -> bool:
+    """A classic button, or one that a toolkit such as WinForms or Delphi has built its own on."""
+    kind = ctypes.create_unicode_buffer(32)
+    user32.RealGetWindowClassW(hwnd, kind, 32)
+    return kind.value == "Button"
+
+
 def is_password_edit(hwnd: int) -> bool:
     return is_edit_class(hwnd) and bool(user32.GetWindowLongW(hwnd, GWL_STYLE) & ES_PASSWORD)
 
@@ -213,6 +233,13 @@ def deepest_child_at(top: int, x: int, y: int) -> int:
             return h
         h = c
     return h
+
+
+def in_client(hwnd: int, x: int, y: int) -> bool:
+    """Whether a screen point lies in the part of a window that the app draws, not in its title bar or frame."""
+    pt, r = wt.POINT(x, y), wt.RECT()
+    return bool(user32.ScreenToClient(hwnd, ctypes.byref(pt)) and user32.GetClientRect(hwnd, ctypes.byref(r))
+                and 0 <= pt.x < r.right and 0 <= pt.y < r.bottom)
 
 
 def _client_lparam(hwnd: int, x: int, y: int) -> int:
@@ -346,7 +373,7 @@ def set_text(hwnd: int, text: str) -> None:
 def click_button(hwnd: int) -> None:
     """BM_CLICK, without waiting for its end: a button that opens a dialog ends only when that is closed. The app
     has taken the click once it answers the next message (answers)."""
-    if w.class_name(hwnd) != "Button":
+    if not is_button(hwnd):
         raise BackgroundUnsupported("not a Win32 button")
     if not _sending.SendNotifyMessageW(hwnd, BM_CLICK, 0, 0):
         raise BackgroundUnsupported(f"the button takes no message (error {ctypes.get_last_error()})")

@@ -47,6 +47,7 @@ def servers():
 
     class Redirect(BaseHTTPRequestHandler):
         def do_GET(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))  # else closing may break the answer off
             self.send_response(302)
             self.send_header("Location", f"http://127.0.0.1:{sink.server_port}/stolen")
             self.end_headers()

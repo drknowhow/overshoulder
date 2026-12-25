@@ -2,6 +2,7 @@
 one. Every control in them must belong to its own dialog, so the questions about file dialogs and about what an
 OK does come up however an agent reaches them."""
 
+import contextlib
 import ctypes
 import sys
 
@@ -35,8 +36,8 @@ class Person:
         return self.yes
 
 
-@pytest.fixture
-def agent(app, tmp_path):
+@contextlib.contextmanager
+def _agent_on(app, tmp_path):
     """(service, token, lease id, person), with the test app's main window taken as the scope."""
     person = Person()
     s = live_service(tmp_path, approver=person)
@@ -44,6 +45,12 @@ def agent(app, tmp_path):
     lease = s.acquire(token, f"window:{app.hwnd['main']}")["lease_id"]
     yield s, token, lease, person
     s.release(token, lease)
+
+
+@pytest.fixture
+def agent(app, tmp_path):
+    with _agent_on(app, tmp_path) as got:
+        yield got
 
 
 def _ref(s, token, lease, **by) -> str:
@@ -141,6 +148,48 @@ def test_ok_in_a_dialog_that_deletes_asks_first(app, agent):
     assert len(person.asked) == 2 and app.wait_pressed() == ["OK"]
 
 
+@pytest.fixture(params=["#32770", "SomeToolkitDialog"])
+def question(request, tmp_path):
+    """(app, act, person): an app that asks "Delete 3 files?", in a standard dialog and in another toolkit's."""
+    with Win32App("asks", request.param) as app, _agent_on(app, tmp_path) as (s, token, lease, person):
+        def act(action, name=None, **kw):
+            if name:
+                kw["ref"] = _ref(s, token, lease, name=name, control_type="Button")
+            return s.act(token, lease, action, method="background", **kw)
+
+        yield app, act, person
+
+
+def test_yes_is_judged_by_the_question_whatever_drew_it(question):
+    app, act, person = question
+    with pytest.raises(E.ApprovalDenied, match="Delete 3 files"):
+        act("invoke", "Yes")
+    assert app.wait_pressed(timeout=0.3) == []
+    act("invoke", "No")
+    assert app.wait_pressed() == ["No"] and len(person.asked) == 1
+
+
+@pytest.mark.parametrize("action, keys", [("hotkey", {"combo": "enter"}), ("hotkey", {"combo": "space"}),
+                                          ("hotkey", {"combo": "alt+y"}), ("hotkey", {"combo": "y"}),
+                                          ("type", {"text": "y"})])
+def test_a_key_that_presses_yes_asks_as_a_press_does(question, action, keys):
+    app, act, person = question
+    with pytest.raises(E.ApprovalDenied, match="Delete 3 files"):
+        act(action, **keys)
+    assert app.wait_pressed(timeout=0.3) == []
+    person.yes = True
+    act(action, **keys)
+    assert len(person.asked) == 2 and app.wait_pressed() == ["Yes"]
+
+
+def test_keys_that_press_no_or_nothing_go_through(question):
+    app, act, person = question
+    for combo in ("tab", "right", "ctrl+b", "shift+tab", "tab"):
+        act("hotkey", combo=combo)
+    act("hotkey", combo="space")
+    assert app.wait_pressed() == ["No"] and person.asked == []
+
+
 # -- the window behind a dialog ------------------------------------------------------------------------
 
 def test_a_control_behind_a_dialog_is_pressed_where_it_is(app, agent):
@@ -168,6 +217,18 @@ def test_a_point_under_an_open_list_is_judged_by_what_the_click_reaches(app, age
     with pytest.raises(E.ApprovalDenied, match="Send"):
         s.act(token, lease, "click", x=x, y=y, method="background")
     assert app.wait_pressed(timeout=0.3) == []
+
+
+@pytest.mark.parametrize("action", ["double_click", "right_click", "drag"])
+def test_a_click_on_an_open_lists_item_never_reaches_what_lies_under_the_list(app, agent, action):
+    """The list lies over "Send" and is a window of its own, though UI Automation shows it inside the main one."""
+    s, token, lease, person = agent
+    kw = {"ref": _ref(s, token, lease, name="two", control_type="ListItem")}
+    if action == "drag":
+        kw["to_ref"] = _ref(s, token, lease, name="one", control_type="ListItem")
+    with pytest.raises(E.PatternUnsupported, match="select or invoke"):
+        s.act(token, lease, action, **kw)
+    assert app.wait_pressed(timeout=0.3) == [] and person.asked == []
 
 
 def test_real_input_is_refused_where_a_dialog_covers_the_target(app, agent):

@@ -7,7 +7,10 @@ from pathlib import Path
 import mss
 from PIL import Image, ImageChops
 
+from overshoulder.driver import background as bg
 from overshoulder.driver.windows import Rect
+
+ANSWER_S = 2.0  # a window draws its own picture, and one that is busy would do it only when it is done
 
 
 def grab(rect: Rect) -> Image.Image:
@@ -23,11 +26,11 @@ def save(img: Image.Image, path: Path) -> Path:
 
 
 def window_image(hwnd: int, rect: Rect | None = None) -> Image.Image | None:
-    """The window's own pixels (PrintWindow), optionally cropped to a screen rect; None if unavailable."""
+    """The window's own pixels (PrintWindow), optionally cropped to a screen rect; None if unavailable, also when
+    the app doesn't answer."""
     from overshoulder.recorder import print_window_bgra
 
-    got = print_window_bgra(hwnd)
-    if got is None:
+    if not bg.answers(hwnd, ANSWER_S) or (got := print_window_bgra(hwnd)) is None:
         return None
     raw, outer = got
     img = Image.frombuffer("RGBA", (outer.width, outer.height), raw, "raw", "BGRA", 0, 1).convert("RGB")

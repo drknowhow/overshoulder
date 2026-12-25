@@ -2,6 +2,7 @@ import json
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -9,8 +10,8 @@ pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows-only dr
 
 from overshoulder import scope as sc  # noqa: E402
 from overshoulder.driver.windows import Rect  # noqa: E402
+from overshoulder.gateway import core, policy  # noqa: E402
 from overshoulder.gateway import errors as E  # noqa: E402
-from overshoulder.gateway import policy  # noqa: E402
 from overshoulder.gateway.core import Checks, Target, gateway_for_tests  # noqa: E402
 from overshoulder.gateway.lease import QUEUE_STALE_S, LeaseManager  # noqa: E402
 
@@ -76,7 +77,7 @@ def ok_checks(**over):
                 person_watch=FakeWatch,
                 left_open=lambda s, front: False,
                 window_processes=lambda h: ["app.exe"], pid_process=lambda pid: "app.exe",
-                dialog_text=lambda h: "", file_dialog=lambda h: False)
+                dialog_text=lambda h: "", buttons=lambda h: [], menu_items=lambda h: [], file_dialog=lambda h: False)
     return Checks(**{**base, **over})
 
 
@@ -601,6 +602,21 @@ def test_background_target_outside_the_scope_is_refused(gw):
     with pytest.raises(sc.OutOfScope):
         g.run(token, lease_id, "click", lambda t, p: p["background_target"](0x999),
               target=Target("point", x=5, y=5))
+
+
+def test_an_open_menu_without_an_owner_is_reached_only_for_an_item_of_the_scope(gw):
+    """A .NET menu names no owner while its app is not the active one."""
+    g, token, lease_id, _ = gw
+    g.checks.is_menu_of = lambda h, window: (h, window) in {(0x999, 0x10), (0x999, 0x998)}
+
+    def reach(hwnd, **kw):
+        return g.run(token, lease_id, "click", lambda t, p: p["background_target"](hwnd, **kw),
+                     target=Target("point", x=5, y=5))
+
+    assert reach(0x999, menu_of=0x10)["ok"]
+    for hwnd, window in ((0x999, 0), (0x999, 0x998), (0x997, 0x10)):
+        with pytest.raises(sc.OutOfScope):
+            reach(hwnd, menu_of=window)
 
 
 def test_background_typing_into_a_password_window_is_denied(gw):
@@ -1256,7 +1272,6 @@ def test_the_gate_holds_an_approved_action_to_what_was_approved(gw):
 
 
 def test_an_approval_expires(gw, monkeypatch):
-    from overshoulder.gateway import core
     g, token, lease_id, _ = gw
     t, _ = _live_element()
     _approving(g)
@@ -1324,6 +1339,143 @@ def test_an_ok_button_is_judged_by_its_dialogs_text(gw):
     assert g.run(token, lease_id, "click", lambda t, p: "ok", target=harmless)["ok"]
     cancel = Target("element", rect=Rect(10, 10, 30, 30), name="Cancel", hwnd=0x20)
     assert g.run(token, lease_id, "click", lambda t, p: "ok", target=cancel)["ok"]
+
+
+def _keys(keys, focus, name="", menu=(), text="Delete 3 files?",
+          buttons=(("Yes", "Y\r"), ("No", "N"), ("Details", "D"))):
+    """Why pressing keys ("alt+y") or typing text ("'yes'") in a dialog needs approval."""
+    action, params = ("type", {"text": keys.strip("'")}) if "'" in keys else ("hotkey", {"combo": keys})
+    return policy.keys_reason(action, params, name, focus, lambda: menu, lambda: (text, list(buttons)))
+
+
+@pytest.mark.parametrize("keys, focus, name", [
+    ("enter", "Button", "Yes"), ("space", "Button", "Yes"), ("'\r'", "Button", "Yes"),
+    ("enter", "Edit", ""), ("enter", "CheckBox", "Don't ask again"), ("'x\n'", "Edit", ""),  # the default button
+    ("alt+y", "Edit", ""), ("y", "Button", "No"), ("shift+y", "List", ""), ("'why'", "List", "")])
+def test_keys_that_press_yes_are_judged_by_the_dialogs_text(keys, focus, name):
+    assert "'Yes', in a dialog that says 'Delete 3 files?'" in _keys(keys, focus, name)
+    assert _keys(keys, focus, name, text="Your settings were updated.") is None
+
+
+@pytest.mark.parametrize("keys, focus, name", [
+    ("enter", "Button", "No"), ("space", "Button", "No"), ("alt+n", "Edit", ""), ("n", "Button", "Yes"),
+    ("y", "Edit", ""), ("'yes, delete it'", "Edit", ""), ("'y'", "Document", ""),  # only text
+    ("ctrl+y", "Button", "Yes"), ("alt+space", "Button", "Yes"), ("tab", "Button", "Yes"), ("esc", "Button", "Yes"),
+    ("down", "Button", "Yes"), ("f5", "Button", "Yes")])
+def test_keys_that_press_nothing_that_matters_ask_nothing(keys, focus, name):
+    assert _keys(keys, focus, name) is None
+
+
+@pytest.mark.parametrize("keys, focus", [("space", ""), ("enter", "Pane"), ("y", "Window"), ("'a'", "")])
+def test_what_is_not_known_about_a_dialogs_keys_is_asked_about(keys, focus):
+    """Nothing says which button has the focus, or which letter presses it."""
+    assert "'Yes'" in _keys(keys, focus, buttons=[("No", None), ("Yes", None)])
+    assert "could not be read" in _keys(keys, focus, text=None, buttons=[])
+
+
+def test_a_button_named_for_what_it_does_asks_in_any_window():
+    assert "'Send now'" in _keys("alt+s", "Edit", text="", buttons=[("Send now", "S")])
+    assert "'Delete file'" in _keys("space", "Button", "Delete file", text="", buttons=[])
+    assert _keys("alt+o", "Edit", text="", buttons=[("Send now", "S"), ("OK", "O")]) is None
+
+
+def test_an_open_menu_gets_the_keys_whatever_has_the_focus():
+    menu = [("Open...", "O\r "), ("Save", "S\r "), ("Exit", "X\r ")]
+    for keys in ("s", "'s'", "enter"):  # which item Enter chooses is not known
+        assert "'Save'" in _keys(keys, "Document", menu=menu)
+    for keys in ("o", "down", "esc", "ctrl+s"):
+        assert _keys(keys, "Document", menu=menu) is None
+    assert "could not be read" in _keys("o", "Document", menu=None) and _keys("esc", "Document", menu=None) is None
+
+
+def test_the_items_of_an_open_menu_are_known_whatever_its_window_calls_itself(monkeypatch):
+    """Chrome's is a pane that holds a menu, and gives an item's letter as its accelerator. A .NET one may be empty:
+    its items are listed under the menu bar."""
+    def item(name, accelerator="", access=""):
+        return "menuitem", SimpleNamespace(name=name, element=SimpleNamespace(
+            CurrentAcceleratorKey=accelerator, CurrentAccessKey=access, CurrentHasKeyboardFocus=False))
+
+    inside, under_the_bar = [], []
+    kind = {"type": "Pane"}
+    monkeypatch.setattr(core.bg, "open_menus", lambda h: [])
+    monkeypatch.setattr(core.w, "menus_of", lambda h: [0x50])
+    monkeypatch.setattr(core, "_inside", lambda h, *kinds: inside)
+    monkeypatch.setattr(core.uia, "info_for_handle", lambda h: kind)
+    monkeypatch.setattr(core.uia, "items_shown_in", lambda menu, window: under_the_bar)
+    assert core._menu_items(0x10) == []  # an empty popup that is no menu
+    inside += [("pane", None), item("Delete data", "d"), item("Zoom"), item("Save", "Ctrl+S", "Alt, S")]
+    assert core._menu_items(0x10) == [("Delete data", "D\r "), ("Zoom", None), ("Save", "S\r ")]
+    inside.clear()
+    kind["type"] = "Menu"
+    assert core._menu_items(0x10) is None
+    under_the_bar.append(item("Delete", access="d")[1])
+    assert core._menu_items(0x10) == [("Delete", "D\r ")]
+
+
+def test_keys_for_a_menu_or_dialog_that_fails_to_be_read_are_asked_about(gw):
+    g, token, lease_id, _ = gw
+
+    def fails(hwnd):
+        raise OSError("gone")
+
+    for name in ("menu_items", "dialog_text"):
+        works = getattr(g.checks, name)
+        setattr(g.checks, name, fails)
+        g.checks.scope_focus = lambda s: {**DOC_FOCUS, "type": "Button", "name": "No"}
+        with pytest.raises(E.ApprovalDenied, match="could not be read"):
+            g.run(token, lease_id, "hotkey", lambda t, p: None, params={"combo": "y"})
+        assert g.run(token, lease_id, "hotkey", lambda t, p: "ok", params={"combo": "esc"})["ok"]
+        setattr(g.checks, name, works)
+
+
+def test_the_keys_of_a_dialog_are_asked_about_before_they_are_sent(gw):
+    g, token, lease_id, _ = gw
+    asked, sent = [], []
+    g.approver = policy.CallbackApprover(lambda req: asked.append(req["reason"]) or False)
+    g.checks.dialog_text, g.checks.buttons = lambda h: "Delete 3 files?", lambda h: [("Yes", "Y\r"), ("No", "N")]
+    g.checks.scope_focus = lambda s: {**DOC_FOCUS, "type": "Edit"}
+    for action, params in (("hotkey", {"combo": "enter"}), ("type", {"text": "a\n"}), ("hotkey", {"combo": "alt+y"})):
+        with pytest.raises(E.ApprovalDenied):
+            g.run(token, lease_id, action, lambda t, p: sent.append(1), params=params)
+    assert len(asked) == 3 and all("'Yes', in a dialog that says 'Delete 3 files?'" in a for a in asked)
+    assert g.run(token, lease_id, "type", lambda t, p: "ok", params={"text": "yes"})["ok"] and sent == []
+
+
+def test_a_window_that_cannot_be_read_is_asked_about_before_a_key(gw):
+    g, token, lease_id, _ = gw
+    g.checks.buttons = lambda h: (_ for _ in ()).throw(OSError("gone"))
+    with pytest.raises(E.ApprovalDenied, match="could not be read"):
+        g.run(token, lease_id, "hotkey", lambda t, p: None, params={"combo": "enter"})
+
+
+def test_real_keys_are_judged_by_the_control_that_has_the_focus_then(gw):
+    """An app that draws its own controls shows which one has the focus only once it is in front."""
+    g, token, lease_id, _ = gw
+    g.approver = policy.CallbackApprover(lambda req: True)
+    g.checks.focused_element = lambda: {**DOC_FOCUS, "type": "Button", "name": "Send"}
+    with pytest.raises(E.ApprovalRequired, match="'Send'.*invoke or click"):
+        g.run(token, lease_id, "hotkey", lambda t, p: real(p), params={"combo": "enter"})
+    assert g.run(token, lease_id, "hotkey", lambda t, p: real(p), params={"combo": "tab"})["ok"]
+    g.checks.buttons = lambda h: [("Send", "\r")]  # known before, so the person is asked and says Yes
+    assert g.run(token, lease_id, "hotkey", lambda t, p: real(p), params={"combo": "enter"})["ok"]
+    g.checks.focused_element = lambda: {**DOC_FOCUS, "type": "Button", "name": "Delete"}
+    with pytest.raises(E.ApprovalRequired, match="'Delete'"):  # but not to this
+        g.run(token, lease_id, "hotkey", lambda t, p: real(p), params={"combo": "enter"})
+
+
+@pytest.mark.parametrize("text", ["\x16", "a\x1b", "\x08", "\x7f"])
+def test_text_with_control_characters_is_refused(gw, text):
+    """They are keys: Ctrl+V, Esc, Backspace, Ctrl+Backspace."""
+    g, token, lease_id, _ = gw
+    with pytest.raises(E.Denied, match="control characters"):
+        g.run(token, lease_id, "type", lambda t, p: None, params={"text": text})
+
+
+@pytest.mark.parametrize("combo", ["a+enter", "alt+f+s", "ctrl+b+enter"])
+def test_a_hotkey_holds_one_key(gw, combo):
+    g, token, lease_id, _ = gw
+    with pytest.raises(E.Denied, match="more than one key"):
+        g.run(token, lease_id, "hotkey", lambda t, p: None, params={"combo": combo})
 
 
 def test_a_dialog_whose_text_cannot_be_read_is_asked_about(gw):

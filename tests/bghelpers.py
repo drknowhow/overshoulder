@@ -187,8 +187,10 @@ class Win32App:
 
     def __init__(self, *args):
         self.on_desk = args[0] in ("letter", "jumper")
-        self.proc = subprocess.Popen([sys.executable, str(Path(__file__).with_name("win32app.py")), *map(str, args)],
-                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        self._start([sys.executable, str(Path(__file__).with_name("win32app.py")), *map(str, args)])
+
+    def _start(self, command: list[str]) -> None:
+        self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                                      creationflags=subprocess.CREATE_NO_WINDOW)
         self.hwnd = json.loads(self.proc.stdout.readline())
         self.said: list[str] = []
@@ -240,6 +242,22 @@ class Win32App:
         except subprocess.TimeoutExpired:
             self.proc.kill()
         assert exc_type or self.on_desk or front not in self.hwnd.values(), "the test app took the foreground"
+
+
+class NetApp(Win32App):
+    """The WinForms app in netapp.cs, compiled into `folder` with the compiler that is part of Windows."""
+
+    COMPILER = Path(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe")
+
+    def __init__(self, folder: Path):
+        self.on_desk = False
+        exe = folder / "netapp.exe"
+        subprocess.run([self.COMPILER, "/nologo", f"/out:{exe}", Path(__file__).with_name("netapp.cs")],
+                       check=True, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        self._start([str(exe)])
+
+    def press_done(self) -> None:
+        user32.PostMessageW(wt.HWND(self.hwnd["done"]), 0xF5, 0, 0)  # BM_CLICK
 
 
 class Hands:

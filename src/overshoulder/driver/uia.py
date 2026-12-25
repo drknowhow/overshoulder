@@ -10,9 +10,11 @@ from __future__ import annotations
 import itertools
 import re
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from overshoulder.driver import background as bg
 from overshoulder.driver import windows as w
 from overshoulder.driver.background import NoAnswer
 from overshoulder.driver.windows import Rect
@@ -68,7 +70,10 @@ class ElementCache:
                 rid = ()
             if rid and rid in self._by_runtime:
                 el = self._by_ref[self._by_runtime[rid]]
-                el.info, el.root_hwnd = info, root_hwnd
+                el.info = info
+                # The items of an open menu are also listed in the window it belongs to; a click goes to the menu.
+                if not w.is_owned_by(el.root_hwnd, root_hwnd):
+                    el.root_hwnd = root_hwnd
                 return el
             if len(self._by_ref) >= self.limit:
                 self._by_ref.clear()
@@ -154,6 +159,20 @@ def walk(cache: ElementCache, root_hwnd: int, max_nodes: int = 400, max_depth: i
     return out
 
 
+def window_of(el: Element, at: tuple[int, int] | None = None) -> int:
+    """The top-level window that shows an element (at a point, or its centre), 0 if nothing says, -1 if none does.
+    The list that a combo box opens is a window of its own, though it is walked with the window the box is in. So is
+    the open menu of a WinForms app, whose items name the menu bar as theirs but lie outside it."""
+    try:
+        home = _handle_at(_iuia(), el.info.element)
+        x, y = at or _rect(el.info).center()
+        if home and not w.window_rect(home).contains(x, y):
+            return w.menu_at(home, x, y) or -1
+        return w.user32.GetAncestor(home, w.GA_ROOT) or home
+    except Exception:
+        return 0
+
+
 def by_automation_id(cache: ElementCache, root_hwnd: int, auto_id: str) -> list[Element]:
     """Elements under a top-level window with this automation id, found by UI Automation's own FindAll
     instead of a walk, which reads each element over COM. Offscreen ones and those in a dialog of the window
@@ -177,17 +196,35 @@ def by_automation_id(cache: ElementCache, root_hwnd: int, auto_id: str) -> list[
     return out
 
 
-def _top_window_of(iuia, element) -> int:
-    """The top-level window a UI Automation element is in, by the nearest window handle at or above it; 0 when
-    there is none."""
+def items_shown_in(menu: int, window: int) -> list:
+    """The items of an open menu (their UI Automation infos) that are listed under the menu bar of its window
+    instead, as in WinForms, which calls those outside the bar offscreen."""
+    from pywinauto.uia_defines import IUIA
+    iuia = IUIA()
+    cond = iuia.iuia.CreatePropertyCondition(iuia.UIA_dll.UIA_ControlTypePropertyId,
+                                             iuia.UIA_dll.UIA_MenuItemControlTypeId)
+    found = UIAElementInfo(window).element.FindAll(iuia.tree_scope["descendants"], cond)
+    infos = [UIAElementInfo(found.GetElement(i)) for i in range(found.Length if found else 0)]
+    shown = w.window_rect(menu)
+    return [i for i in infos if not _rect(i).empty and shown.contains(*_rect(i).center())]
+
+
+def _handle_at(iuia, element) -> int:
+    """The nearest window handle at or above a UI Automation element; 0 when there is none."""
     e = element
     for _ in range(64):
         if not e:
             return 0
         if native := e.CurrentNativeWindowHandle:
-            return w.user32.GetAncestor(native, w.GA_ROOT) or native
+            return native
         e = iuia.RawViewWalker.GetParentElement(e)
     return 0
+
+
+def _top_window_of(iuia, element) -> int:
+    """The top-level window a UI Automation element is in; 0 when nothing says."""
+    native = _handle_at(iuia, element)
+    return w.user32.GetAncestor(native, w.GA_ROOT) or native
 
 
 def find(elements: list[Element], name: str | None = None, name_re: str | None = None,
@@ -235,15 +272,66 @@ def _wrapper(el: Element):
 # action, call rejected, app busy with another call, call not possible from here.
 REFUSALS = frozenset({0x80040200, 0x80040204, 0x80131515, 0x80131509, 0x80070057, 0x80070005, 0x80004001,
                       0x80004002, 0x80020003, 0x80010001, 0x8001010A, 0x8001010D})
+# A .NET app answers some of them also when the button's own code ran and failed (measured on WinForms), so a press
+# may have done it: not supported, wrong state, bad argument, access denied, not implemented, bad cast.
+RAN_AND_FAILED = frozenset({0x80131515, 0x80131509, 0x80070057, 0x80070005, 0x80004001, 0x80004002})
+CALL_S = 3.0  # UI Automation may need 2 s by itself to reach an app (measured); a longer call is looked into
+_unread: dict[int, threading.Thread] = {}  # by process: lives as long as nothing can be read from it
 
 
-def _once(call: Callable[[], object]) -> None:
+def unreadable(hwnd: int) -> bool:
+    """Whether an app is still inside a call that was given up (_call). UI Automation reads nothing from it until
+    then, for no program, and whoever tries waits for a minute."""
+    thread = _unread.get(w.app_pid(hwnd))
+    return thread is not None and thread.is_alive()
+
+
+def _call(el: Element, call: Callable[[], object]) -> None:
+    """Make a call that runs the app's own code. Some toolkits come back only when that code is done, which is not
+    before a dialog that it opened is answered. So it isn't waited for once the app takes messages again, and no
+    longer than ANSWER_S if it doesn't: NoAnswer, and the app is unreadable until it has come back."""
+    try:
+        home = _handle_at(_iuia(), el.info.element) or el.root_hwnd  # a busy app would not say it later
+    except Exception:
+        home = getattr(el, "root_hwnd", 0)
+    done, failed = threading.Event(), []
+
+    def run() -> None:
+        try:
+            call()
+        except Exception as e:
+            failed.append(e)
+        done.set()
+        while threading.current_thread() in _unread.values() and w.is_window(home):
+            try:  # the call may have ended only for us
+                _ = UIAElementInfo(home).element.CurrentName
+                break
+            except Exception:
+                time.sleep(1)
+
+    began, thread = time.monotonic(), threading.Thread(target=run, name="uia-call", daemon=True)
+    thread.start()
+    done.wait(CALL_S)
+    while not done.is_set():
+        answers = bg.answers(home, 0.25)
+        if done.wait(0.25):
+            break
+        if answers or time.monotonic() - began >= bg.ANSWER_S:
+            _unread[w.app_pid(home)] = thread
+            raise NoAnswer("the app has taken it and is not done with it, as when a dialog it opened waits for an "
+                           "answer; nothing can be read from it until then" if answers else
+                           f"the app has not answered for {bg.ANSWER_S:g} s")
+    if failed:
+        raise failed[0]
+
+
+def _once(el: Element, call: Callable[[], object], refusals: frozenset[int] = REFUSALS) -> None:
     """Make the one call of a pattern that changes something. An error the control did not answer with itself (it
     timed out, the connection broke, the control went away) leaves open whether it did it: NoAnswer."""
     try:
-        call()
+        _call(el, call)
     except COMError as e:
-        if e.hresult & 0xFFFFFFFF in REFUSALS:
+        if e.hresult & 0xFFFFFFFF in refusals:
             raise
         raise NoAnswer(f"the control gave no proper answer (error {e.hresult & 0xFFFFFFFF:#x})") from e
 
@@ -256,23 +344,42 @@ def _read_after(read: Callable[[], object]):
         return None
 
 
+def _press(el: Element, call: Callable[[], object]) -> None:
+    _once(el, call, REFUSALS - RAN_AND_FAILED)
+
+
+# What WinForms draws itself; its other classes are built on those of Windows.
+WINFORMS = ("WindowsForms10.Window.", "WindowsForms10.STATIC.")
+
+
+def takes_a_click(el: Element) -> bool:
+    """Whether a control should be clicked rather than invoked. WinForms runs the code of a menu's or tool bar's
+    item inside Invoke, and while a dialog that it opens is there nothing can be read from the app (measured),
+    not even the dialog. After a click it can. An item of a closed menu can only be invoked."""
+    try:
+        home = _handle_at(_iuia(), el.info.element)
+        return w.class_name(home).startswith(WINFORMS) and bg.in_client(window_of(el), *_rect(el.info).center())
+    except Exception:
+        return False
+
+
 def invoke(el: Element) -> None:
-    _once(_wrapper(el).iface_invoke.Invoke)
+    _press(el, _wrapper(el).iface_invoke.Invoke)
 
 
 def toggle(el: Element) -> str | None:
     iface = _wrapper(el).iface_toggle
-    _once(iface.Toggle)
+    _press(el, iface.Toggle)
     return _read_after(lambda: str(iface.CurrentToggleState))
 
 
 def select(el: Element) -> None:
-    _once(_wrapper(el).iface_selection_item.Select)
+    _press(el, _wrapper(el).iface_selection_item.Select)
 
 
 def set_value(el: Element, value: str) -> None:
     iface = _wrapper(el).iface_value
-    _once(lambda: iface.SetValue(value))
+    _once(el, lambda: iface.SetValue(value))
 
 
 def set_range_value(el: Element, value: float) -> float | None:
@@ -282,12 +389,20 @@ def set_range_value(el: Element, value: float) -> float | None:
     lo, hi = rv.CurrentMinimum, rv.CurrentMaximum
     if not lo <= value <= hi:
         raise ValueError(f"{value:g} is outside this control's range, {lo:g} to {hi:g}")
-    _once(lambda: rv.SetValue(value))
+    _once(el, lambda: rv.SetValue(value))
     return _read_after(lambda: rv.CurrentValue)
 
 
 def focus(el: Element) -> None:
-    el.info.element.SetFocus()
+    _call(el, el.info.element.SetFocus)  # the control that loses it may check its text and open a dialog
+
+
+def has_focus(el: Element) -> bool:
+    """Whether an element says that it has the keyboard focus. In a window behind others many never do."""
+    try:
+        return bool(el.info.element.CurrentHasKeyboardFocus)
+    except Exception:
+        return False
 
 
 def activate(hwnd: int) -> None:
@@ -400,7 +515,7 @@ def element_in_window_at(root_hwnd: int, x: int, y: int, max_nodes: int = 3000) 
             if el.depth > 0 and r.contains(x, y):
                 under.append((r.width * r.height, len(under), el))
         for _, _, el in sorted(under):
-            if _top_window_of(_iuia(), el.info.element) in (root_hwnd, 0):
+            if window_of(el, (x, y)) in (root_hwnd, 0):
                 best = el
                 break
     except Exception:

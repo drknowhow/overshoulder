@@ -22,14 +22,13 @@ naming the action to use instead.
 
 The method argument picks how far down the ladder an action may go:
   "background"  never the person's mouse or keyboard; fail instead
-  "auto"        background first, real input only when a rung reports it cannot reach the window or
-                read-back proves the background attempt did nothing
+  "auto"        background first, real input only when a rung reports that it cannot reach the window
   "input"       real input straight away
 Nothing is done twice. The next rung is tried only when the one before it reached nothing: the control has
-no such pattern, the window takes no such message, or read-back proves that no text arrived. Once something
-was sent, a missing answer or an effect that does not show is told to the agent, which looks and decides
-(_send). An app that is not answering is sent nothing: it would take it when it wakes, on whatever is there by
-then.
+no such pattern, or the window takes no such message. Once something was sent, a missing answer or an effect
+that does not show is told to the agent, which looks and decides (_send). Text that does not show may have
+arrived all the same: a message field empties itself when it sends. An app that is not answering is sent
+nothing: it would take it when it wakes, on whatever is there by then.
 
 An app's profile may change the order of the background rungs (order=, from hints.order): a method that
 keeps failing in that app is tried after the others. It never adds, removes or skips a rung, and real
@@ -58,6 +57,7 @@ from overshoulder.gateway.errors import (
     NeedsRealInput,
     NoAnswer,
     PatternUnsupported,
+    TargetStale,
     TypingMismatch,
 )
 
@@ -65,9 +65,8 @@ METHODS = ("auto", "background", "input")
 PRESSABLE = {"button", "menuitem", "hyperlink", "splitbutton", "checkbox", "radiobutton", "tabitem", "listitem",
              "treeitem"}
 REGION = 90  # half-size of the area checked for a visible change around a posted click
-# Posted input is processed asynchronously (Chromium hands it to a renderer process), so "nothing
-# arrived" is only concluded after read-back stays unchanged this long. Concluding it early would
-# make "auto" type the text a second time with real keys.
+# Posted input is processed asynchronously (Chromium hands it to a renderer process), so the agent is told
+# that its text does not show only after the field reads the same for this long.
 LANDED_WAIT_S = 2.0
 SEEN_WAIT_S = 1.5  # how long a posted click or drag has to show around it; web pages answer late
 LOOK_FIRST = ("It was sent once and may have worked, or still be working: look first (observe, screenshot, or "
@@ -134,7 +133,7 @@ class Ladder:
         """Run one background method on a window, once, after the gateway's checks. _NotSent means that it
         reached nothing. If something went out and nothing says what became of it, NoAnswer ends the action."""
         if not self._answers(hwnd, bg.ANSWER_S):
-            raise AppBusy(bg.ANSWER_S)
+            raise AppBusy(f"it has not answered for {bg.ANSWER_S:g} s")
         self._gate()
         try:
             result = self._guarded(hwnd, fn)
@@ -151,8 +150,11 @@ class Ladder:
             if self._took_it(hwnd):
                 return result
             why = "the app has stopped answering"
+        raise self._no_answer(name, why)
+
+    def _no_answer(self, name: str, why: str) -> NoAnswer:
         self._attempt(name, False, "no answer")
-        raise NoAnswer(f"{name}: {why}. {LOOK_FIRST}")
+        return NoAnswer(f"{name}: {why}. {LOOK_FIRST}")
 
     def _answers(self, hwnd: int, timeout_s: float) -> bool:
         """Whether the app takes messages, at the window something goes to and at the scope's own."""
@@ -171,20 +173,26 @@ class Ladder:
                 return False
         return True
 
-    def _shows(self, top: int, region: Rect, before) -> bool:
-        """Whether the area around the action changes within SEEN_WAIT_S."""
+    def _shows(self, name: str, top: int, region: Rect, before) -> bool:
+        """Whether the area around the action changes within SEEN_WAIT_S, or once the app has done with it: posting
+        doesn't wait for the app, so it may have got busy only now."""
         deadline = time.monotonic() + SEEN_WAIT_S
-        while before is not None:
+        while True:
             time.sleep(0.25)
+            if not self._took_it(top):
+                raise self._no_answer(name, "the app has stopped answering")
+            if not w.is_shown(top):  # a menu closes when an item is chosen
+                return True
             try:
                 after = capture.window_image(top, region)
             except Exception:  # the action is done; a picture that fails does not make it a failure
                 after = None
-            if after is not None and capture.changed_fraction(before, after) > 0.002:
+            if before is None or after is None:
+                return False
+            if capture.changed_fraction(before, after) > 0.002:
                 return True
-            if after is None or time.monotonic() >= deadline:
-                break
-        return False
+            if time.monotonic() >= deadline:
+                return False
 
     def _gate(self) -> None:
         """The gateway's checks again, right before a driver call that changes something (Gateway._gate).
@@ -260,10 +268,12 @@ class Ladder:
         for name in self._ordered(rungs):
             if name == "button_message":  # a background press that leaves the foreground alone
                 native = self._native(el)
-                if self.method == "input" or not native or w.class_name(native) != "Button":
+                if self.method == "input" or not native or not bg.is_button(native):
                     continue
                 self.p["background_target"](native)
                 hwnd, fn = bg.root_of(native) or native, lambda n=native: bg.click_button(n)
+            elif name == "uia_invoke" and uia.takes_a_click(el):
+                continue
             else:
                 pattern = getattr(uia, PATTERNS[name])  # looked up per call, so a patched uia function is used
                 hwnd, fn = self._window(el), lambda f=pattern: f(el)
@@ -275,8 +285,10 @@ class Ladder:
             return self._done(name)
         return None
 
-    def invoke(self, el) -> Outcome:
+    def invoke(self, el, target=None) -> Outcome:
         done = self._rungs(el, ["button_message", "uia_invoke", "uia_toggle", "uia_select"])
+        if done is None and target is not None and uia.takes_a_click(el):
+            return self.press(el, target)
         if done is None:
             raise PatternUnsupported(f"this control takes none of Invoke, Toggle or Select through UI "
                                      f"Automation; {INSTEAD['invoke']}")
@@ -295,7 +307,7 @@ class Ladder:
         rungs = []
         if button == "left" and count == 1 and self.method != "input":
             native = self._native(el)
-            if native and w.class_name(native) == "Button":
+            if native and bg.is_button(native):
                 rungs.append("button_message")
             if el is not None and kind in PRESSABLE:
                 rungs += ["uia_invoke", "uia_toggle", "uia_select"]
@@ -303,9 +315,9 @@ class Ladder:
             return done
         x, y = target.point()
         if self.method != "input":
-            top = self.window_of(target)
+            top = self._shown_in(self.window_of(target), el, menus=count == 1)
             child = bg.deepest_child_at(top, x, y)
-            self.p["background_target"](child)
+            self.p["background_target"](child, menu_of=self._window(el))
             region = Rect(x - REGION, y - REGION, x + REGION, y + REGION)
             before = capture.window_image(top, region)
             try:
@@ -320,17 +332,30 @@ class Ladder:
         self._borrowed(b, "real_click")
         return self._done("real_click", background=False)
 
+    @staticmethod
+    def _shown_in(top: int, el, menus: bool = False) -> int:
+        """Where posted mouse messages for an element go: to top, the window it was found with, if that one shows
+        it. menus: or to the open menu that does, where that is a window which takes them (WinForms)."""
+        shown = uia.window_of(el) if el is not None else 0
+        if shown in (0, top):
+            return top
+        if menus and uia.takes_a_click(el):
+            return shown
+        raise PatternUnsupported("this control is in a list or menu that opened as a window of its own, and a click "
+                                 "sent to the app would reach what lies under it; use select or invoke")
+
     def _posted(self, name: str, top: int, region: Rect, before) -> Outcome:
         """A posted click or drag that went out: whether anything shows around it."""
-        seen = self._shows(top, region, before)
+        seen = self._shows(name, top, region, before)
         self._attempt(name, True, "visible change" if seen else "no visible change")
         if not seen:
             self.out.note = (f"no visible change around it. {LOOK_FIRST}. An app can ignore posted mouse messages; "
                              "then use a ref with invoke or select, or method='input'")
         return self._done(name)
 
-    def drag(self, src, dst) -> Outcome:
-        """Press at src, move to dst, let go there. Both are bound targets the gateway checked."""
+    def drag(self, src, dst, els=()) -> Outcome:
+        """Press at src, move to dst, let go there. Both are bound targets the gateway checked; els are their
+        elements, if they have some."""
         x0, y0 = src.point()
         x1, y1 = dst.point()
         if self.method != "input":
@@ -340,6 +365,8 @@ class Ladder:
                 self._attempt("posted_drag", False, why)
                 self._no_background_left(why)
             else:
+                for el in els:
+                    self._shown_in(top, el)
                 self.p["background_target"](bg.deepest_child_at(top, x0, y0))
                 self.p["background_target"](bg.deepest_child_at(top, x1, y1))
                 region = Rect(min(x0, x1) - REGION, min(y0, y1) - REGION, max(x0, x1) + REGION,
@@ -367,14 +394,10 @@ class Ladder:
             native = getattr(el.info, "handle", None) or 0
             if native and bg.is_edit_class(native):
                 hwnd = native
-            else:
-                # The field must hold focus inside its window, or the keys would land in another field.
-                self._gate()
-                try:
-                    self._guarded(self._window(el), lambda: uia.focus(el))
-                    time.sleep(0.15)
-                except Exception as e:  # not focusable through UIA; keys go to the window's own focus
-                    self._attempt("uia_focus", False, type(e).__name__)
+            elif why := self._not_focused(el):
+                self._attempt("posted_chars", False, why)
+                self._no_background_left(f"posted text goes to whatever has the focus, and {why}")
+                return self._real_type(el, text)
         if not hwnd:
             focus = self.p.get("scope_focus") or {}
             hwnd = (focus.get("hwnd") if el is None else 0) or (self.focus_window(top) if top else 0)
@@ -408,14 +431,29 @@ class Ladder:
                 continue
             landed = self._wait_landed(el, hwnd, before, text)
             self._attempt(name, landed is not False, _landed_detail(landed))
-            if landed is not False:
-                return self._typed(name, landed)
-            # The app takes messages and the field reads as before: nothing arrived, and the next method cannot
-            # type the text twice. A web page may still have it: its window answers while its content is busy.
-            if bg.is_chromium(hwnd) or not self._answers(root, bg.ANSWER_S):
-                raise NoAnswer(f"{name}: the field still reads as before. {LOOK_FIRST}")
+            if landed is False:
+                raise NoAnswer(f"{name}: the field reads as before. {LOOK_FIRST}. An app can ignore posted "
+                               "characters; then use method='input'")
+            return self._typed(name, landed)
         self._no_background_left(why)
         return self._real_type(el, text)
+
+    def _not_focused(self, el) -> str:
+        """Give a field the focus inside its window, where posted characters go. Returns why they might go to
+        another control all the same, "" if they can't."""
+        self._gate()
+        try:
+            self._guarded(self._window(el), lambda: uia.focus(el))
+        except bg.NoAnswer as e:
+            raise self._no_answer("uia_focus", str(e)) from e
+        except Exception as e:
+            return f"this control did not take it ({type(e).__name__})"
+        time.sleep(0.15)
+        if bg.root_of(self.focus_window(self._window(el))) != self._window(el):
+            return "another window of the app has it"
+        if not uia.has_focus(el) and (self.p["focus_now"]() or {}).get("password") is not False:
+            return "that may be a password field of the window"
+        return ""
 
     def _typed(self, name: str, landed) -> Outcome:
         if landed == MISMATCH:
@@ -431,9 +469,18 @@ class Ladder:
         # it and the person's own foreground must be saved first.
         with self.p["borrow"]() as b:
             if el is not None:
-                uia.focus(el)
+                try:
+                    uia.focus(el)
+                except bg.NoAnswer as e:
+                    raise self._no_answer("uia_focus", str(e)) from e
+                except Exception as e:
+                    raise PatternUnsupported(f"this control did not take the focus ({type(e).__name__}), so the text "
+                                             "would go to another one; use the ref of the field itself") from e
                 time.sleep(0.15)
             fg = b.check()
+            if el is not None and self._window(el) not in (0, bg.root_of(fg) or fg):
+                raise TargetStale("another window of the app is in front of the target's, and the text would go "
+                                  "there; observe again")
             self._gate()
             inp.type_text(fg, text, abort=b.abort)
         self._borrowed(b, "real_typing")
@@ -531,8 +578,8 @@ class Ladder:
 
 
 def _landed(before: str | None, after: str | None, text: str):
-    """True if the text arrived; False if read-back proves nothing changed; MISMATCH if the field changed
-    but does not hold the text; None if it cannot be read."""
+    """True if the text arrived; False if the field reads as before; MISMATCH if it changed but does not hold the
+    text; None if it cannot be read."""
     if before is None or after is None:
         return None
     needle = text.replace("\r\n", "\n").replace("\n", "\r")[-40:] or text[-40:]
@@ -545,5 +592,5 @@ def _landed(before: str | None, after: str | None, text: str):
 
 
 def _landed_detail(landed) -> str:
-    return {True: "read back", False: "read-back shows nothing arrived", None: "could not read back",
+    return {True: "read back", False: "the field reads as before", None: "could not read back",
             MISMATCH: "read-back differs from the typed text"}[landed]

@@ -13,12 +13,20 @@ win32app.py slow SECONDS
                          it; a web page, by its window class, that changes 0.8 s after a click on its left half
                          and never after one on its right half
 
+win32app.py asks [CLASS]
+    main window          "Bold", and the question "Delete 3 files?" with "Yes", which has the focus, and "No": in a
+                         standard dialog, or in a window of its own CLASS as most toolkits make them
+
+win32app.py fields
+    main window          a message field that sends ("sent ...") and empties itself on Enter, and a number field
+
 win32app.py letter
     main window          one text field, for the person to write in
 
 win32app.py jumper
     main window          "Jump" comes in front, "Hang" does and is busy for a second then, "Later" comes 0.7 s
-                         after it was pressed, "New" opens another window in front; a File menu; a text field
+                         after it was pressed, "New" opens another window in front; a File menu with "Nothing"
+                         and "Delete everything"; a text field
 
 It prints its window handles as one JSON line, then a line for each thing that happens to it ("pressed Slow",
 "text abc", and in the jumper "key 0x41" for each key that reaches it), until stdin closes. A line "busy SECONDS"
@@ -56,6 +64,7 @@ user32.GetForegroundWindow.restype = wt.HWND
 user32.SetForegroundWindow.argtypes = [wt.HWND]
 user32.GetWindowThreadProcessId.argtypes = [wt.HWND, wt.LPVOID]
 user32.SetFocus.argtypes = [wt.HWND]
+user32.IsDialogMessageW.argtypes = [wt.HWND, ctypes.POINTER(wt.MSG)]
 user32.CreateMenu.restype = user32.CreatePopupMenu.restype = wt.HMENU
 user32.AppendMenuW.argtypes = [wt.HMENU, wt.UINT, ctypes.c_size_t, wt.LPCWSTR]
 user32.SetMenu.argtypes = [wt.HWND, wt.HMENU]
@@ -68,7 +77,7 @@ WS_CHILD, WS_VISIBLE, WS_POPUP, WS_CAPTION = 0x40000000, 0x10000000, 0x80000000,
 WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, GWLP_WNDPROC = 0x08000000, 0x80, -4
 CBS_DROPDOWNLIST, CB_ADDSTRING, CB_SHOWDROPDOWN = 3, 0x143, 0x14F
 WM_COMMAND, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_TIMER, WM_APP, WM_QUIT = 0x111, 0x14, 0x201, 0x113, 0x8000, 0x12
-WM_CHAR, WM_SETTEXT, EM_REPLACESEL, WM_SETFOCUS = 0x102, 0xC, 0xC2, 7
+WM_CHAR, WM_SETTEXT, EM_REPLACESEL, WM_SETFOCUS, WM_GETTEXT = 0x102, 0xC, 0xC2, 7, 0xD
 SW_SHOWNOACTIVATE, PM_REMOVE = 4, 1
 
 
@@ -111,7 +120,7 @@ def on_button(hwnd, msg, wp, lp):
     if msg != WM_COMMAND or (wp >> 16) or (wp & 0xFFFF) not in buttons:
         return None
     name, act = buttons[wp & 0xFFFF]
-    say(f"pressed {name}")
+    say(f"pressed {name.replace('&', '')}")
     if act is not None:
         act(hwnd)
     return 0
@@ -145,12 +154,12 @@ def main_proc(hwnd, msg, wp, lp):
     return user32.DefWindowProcW(hwnd, msg, wp, lp) if got is None else got
 
 
-def top(title, x, y, width, height, owner=None):
-    """The main window, or with an owner a standard dialog."""
-    cls, style = ("#32770", WS_POPUP | WS_CAPTION) if owner else ("OvershoulderWin32Test", WS_CAPTION)
+def top(title, x, y, width, height, owner=None, cls="#32770"):
+    """The main window, or with an owner a dialog."""
+    cls, style = (cls, WS_POPUP | WS_CAPTION) if owner else ("OvershoulderWin32Test", WS_CAPTION)
     h = user32.CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, cls, title, style, x, y, width, height,
                                owner, None, None, None)
-    if owner:  # the dialog class's own procedure answers no WM_COMMAND
+    if cls == "#32770":  # the dialog class's own procedure answers no WM_COMMAND
         subclass(h, on_button)
     return h
 
@@ -195,7 +204,43 @@ def dialogs() -> dict:
     return {"main": main, "open": open_, "confirm": confirm, "list": info.list, "name_box": name_box}
 
 
-def slow(seconds: float) -> dict:
+def asks(cls: str = "#32770") -> dict:
+    main = top("Overshoulder question test", left, 60, 520, 420)
+    child(main, "Button", "Bold", 10, 10, 70, 24, 101)
+    if cls != "#32770":
+        register(cls, main_proc)
+    question = top("Confirm", left + 60, 340, 300, 120, main, cls)
+    child(question, "Static", "Delete 3 files?", 10, 10, 200, 20)
+    yes = child(question, "Button", "&Yes", 10, 40, 70, 24, 302, 0x10001)  # a tab stop, and the default button
+    child(question, "Button", "&No", 90, 40, 70, 24, 303, 0x10000)
+    show(main, question)
+    user32.SetFocus(yes)
+    user32.EnableWindow(main, False)
+    question_open.append(question)
+    return {"main": main, "question": question, "yes": yes}
+
+
+def fields_only() -> dict:
+    main = top("Overshoulder fields test", left, 60, 420, 260)
+
+    def chat(h, msg, wp, lp):
+        if msg != WM_CHAR or wp != 0x0D:
+            return None
+        text = ctypes.create_unicode_buffer(200)
+        user32.SendMessageW(h, WM_GETTEXT, 200, ctypes.cast(text, ctypes.c_void_p).value)
+        say(f"sent {text.value}")
+        user32.SendMessageW(h, WM_SETTEXT, 0, ctypes.cast(ctypes.create_unicode_buffer(""), ctypes.c_void_p).value)
+        return 0
+
+    message = child(main, "Edit", "", 10, 10, 200, 60, 301, 0x4)  # several lines, so Enter reaches it
+    subclass(message, chat)
+    number = child(main, "Edit", "100", 10, 90, 200, 22, 302)
+    show(main)
+    return {"main": main, "edit": message, "number": number}
+
+
+def slow(seconds: str) -> dict:
+    seconds = float(seconds)
     main = top("Overshoulder slow test", left, 60, 420, 260)
 
     def ask(owner):
@@ -233,14 +278,14 @@ def slow(seconds: float) -> dict:
         return user32.DefWindowProcW(h, msg, wp, lp)
 
     register("Chrome_RenderWidgetHostHWND", page)
-    child(main, "Button", "Slow", 10, 10, 70, 24, 101, act=lambda h: time.sleep(seconds))
+    busy = child(main, "Button", "Slow", 10, 10, 70, 24, 101, act=lambda h: time.sleep(seconds))
     child(main, "Button", "Ask", 90, 10, 70, 24, 102, act=ask)
     child(main, "Button", "Quit", 170, 10, 70, 24, 103, act=user32.DestroyWindow)
     edit = child(main, "Edit", "", 10, 50, 200, 22, 301)
     subclass(edit, text_sent)
     web = child(main, "Chrome_RenderWidgetHostHWND", "", 10, 90, 180, 80)
     show(main)
-    return {"main": main, "edit": edit, "page": web}
+    return {"main": main, "slow": busy, "edit": edit, "page": web}
 
 
 def on_desk(title, x) -> int:
@@ -272,11 +317,16 @@ def jumper() -> dict:
                                      ("Later", lambda h: user32.SetTimer(h, 1, 700, None)))):
         child(main, "Button", name, 5 + 75 * i, 10, 70, 24, 101 + i, act=act)
     menu, file = user32.CreateMenu(), user32.CreatePopupMenu()
-    user32.AppendMenuW(file, 0, 900, "Nothing")
+    for i, name in enumerate(("Nothing", "&Delete everything")):
+        user32.AppendMenuW(file, 0, 900 + i, name)
+        buttons[900 + i] = (name, None)
     user32.AppendMenuW(menu, 0x10, file, "File")
     user32.SetMenu(main, menu)
     show(main)
     return {"main": main, "edit": fields[main]}
+
+
+question_open: list[int] = []  # the dialog whose keys work: Enter, Tab, and the letters marked on its buttons
 
 
 def pump(going) -> bool:
@@ -288,6 +338,8 @@ def pump(going) -> bool:
             return False
         if msg.message in (0x100, 0x104) and sys.argv[1] == "jumper":  # WM_KEYDOWN, WM_SYSKEYDOWN
             say(f"key {msg.wParam:#x}")
+        if question_open and user32.IsDialogMessageW(question_open[-1], ctypes.byref(msg)):
+            continue
         user32.TranslateMessage(ctypes.byref(msg))
         user32.DispatchMessageW(ctypes.byref(msg))
     return True
@@ -304,8 +356,8 @@ def orders(main: int, thread: int) -> None:
 
 if __name__ == "__main__":
     register("OvershoulderWin32Test", main_proc)
-    windows = {"dialogs": dialogs, "slow": slow, "letter": letter,
-               "jumper": jumper}[sys.argv[1]](*map(float, sys.argv[2:]))
+    windows = {"dialogs": dialogs, "asks": asks, "fields": fields_only, "slow": slow, "letter": letter,
+               "jumper": jumper}[sys.argv[1]](*sys.argv[2:])
     threading.Thread(target=orders, args=(windows["main"], ctypes.windll.kernel32.GetCurrentThreadId()),
                      daemon=True).start()
     say(json.dumps(windows))

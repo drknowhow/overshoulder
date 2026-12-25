@@ -33,6 +33,7 @@ from overshoulder.gateway import policy
 from overshoulder.gateway.clients import ClientRegistry, default_home
 from overshoulder.gateway.errors import (
     AppBusy,
+    ApprovalRequired,
     Denied,
     GatewayError,
     NeedsRealInput,
@@ -124,20 +125,88 @@ def _element_in_scope_at(scope, x: int, y: int) -> dict | None:
     return uia.element_in_window_at(binding.hwnd, x, y)
 
 
-def _dialog_text(hwnd: int) -> str:
-    """The text a standard dialog shows, or "" when hwnd is not one. Its static controls hold the message;
-    a task dialog draws its text, which UI Automation reads."""
-    if not hwnd or w.class_name(hwnd) != "#32770":
+STANDARD_DIALOG = "#32770"
+
+
+def _is_dialog(hwnd: int) -> bool:
+    """A standard dialog, or a window that another one owns, which is how most toolkits make theirs."""
+    return bool(hwnd) and (w.class_name(hwnd) == STANDARD_DIALOG or bool(w.shown_owner(hwnd)))
+
+
+def _inside(hwnd: int, *kinds: str) -> list[tuple[str, Any]]:
+    """The control type and the element of everything UI Automation shows in a dialog or menu, or of these kinds."""
+    found = [((e.info.control_type or "").lower(), e.info) for e in uia.walk(uia.ElementCache(), hwnd, 1000)[1:]]
+    return [f for f in found if f[0] in kinds] if kinds else found
+
+
+def _dialog_text(hwnd: int) -> str | None:
+    """The text a dialog shows, "" when hwnd is not one, or None when it can't be read. The static controls of a
+    standard dialog hold it; a task dialog and those of other toolkits draw it, which UI Automation reads."""
+    if not _is_dialog(hwnd):
         return ""
-    parts = [w.title(hwnd)]
-    parts += [w.title(h) for h in w._enum_children(hwnd) if w.class_name(h) == "Static"]
-    if not any(p.strip() for p in parts[1:]):
+    said = [w.title(h) for h in w._enum_children(hwnd) if w.class_name(h) == "Static"]
+    if not any(s.strip() for s in said):
         try:
-            parts += [e.info.name or "" for e in uia.walk(uia.ElementCache(), hwnd, max_nodes=300)
-                      if (e.info.control_type or "").lower() == "text"]
+            inside = [(kind, info.name or "") for kind, info in _inside(hwnd)]
         except Exception:
-            pass
-    return " ".join(p for p in parts if p and p.strip())
+            return None
+        said = [name for kind, name in inside if kind == "text"] or [
+            name for kind, name in inside if kind not in ("button", "titlebar", "menubar", "menuitem")]
+    if not any(s.strip() for s in said):
+        return None
+    return " ".join(s for s in (w.title(hwnd), *said) if s.strip())
+
+
+BS_TYPE, BS_GROUPBOX, BS_OWNERDRAW = 0xF, 0x7, 0xB
+BS_DEFAULTS = (0x1, 0xD, 0xF)  # the default button: a plain one, a split one, a command link
+
+
+def _buttons(hwnd: int) -> policy.Buttons:
+    """The buttons that keys can press in a window. A Win32 button marks its letter with an & in its name, and by its
+    style that it is the default one; a button that is drawn by the app doesn't say so, and may be. For a dialog
+    without such buttons UI Automation gives them, and any of them may have the focus or be the default one."""
+    dialog, out = _is_dialog(hwnd), []
+    for h in w._enum_children(hwnd):
+        cls, style = w.class_name(h).lower(), w.user32.GetWindowLongW(h, bg.GWL_STYLE) & BS_TYPE
+        if ("button" not in cls and "btn" not in cls) or style == BS_GROUPBOX \
+                or not (w.user32.IsWindowVisible(h) and w.user32.IsWindowEnabled(h)):
+            continue
+        title = w.title(h).replace("&&", "\0")
+        enter = style in BS_DEFAULTS or dialog and style == BS_OWNERDRAW
+        out.append((title.replace("&", "").replace("\0", "&"),
+                    _keys_of(title.partition("&")[2][:1], "\r" if enter else "")))
+    if dialog and not out:
+        out = [_named(info) for _, info in _inside(hwnd, "button", "splitbutton", "hyperlink")]
+    return out
+
+
+def _menu_items(hwnd: int) -> policy.Buttons | None:
+    """The items of the menus that are open over a window, which then get its keys; None if those of one can't be
+    read. Enter chooses the one that is lit, and may choose any if none is known to be."""
+    out = []
+    for menu in dict.fromkeys(bg.open_menus(hwnd) + w.menus_of(hwnd)):
+        inside = _inside(menu)
+        items = [info for kind, info in inside if kind == "menuitem"]
+        if not inside and (uia.info_for_handle(menu) or {}).get("type") == "Menu":
+            items = uia.items_shown_in(menu, hwnd)
+            if not items:
+                return None
+        lit = [bool(info.element.CurrentHasKeyboardFocus) for info in items]
+        out += [_named(info, "\r " if on or not any(lit) else "") for info, on in zip(items, lit, strict=True)]
+    return out
+
+
+def _named(info, others: str = "\r ") -> tuple[str, str | None]:
+    """What UI Automation calls a button or menu item, and the characters that press it. Chromium gives an item's
+    letter as its accelerator."""
+    accelerator, access = uia.keys_of(info)
+    letter = access[-1:] or (accelerator if len(accelerator) == 1 else "")
+    return info.name or "", _keys_of(letter, others) if letter else None
+
+
+def _keys_of(letter: str, others: str) -> str | None:
+    """The characters that press a button; None if the letter it is marked with is on no key we know."""
+    return letter.upper() + others if not letter or letter.isascii() and letter.isalnum() else None
 
 
 # The windows inside a file dialog that show folders: the list of files, the frame around it (there before
@@ -234,8 +303,11 @@ class Checks:
     # The text on screen a click at a point lands on or beside ("" for none), read with OCR, for apps
     # whose drawn buttons UI Automation can't name.
     label_at: Callable[[Any, int, int], str] = _label_at
-    # The text of the dialog a top-level window is ("" if it is not one), so its OK or Yes is judged by it.
-    dialog_text: Callable[[int], str] = _dialog_text
+    # The text of the dialog a top-level window is ("" if it is not one, None if it can't be read), so its OK or
+    # Yes is judged by it; and what keys can press in it: its buttons, or the items of a menu that is open.
+    dialog_text: Callable[[int], str | None] = _dialog_text
+    buttons: Callable[[int], policy.Buttons] = _buttons
+    menu_items: Callable[[int], policy.Buttons | None] = _menu_items
     # Whether a top-level window is a file dialog (Open, Save, Browse).
     file_dialog: Callable[[int], bool] = _is_file_dialog
     # A PNG of the scope around a rect with the rect drawn, for an approval about a vision box.
@@ -244,6 +316,7 @@ class Checks:
     is_password_window: Callable[[int], bool] = lambda h: bg.is_password_edit(h)
     # Whether the app behind a window takes messages now, rather than being busy or hung.
     answers: Callable[[int], bool] = lambda h: bg.answers(h)
+    unreadable: Callable[[int], bool] = uia.unreadable
     # Seconds since the person last touched the mouse or keyboard (our own SendInput not counted).
     person_idle_s: Callable[[], float] = inp.person_idle_s
     # Borrowing the person's input: the foreground window, bringing a window forward, the person's
@@ -259,8 +332,10 @@ class Checks:
     window_processes: Callable[[int], list[str]] = PROCESS_NAMES.of_window
     pid_process: Callable[[int], str] = PROCESS_NAMES.of_pid
     window_under: Callable[[int, int], int] = w.window_at
-    # Which window of an app, its own or a dialog of it, a click at a point is for, whatever covers the app.
+    # Which window of an app, its own or a dialog of it, a click at a point is for, whatever covers the app; and
+    # whether a window is an open menu of another one's app.
     app_window_at: Callable[[int, int, int], int] = w.app_window_at
+    is_menu_of: Callable[[int, int], bool] = w.is_menu_of
 
     def __post_init__(self):
         if self.foreground_in_scope is None:
@@ -286,9 +361,10 @@ class Borrow:
     """
 
     def __init__(self, gw: Gateway, scope, action: str, target: Target | None, lease_id: str, client: str,
-                 mode: str, saved, waited_s: float, to_target: Target | None = None):
+                 mode: str, saved, waited_s: float, to_target: Target | None = None,
+                 keys: tuple[dict, str] | None = None):
         self.gw, self.scope, self.action, self.target = gw, scope, action, target
-        self.to_target = to_target
+        self.to_target, self.keys = to_target, keys
         self.lease_id, self.client, self.saved = lease_id, client, saved
         self.front = 0  # the scope window in front while borrowing
         self.report: dict = {"mode": mode, "waited_s": round(waited_s, 2)}
@@ -359,7 +435,7 @@ class Borrow:
     def check(self) -> int | None:
         """The real-input checks, right before SendInput. Returns the in-scope foreground for keys."""
         self.abort()
-        return self.gw._allow_real_input(self.scope, self.action, self.target, self.to_target)
+        return self.gw._allow_real_input(self.scope, self.action, self.target, self.to_target, self.keys)
 
 
 class Gateway:
@@ -668,7 +744,7 @@ class Gateway:
             if not read_only:
                 if action == "hotkey":
                     policy.require_hotkey_allowed(str(params.get("combo", "")))
-                policy.require_no_tab_in_text(action, params)
+                policy.require_plain_text(action, params)
                 # A hotkey goes to whatever has focus even when a ref was given, so its focus is always read.
                 if action in KEYBOARD_ACTIONS and (target is None or action == "hotkey"):
                     # The scope's own focus, which is where background keys go.
@@ -682,7 +758,8 @@ class Gateway:
                         if target is not None and target.is_password:
                             focused_pw = True
                         policy.require_hotkey_not_into_password(str(params.get("combo", "")), focused_pw)
-                focused_type = target.control_type if target is not None else (focus_info or {}).get("type", "")
+                focused_type = target.control_type if target is not None and action != "hotkey" \
+                    else (focus_info or {}).get("type", "")
                 named = to_target if to_target is not None else target  # a drag is judged by where it drops
                 name = named.name if named else ""
                 if named is not None and named.kind == "point":
@@ -711,6 +788,8 @@ class Gateway:
                     except Exception:  # fail closed: a dialog that can't be read is asked about
                         text = None
                     reason = policy.dialog_reason(action, name, text)
+                if action in KEYBOARD_ACTIONS:  # a button they press says more than that Enter may submit a form
+                    reason = self._keys_reason(scope, action, params, target, focus_info) or reason
                 new_dialogs = self._file_dialogs(scope, lease, action, params,
                                                  [t for t in (target, to_target) if t is not None], focus_info)
                 if new_dialogs:
@@ -752,11 +831,13 @@ class Gateway:
             # perform MUST wrap any use of the person's mouse/keyboard (SendInput) in borrow():
             #   with params["borrow"]() as b: fg = b.check(); <SendInput, calling b.abort() between keys>
             # and call background_target(hwnd) before posting to or messaging any window.
-            params["borrow"] = lambda: self._borrow(scope, action, target, lease_id, client.name, to_target)
+            params["borrow"] = lambda: self._borrow(scope, action, target, lease_id, client.name, to_target,
+                                                    (params, reason or "") if action in KEYBOARD_ACTIONS else None)
             params["to_target"] = to_target
-            params["background_target"] = lambda hwnd, typing=False: self._allow_background_target(
-                scope, hwnd, typing)
+            params["background_target"] = lambda hwnd, typing=False, menu_of=0: self._allow_background_target(
+                scope, hwnd, typing, menu_of)
             params["scope_focus"] = focus_info
+            params["focus_now"] = lambda: self.checks.scope_focus(scope)
             t_act = time.time()
             result = perform(target, params)
             self.leases.count_action(lease)
@@ -803,8 +884,38 @@ class Gateway:
     def require_answer(self, hwnd: int) -> None:
         """Refuse work on an app that is busy. Reading from it would wait as long as it is, with the desktop held,
         and what it was sent it would take when it wakes, on whatever is there by then."""
+        if self.checks.unreadable(hwnd):
+            raise AppBusy("it is not done with what it was sent before, perhaps because a dialog that opened then "
+                          "waits for an answer, and it shows nothing until then")
         if not self.checks.answers(hwnd):
-            raise AppBusy(bg.ANSWER_S)
+            raise AppBusy(f"it has not answered for {bg.ANSWER_S:g} s")
+
+    def _keys_reason(self, scope, action: str, params: dict, target: Target | None, focus: dict | None) -> str | None:
+        """Why keys need approval for a button they press, in the window that gets them."""
+        if action == "type" and target is not None:  # it gets the focus first
+            name, kind, hwnd = target.name, target.control_type, target.hwnd
+        else:
+            focus = focus or {}
+            hwnd = focus.get("hwnd") or self.checks.foreground()
+            if self._scope_in_front(scope):  # then UI Automation knows the control in any kind of app
+                focus = self.checks.focused_element() or focus
+            name, kind = focus.get("name") or "", focus.get("type") or ""
+        top = (self.checks.root_of(hwnd) or hwnd) if hwnd else 0
+
+        # Both fail closed, as for a press in a dialog that can't be read.
+        def menu() -> policy.Buttons | None:
+            try:
+                return self.checks.menu_items(top)
+            except Exception:
+                return None
+
+        def window() -> tuple[str | None, policy.Buttons]:
+            try:
+                return self.checks.dialog_text(top), self.checks.buttons(top)
+            except Exception:
+                return None, []
+
+        return policy.keys_reason(action, params, name, kind, menu, window)
 
     def _file_dialogs(self, scope, lease, action: str, params: dict, targets: list[Target],
                       focus_info: dict | None) -> list[int]:
@@ -982,8 +1093,9 @@ class Gateway:
             return False
 
     def _borrow(self, scope, action: str, target: Target | None, lease_id: str, client: str,
-                to_target: Target | None = None) -> Borrow:
-        """Open a Borrow of the person's mouse and keyboard for one action."""
+                to_target: Target | None = None, keys: tuple[dict, str] | None = None) -> Borrow:
+        """Open a Borrow of the person's mouse and keyboard for one action. keys: for one that presses keys, its
+        params and what the person was asked about it."""
         s = self.settings_source()
         if s.input_mode == "never":
             raise NeedsRealInput(
@@ -994,8 +1106,9 @@ class Gateway:
             raise NeedsRealInput(
                 "activate keeps a window in front, which needs input mode 'full'. In 'borrow' mode an action "
                 "that needs real input brings the window forward by itself and gives the foreground back")
+
         def borrow(saved, waited: float) -> Borrow:
-            return Borrow(self, scope, action, target, lease_id, client, s.input_mode, saved, waited, to_target)
+            return Borrow(self, scope, action, target, lease_id, client, s.input_mode, saved, waited, to_target, keys)
 
         b, kept = None, self._kept.get(lease_id)
         if kept is not None and s.input_mode == "borrow" and self._untouched_since(kept[1]):
@@ -1092,19 +1205,26 @@ class Gateway:
         return True
 
     def _allow_real_input(self, scope, action: str, target: Target | None,
-                          to_target: Target | None = None) -> int | None:
+                          to_target: Target | None = None, keys: tuple[dict, str] | None = None) -> int | None:
         """Checks before the person's real mouse/keyboard is used. Returns the in-scope foreground for keys.
         A drag's drop point is checked like its start: the window really under it must be in scope, and the
-        one the target was judged in, not a dialog or another app that covers it."""
+        one the target was judged in, not a dialog or another app that covers it. Now that the control with the
+        focus is known for certain, keys must not press one the person has to be asked about and was not."""
         fg = None
         if action in KEYBOARD_ACTIONS:
             fg = self.checks.foreground_in_scope(scope)
             self._require_unprotected(fg)
             # Checked with or without a target: by now the target has been focused, and focus may have
             # landed somewhere else.
+            focused = self.checks.focused_element()
             if action == "type":
-                focused = self.checks.focused_element()
                 policy.require_not_password("type", None if focused is None else focused["password"])
+            if keys is not None and focused is not None:
+                params, asked = keys
+                why = self._keys_reason(scope, action, params, None, {**focused, "hwnd": fg})
+                if why and why not in asked:
+                    raise ApprovalRequired(f"{why}: the person has to be asked about that, so press it by its ref, "
+                                           "with invoke or click")
         for t in (target, to_target):
             if action in MOUSE_ACTIONS and t is not None:
                 hit = self.checks.window_at_point(scope, *t.point())
@@ -1115,10 +1235,12 @@ class Gateway:
                 self.checks.not_elevated(self.checks.pid_of(hit))
         return fg
 
-    def _allow_background_target(self, scope, hwnd: int, typing: bool = False) -> None:
-        """Checks before posting to / messaging a window: it must be the scope's, and not a password box."""
+    def _allow_background_target(self, scope, hwnd: int, typing: bool = False, menu_of: int = 0) -> None:
+        """Checks before posting to / messaging a window: it must be the scope's, and not a password box. menu_of:
+        or an open menu that shows an item of this window of the scope."""
         top = self.checks.root_of(hwnd) or hwnd
-        if not scope.owns_window(top):
+        if not scope.owns_window(top) and not (menu_of and scope.owns_window(menu_of)
+                                               and self.checks.is_menu_of(top, menu_of)):
             raise sc.OutOfScope(f"window {hwnd:#x} is not in scope")
         self._require_unprotected(top)
         self.checks.not_elevated(self.checks.pid_of(hwnd))

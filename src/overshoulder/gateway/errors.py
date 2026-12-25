@@ -65,6 +65,7 @@ class Narrowed(GatewayError):
 
 
 class ApprovalRequired(GatewayError):
+    """The action turned out to need the person's Yes when it was too late to ask for it. Nothing was sent."""
     code = "approval_required"
 
 
@@ -105,9 +106,8 @@ class AppBusy(GatewayError):
     """The app is not answering, so nothing was sent to it."""
     code = "app_busy"
 
-    def __init__(self, waited_s: float):
-        super().__init__(f"the app is busy: it has not answered for {waited_s:g} s, so nothing was sent to it. Wait, "
-                         "then look again")
+    def __init__(self, why: str):
+        super().__init__(f"the app is busy: {why}, so nothing was sent to it. Wait, then look again")
 
 
 class NeedsRealInput(GatewayError):

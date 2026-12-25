@@ -13,7 +13,7 @@ from overshoulder import actions as A  # noqa: E402
 from overshoulder.driver import background as bg  # noqa: E402
 from overshoulder.driver.windows import Rect  # noqa: E402
 from overshoulder.gateway.core import Target  # noqa: E402
-from overshoulder.gateway.errors import NoAnswer, PatternUnsupported  # noqa: E402
+from overshoulder.gateway.errors import NoAnswer, PatternUnsupported, TargetStale  # noqa: E402
 
 
 class FakeScope:
@@ -64,6 +64,7 @@ def env(monkeypatch):
     p = {"abort": lambda: None, "borrow": lambda: FakeBorrow(calls),
          "background_target": calls.hook("background_target"), "scope_focus": {"hwnd": 0x20, "type": "Document"}}
     monkeypatch.setattr(A.w, "app_window_at", lambda main, x, y: main)
+    monkeypatch.setattr(A.w, "is_shown", lambda h: True)
     monkeypatch.setattr(A.bg, "deepest_child_at", lambda top, x, y: 0x30)
     monkeypatch.setattr(A.bg, "thread_focus", lambda top: 0x20)
     monkeypatch.setattr(A.bg, "input_window", lambda top: 0x20)
@@ -143,24 +144,37 @@ class Wrapped:
         self.Invoke = self.Toggle = self.Select = self.SetValue = fails
 
 
-@pytest.mark.parametrize("hresult", [0x80131505, 0x800706BE, 0x80040201, 0x80004005])
-def test_nothing_follows_a_pattern_that_gave_no_proper_answer(env, monkeypatch, hresult):
-    """A time-out, a broken connection, a control gone during the call, an error that says nothing: it may
-    have been pressed."""
+# A time-out, a broken connection, a control gone during the call, an error that says nothing.
+NO_PROPER_ANSWER = [0x80131505, 0x800706BE, 0x80040201, 0x80004005]
+# What a .NET app also says when the button's own code raised, for which it had to run first.
+RAN_AND_FAILED = [0x80131509, 0x80070005, 0x80070057, 0x80131515, 0x80004001, 0x80004002]
+
+
+@pytest.mark.parametrize("hresult", NO_PROPER_ANSWER + RAN_AND_FAILED)
+def test_nothing_follows_a_press_that_may_have_worked(env, monkeypatch, hresult):
     calls, p = env
     monkeypatch.setattr(A.bg, "post_click", calls.hook("posted_click"))
     monkeypatch.setattr(A.uia, "_wrapper", lambda el: Wrapped(hresult))
     monkeypatch.setattr(A.w, "is_window", lambda h: True)
     button = Target("element", rect=Rect(0, 0, 10, 10), control_type="Button", name="Send")
     monkeypatch.setattr(A.uia, "toggle", calls.hook("uia_toggle"))
-    for act in (lambda b: b.invoke(object()), lambda b: b.press(object(), button), lambda b: b.select(object()),
-                lambda b: b.set_value(object(), "5")):
+    for act in (lambda b: b.invoke(object()), lambda b: b.press(object(), button), lambda b: b.select(object())):
         with pytest.raises(NoAnswer, match="sent once.*look first"):
             act(A.Ladder(FakeScope(), p, "auto"))
     assert not {"uia_toggle", "posted_click", "real_click"} & set(calls)
 
 
-@pytest.mark.parametrize("hresult", [0x80040200, 0x80040204, 0x80131509])
+@pytest.mark.parametrize("hresult, left", [*((h, NoAnswer) for h in NO_PROPER_ANSWER),
+                                           *((h, A.NeedsRealInput) for h in RAN_AND_FAILED)])
+def test_a_value_that_was_refused_leaves_the_next_method_free(env, monkeypatch, hresult, left):
+    calls, p = env
+    monkeypatch.setattr(A.uia, "_wrapper", lambda el: Wrapped(hresult))
+    monkeypatch.setattr(A.w, "is_window", lambda h: True)
+    with pytest.raises(left):
+        A.Ladder(FakeScope(), p, "auto").set_value(object(), "5")
+
+
+@pytest.mark.parametrize("hresult", [0x80040200, 0x80040204, 0x80010001])
 def test_a_control_that_refused_leaves_the_next_method_free(env, monkeypatch, hresult):
     calls, p = env
     monkeypatch.setattr(A.uia, "_wrapper", lambda el: Wrapped(hresult))
@@ -340,16 +354,66 @@ def test_typing_posts_chars_to_the_scopes_focus_window(env, monkeypatch):
     assert "real_input" not in calls
 
 
-def test_typing_falls_back_only_when_read_back_proves_nothing_arrived(env, monkeypatch):
+@pytest.mark.parametrize("method", ["background", "auto"])
+def test_text_that_does_not_show_is_not_typed_again(env, monkeypatch, method):
     calls, p = env
     monkeypatch.setattr(A.bg, "post_text", calls.hook("posted_chars"))
     monkeypatch.setattr(A.bg, "is_edit_class", lambda h: False)
     monkeypatch.setattr(A.Ladder, "_read", staticmethod(lambda el, h: "unchanged"))
+    with pytest.raises(NoAnswer, match="sent once.*look first.*method='input'"):
+        A.Ladder(FakeScope(), p, method).type_text(None, "abc")
+    assert calls.count("posted_chars") == 1 and "real_typing" not in calls
+
+
+def test_typing_goes_on_to_real_keys_when_the_window_takes_no_messages(env, monkeypatch):
+    calls, p = env
+
+    def refused(*a, **k):
+        raise bg.BackgroundUnsupported("takes no message")
+
+    monkeypatch.setattr(A.bg, "post_text", refused)
     with pytest.raises(A.NeedsRealInput):
         A.Ladder(FakeScope(), p, "background").type_text(None, "abc")
+    assert A.Ladder(FakeScope(), p, "auto").type_text(None, "abc").method == "real_typing"
+
+
+class Field:
+    """A text field that UI Automation gives, which is no Win32 one."""
+    root_hwnd = 0x10
+    info = None
+
+
+def _no_focus(el):
+    raise COMError(0x80131509 - 2**32, "", (None, None, None, 0, None))
+
+
+@pytest.mark.parametrize("why", ["no focus", "focus in a dialog", "perhaps a password"])
+def test_text_is_posted_only_when_the_field_has_the_focus(env, monkeypatch, why):
+    """Posted characters go to whatever has it, so without it the text takes the way that checks it: real keys."""
+    calls, p = env
+    p["focus_now"] = lambda: {"password": None if why == "perhaps a password" else False}
+    monkeypatch.setattr(A.bg, "post_text", calls.hook("posted_chars"))
+    monkeypatch.setattr(A.uia, "focus", _no_focus if why == "no focus" else lambda el: None)
+    monkeypatch.setattr(A.uia, "has_focus", lambda el: False)
+    monkeypatch.setattr(A.bg, "root_of", lambda h: 0x77 if why == "focus in a dialog" else 0x10)
+    with pytest.raises(A.NeedsRealInput):
+        A.Ladder(FakeScope(), p, "background").type_text(Field(), "abc")
+    monkeypatch.setattr(A.uia, "focus", lambda el: None)
+    monkeypatch.setattr(A.Ladder, "_real_type", calls.hook("real"))
+    A.Ladder(FakeScope(), p, "auto").type_text(Field(), "abc") if why != "no focus" else None
+    assert "posted_chars" not in calls
+
+
+def test_real_keys_need_the_fields_own_window_in_front(env, monkeypatch):
+    calls, p = env
+    monkeypatch.setattr(A.uia, "focus", lambda el: None)
+    monkeypatch.setattr(A.bg, "root_of", lambda h: 0x77)  # a dialog of the app has opened
+    with pytest.raises(TargetStale, match="another window"):
+        A.Ladder(FakeScope(), p, "input").type_text(Field(), "abc")
+    monkeypatch.setattr(A.uia, "focus", _no_focus)
+    with pytest.raises(PatternUnsupported, match="focus"):
+        A.Ladder(FakeScope(), p, "input").type_text(Field(), "abc")
     assert "real_typing" not in calls
-    out = A.Ladder(FakeScope(), p, "auto").type_text(None, "abc").to_dict()
-    assert out["method"] == "real_typing" and "real_typing" in calls
 
 
 def test_slow_app_is_given_time_before_concluding_nothing_arrived(env, monkeypatch):
@@ -531,7 +595,7 @@ class NativeEl:
 
 def test_win32_buttons_are_pressed_with_bm_click_before_ui_automation(env, monkeypatch):
     calls, p = env
-    monkeypatch.setattr(A.w, "class_name", lambda h: "Button")
+    monkeypatch.setattr(A.bg, "is_button", lambda h: True)
     monkeypatch.setattr(A.bg, "click_button", calls.hook("bm_click"))
     monkeypatch.setattr(A.uia, "invoke", calls.hook("uia_invoke"))
     target = Target("element", rect=Rect(0, 0, 10, 10), control_type="Button", name="Select")
