@@ -643,6 +643,12 @@ def drops_keys(hwnd: int) -> bool:
     return is_chromium(hwnd) or is_wpf(hwnd) or bool(_first_child(root_of(hwnd) or hwnd, WEB_PAGE))
 
 
+def has_own_focus(top: int) -> bool:
+    """Whether a top-level window is the active one of its app, with the focus in it."""
+    gui = _gui(top)
+    return gui.hwndActive == top and bool(gui.hwndFocus) and root_of(gui.hwndFocus) == top
+
+
 def own_focus(hwnd: int) -> bool:
     """Make a window the active one of its app, as a click into it does, while the person's window stays in front: every
     app has a focus of its own. It stays active until leave_focus, because a list that opens while somebody types
@@ -650,22 +656,18 @@ def own_focus(hwnd: int) -> bool:
     another one of the app, which would lose the focus."""
     top = root_of(hwnd) or hwnd
 
-    def has_it() -> bool:
-        gui = _gui(top)
-        return gui.hwndActive == top and bool(gui.hwndFocus) and root_of(gui.hwndFocus) == top
-
     def take() -> None:
         with _joined(top):
             user32.SetActiveWindow(top)
-            if not has_it():
+            if not has_own_focus(top):
                 user32.SetFocus(top)
 
-    if has_it():
+    if has_own_focus(top):
         return True
     if user32.IsIconic(top) or _beside(top):
         return False
     in_app(top, take, 1)
-    return has_it()
+    return has_own_focus(top)
 
 
 def leave_focus(hwnd: int) -> None:

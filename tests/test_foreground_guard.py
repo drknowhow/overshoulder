@@ -998,7 +998,7 @@ def test_everything_we_send_carries_our_mark(monkeypatch):
     sent = []
     monkeypatch.setattr(ctypes.windll.user32, "SendInput", lambda n, arr, size: sent.extend(arr) or n)
     inp.send([inp._key(0x41), inp.INPUT(type=inp.INPUT_MOUSE, mi=inp.MOUSEINPUT(0, 0, 0, 1, 0, 0))])
-    assert [e.ki.dwExtraInfo if e.type == inp.INPUT_KEYBOARD else e.mi.dwExtraInfo for e in sent] == [inp.OURS] * 2
+    assert [e.ki.dwExtraInfo if e.type == inp.INPUT_KEYBOARD else e.mi.dwExtraInfo for e in sent] == [inp.MARK] * 2
 
 
 @pytest.mark.parametrize("vk, alt, ctrl, switches", [

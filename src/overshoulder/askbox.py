@@ -18,7 +18,7 @@ import re
 import threading
 import time
 
-from overshoulder.driver.input import OURS
+from overshoulder.driver.input import is_ours
 
 log = logging.getLogger(__name__)
 
@@ -140,7 +140,7 @@ YES, NO = "Yes", "No"
 
 def _click_origin() -> int:
     """Where the mouse message being handled came from. One that we sent for an agent counts for nothing."""
-    if user32.GetMessageExtraInfo() == OURS:
+    if is_ours(user32.GetMessageExtraInfo()):
         return NO_INPUT
     s = _SOURCE()
     return s.origin if user32.GetCurrentInputMessageSource(ctypes.byref(s)) else NO_INPUT

@@ -484,9 +484,9 @@ class Ladder:
                  "posted_chars": lambda: bg.post_text(hwnd, text, abort=self.p["abort"])}
 
         def send(name: str):
+            self._keep_own_focus(el)
             if el is None:
                 self._require_same_focus()
-            self._keep_own_focus()
             return sends[name]()
 
         why = "the app did not accept posted characters"
@@ -533,22 +533,40 @@ class Ladder:
             return ""
         top = bg.root_of(hwnd) or hwnd
         try:
-            taken = self._send("own_focus", top, lambda: bg.own_focus(top))
+            taken = self._send("own_focus", top, lambda: self._take_focus(top))
         except _NotSent as e:
             return str(e)
+        except NoAnswer as e:  # no key has gone out, so this is no step that was done
+            raise AppBusy("it did not answer when it was to take keys behind the person's window") from e
         if not taken:
             return ("this app drops keys unless one of its windows is active, and this one can't be: it is minimized, "
                     "or the person works in another window of the app. set_value with a field's ref needs neither")
         self.active = top
-        if note := self.p.get("holds_focus"):
-            note(top)
         return ""
 
-    def _keep_own_focus(self) -> None:
-        """Right before the keys go out: the app may have lost its own focus again. When nobody has touched the PC for
-        minutes, Windows lets an app come in front as it gets that, and then the guard puts the person's window back."""
-        if self.active and not bg.own_focus(self.active):
-            raise bg.BackgroundUnsupported("the app did not stay active behind the person's window")
+    def _take_focus(self, top: int) -> bool:
+        """own_focus, which the gateway ends with the lease."""
+        take = self.p.get("take_focus")
+        return take(top, lambda: bg.own_focus(top)) if take else bg.own_focus(top)
+
+    def _keep_own_focus(self, el=None) -> None:
+        """Right before the keys go out: the app may have lost its own focus again. While nobody types, Windows can let
+        an app come in front as it gets that, and then the guard puts the person's window back. el: the field the keys
+        are for. If it has no window of its own, the app may give the focus to another one as it gets it back."""
+        if not self.active:
+            return
+        if not bg.has_own_focus(self.active):
+            try:
+                taken = self._take_focus(self.active)
+            except bg.NoAnswer as e:
+                raise AppBusy("it did not answer when it was to take keys behind the person's window") from e
+            if not taken:
+                raise bg.BackgroundUnsupported("the app did not stay active behind the person's window")
+        if el is not None and not uia.control_window(el) and not uia.has_focus(el):
+            uia.give_focus(el)
+            if not uia.has_focus(el):
+                raise bg.BackgroundUnsupported("the app does not say that this field has the focus")
+        self._gate()  # that can have taken a while, with a panic in between
 
     def _not_focused(self, el, own: int) -> str:
         """Give an element the focus inside its window. Returns why letters might go to another control all the same, ""
@@ -637,8 +655,8 @@ class Ladder:
             self.p["background_target"](hwnd)
 
             def send() -> None:
-                self._require_same_focus()
                 self._keep_own_focus()
+                self._require_same_focus()
                 bg.post_hotkey(hwnd, combo)
 
             try:

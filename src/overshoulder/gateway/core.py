@@ -108,25 +108,30 @@ class Target:
 
 @dataclass
 class _Step:
-    """A step that an agent did without the person's mouse and keyboard, and whether it has looked at the window
-    since: only then may it ask for theirs."""
+    """A step that an agent has done, and whether it has looked at the window since: only then may it ask for the
+    person's mouse and keyboard to do it once more."""
     action: str
     places: list[tuple[int, int]]
+    on: tuple  # what it is for where no place says that: the control with the focus, or one that isn't shown
     combo: str
     looked: bool = False
 
     @classmethod
-    def of(cls, action: str, targets, params: dict) -> _Step:
-        places = [t.point() for t in targets
-                  if t is not None and (t.kind == "point" or t.rect is not None and not t.rect.empty)]
-        return cls(action, places, str(params.get("combo") or "") if action == "hotkey" else "")
+    def of(cls, action: str, targets, params: dict, focus: dict | None = None) -> _Step:
+        targets = [t for t in targets if t is not None]
+        shown = [t for t in targets if t.kind == "point" or t.rect is not None and not t.rect.empty]
+        on = [(t.hwnd, t.control_type, t.name, t.automation_id) for t in targets if t not in shown]
+        if not targets and focus:
+            on.append((focus.get("hwnd"), focus.get("type"), focus.get("name")))
+        return cls(action, [t.point() for t in shown], tuple(on),
+                   str(params.get("combo") or "") if action == "hotkey" else "")
 
     def again(self, other: _Step) -> bool:
-        """Whether the other one is this step once more. What is typed may differ, for part of it may have arrived, and
-        without a target it goes to the field that has the focus, which may be the same one."""
-        near = all(abs(a - b) <= SAME_PLACE for p, q in zip(self.places, other.places, strict=False)
-                   for a, b in zip(p, q, strict=True))
-        return (self.action, self.combo) == (other.action, other.combo) and near
+        """Whether the other one is this step once more. What is typed may differ, for part of it may have arrived."""
+        near = len(self.places) == len(other.places) and all(
+            abs(a - b) <= SAME_PLACE for p, q in zip(self.places, other.places, strict=True)
+            for a, b in zip(p, q, strict=True))
+        return near and (self.action, self.on, self.combo) == (other.action, other.on, other.combo)
 
 
 def _hit_test(scope, x: int, y: int) -> int:
@@ -600,6 +605,9 @@ class Gateway:
         # from the person goes back later. lease id -> (the borrow, monotonic time it was kept).
         self._kept: dict[str, tuple[Borrow, float]] = {}
         self._returning = threading.Lock()  # held while one of them is given back
+        # The windows that are active behind the person's own, and the lease each is for.
+        self._own_focus: dict[int, str] = {}
+        self._focus_lock = threading.Lock()
         # App profiles (learn.py): a lease's action rows are kept with it and learned from when it ends.
         self.profiles = profiles or ProfileStore(default_home())
         self._learners: list[threading.Thread] = []
@@ -684,10 +692,22 @@ class Gateway:
         self._give_back(lease_id)
         self.log.write("lease_released", client=client.name, lease=lease_id)
 
+    def _take_focus(self, lease_id: str, client: str, hwnd: int, take: Callable[[], bool]) -> bool:
+        """Make a window the active one of its app for this lease, with take(). A lease that has ended gets none, and
+        the next one waits here until the last one has left it."""
+        with self._focus_lock:
+            self.leases.check(lease_id, client, human_ok=True)
+            self._own_focus[hwnd] = lease_id
+            return take()
+
+    def _leave_focus(self, lease_id: str) -> None:
+        with self._focus_lock:
+            for hwnd in [h for h, by in self._own_focus.items() if by == lease_id]:
+                del self._own_focus[hwnd]
+                self.checks.leave_focus(hwnd)
+
     def _lease_ended(self, lease, reason: str) -> None:
-        for hwnd in lease.meta.pop("own_focus", ()):
-            threading.Thread(target=self.checks.leave_focus, args=(hwnd,), name="overshoulder-focus",
-                             daemon=True).start()
+        threading.Thread(target=self._leave_focus, args=(lease.id,), name="overshoulder-focus", daemon=True).start()
         rows = lease.meta.pop("rows", None)
         if rows:
             t = threading.Thread(target=self._learn, args=(lease.id, rows), name="overshoulder-learn", daemon=True)
@@ -962,21 +982,21 @@ class Gateway:
                 scope, hwnd, typing, menu_of)
             params["scope_focus"] = focus_info
             params["focus_now"] = lambda: self.checks.scope_focus(scope)
-            params["holds_focus"] = lease.meta.setdefault("own_focus", set()).add
-            step, done = _Step.of(action, (target, to_target), params), lease.meta.setdefault("direct_steps", [])
+            params["take_focus"] = lambda hwnd, take: self._take_focus(lease_id, client.name, hwnd, take)
+            step = _Step.of(action, (target, to_target), params, focus_info)
+            done = lease.meta.setdefault("steps", [])
             params["tried"] = any(x.looked and x.again(step) for x in done)
             t_act = time.time()
             try:
                 result = perform(target, params)
             except (NoAnswer, TypingMismatch):  # it was sent
-                done.append(step)
+                done[:] = [x for x in done if not x.again(step)] + [step]
                 raise
             if action in LOOKS:
                 for x in done:
                     x.looked = True
-            elif isinstance(result, dict) and result.get("background"):
-                done.append(step)
-            del done[:-STEPS_KEPT]
+            elif not read_only:
+                done[:] = [x for x in done if not x.again(step)][1 - STEPS_KEPT:] + [step]
             self.leases.count_action(lease)
             try:
                 verdict = verify(target, params, result) if verify else {"ok": True, "method": "none"}

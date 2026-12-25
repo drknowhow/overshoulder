@@ -220,11 +220,45 @@ def test_an_app_keeps_its_own_focus_until_the_lease_ends(gw):
     g, token, lease_id, _ = gw
     left = threading.Event()
     g.checks.leave_focus = lambda hwnd: hwnd == 0x10 and left.set()
-    g.run(token, lease_id, "type", lambda t, p: p["holds_focus"](0x10) or {"background": True}, params={"text": "a"})
+    kept = {}
+
+    def take(t, p):
+        kept["take"] = p["take_focus"]
+        return {"background": p["take_focus"](0x10, lambda: True)}
+
+    g.run(token, lease_id, "type", take, params={"text": "a"})
     g.run(token, lease_id, "observe", lambda t, p: {}, read_only=True)
     assert not left.wait(0.1)
     g.release(token, lease_id)
     assert left.wait(5)
+    with pytest.raises(E.LeaseInvalid):  # one that comes too late
+        kept["take"](0x10, lambda: pytest.fail("the lease has ended"))
+
+
+def test_a_focus_that_an_app_gets_as_the_lease_ends_is_taken_back_and_the_next_agent_keeps_its_own(gw):
+    g, token, lease_id, _ = gw
+    order, inside, go_on = [], threading.Event(), threading.Event()
+    g.checks.leave_focus = lambda hwnd: order.append("left")
+
+    def slow():
+        inside.set()
+        assert go_on.wait(5)
+        order.append("taken")
+        return True
+
+    def step(lease, take):
+        g.run(token, lease, "type", lambda t, p: {"background": p["take_focus"](0x10, take)}, params={"text": "a"})
+
+    first = threading.Thread(target=lambda: step(lease_id, slow), daemon=True)
+    first.start()
+    assert inside.wait(5)
+    g.release(token, lease_id)
+    second = g.acquire(token, "window:16")["lease_id"]
+    go_on.set()
+    first.join(5)
+    step(second, lambda: order.append("the next one's") or True)
+    time.sleep(0.1)
+    assert order == ["taken", "left", "the next one's"]
 
 
 def test_the_persons_input_is_for_a_step_that_was_tried_without_it_and_looked_at(gw):
@@ -256,6 +290,9 @@ def test_the_persons_input_is_for_a_step_that_was_tried_without_it_and_looked_at
     assert step(at=(8, 9)) and not step(at=(40, 5)) and not step("double_click")
     look()
     assert step("double_click") and step(at=(40, 5))
+    assert not step(at=(40, 5))  # once more takes another look, also after a step with their input
+    look()
+    assert step(at=(40, 5), background=False) and not step(at=(40, 5))
 
     assert not step(at=(70, 70), raises=E.NeedsRealInput("nothing was sent"))
     look()
@@ -269,7 +306,13 @@ def test_the_persons_input_is_for_a_step_that_was_tried_without_it_and_looked_at
 
     assert not step("type", text="one")
     look("read_value")
-    assert step("type", text="two") and step("type", at=None, text="two") and not step("type", at=(40, 40), text="two")
+    assert step("type", text="two") and not step("type", at=(40, 40), text="two")
+    assert not step("type", at=None, text="two")  # the field with the focus may be any
+    look()
+    assert step("type", at=None, text="three") and not step("type", at=(90, 90), text="three")
+    look()
+    g.checks.scope_focus = lambda s: {**DOC_FOCUS, "name": "another field"}
+    assert not step("type", at=None, text="four")
 
     assert not any("tried" in row["params"] for row in rows(g) if row["event"] == "action")
 

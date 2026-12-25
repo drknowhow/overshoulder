@@ -1,3 +1,4 @@
+import contextlib
 import subprocess
 import sys
 from dataclasses import replace
@@ -721,8 +722,10 @@ def test_a_focus_steal_is_restored_and_reported_but_not_refused(env, monkeypatch
 def test_an_app_that_drops_keys_gets_them_with_a_focus_of_its_own(env, monkeypatch, step, direct, real):
     calls, p = env
     in_front, takes_it, holds = False, [True, True], []
-    p["holds_focus"] = holds.append
+    p["take_focus"] = lambda top, take: holds.append(top) or take()
+    p["gate"] = calls.hook("gate")
     monkeypatch.setattr(A.bg, "drops_keys", lambda h: True)
+    monkeypatch.setattr(A.bg, "has_own_focus", lambda h: False)  # the guard has brought the person's window back
     monkeypatch.setattr(A.bg, "own_focus",
                         lambda h: calls.append("own_focus") or takes_it[calls.count("own_focus") - 1])
     monkeypatch.setattr(A.Ladder, "_scope_in_front", lambda self: in_front)
@@ -734,16 +737,53 @@ def test_an_app_that_drops_keys_gets_them_with_a_focus_of_its_own(env, monkeypat
         del calls[:]
         return step(A.Ladder(FakeScope(), p, method)).to_dict()["method"]
 
-    # The second time is right before they go: the guard may have brought the person's window back in between.
-    assert act("background") == direct and calls[-3:] == ["own_focus", "own_focus", "sent"] and holds == [0x20]
+    # The second time is right before they go, and after it a panic is looked for once more.
+    assert act("background") == direct and calls[-3:] == ["own_focus", "gate", "sent"]
+    assert calls.count("own_focus") == 2 and holds == [0x20, 0x20]
     for answers in ([False], [True, False]):
         takes_it = answers
         with pytest.raises(A.NeedsRealInput, match="this app drops keys|did not stay active"):
             act("background")
         assert "sent" not in calls
         assert act("auto") == real and "sent" not in calls
+    takes_it = [True, True]
+
+    def panicked():
+        if calls.count("own_focus") == 2:
+            raise A.GatewayError("a panic")
+
+    p["gate"] = panicked
+    with pytest.raises(A.GatewayError, match="a panic"):
+        act("background")
+    assert "sent" not in calls
+    p["gate"] = lambda: None
+
+    def busy(h):
+        raise A.bg.NoAnswer("busy")
+
+    monkeypatch.setattr(A.bg, "own_focus", busy)
+    monkeypatch.setattr(A.w, "is_window", lambda h: True)
+    with pytest.raises(A.AppBusy):  # not NoAnswer, which means that something was sent
+        act("background")
     in_front = True
     assert act("background") == direct and "own_focus" not in calls
+
+
+@pytest.mark.parametrize("own, says, sent", [(0, [True], True), (0, [False, True], True), (0, [False, False], False),
+                                             (0x30, [], True)])
+def test_text_goes_out_only_while_its_own_field_has_the_focus(env, monkeypatch, own, says, sent):
+    """The app may give the focus to another field of the same window as it gets it back."""
+    calls, p = env
+    p["gate"] = lambda: None
+    ladder, field = A.Ladder(FakeScope(), p, "background"), object()
+    ladder.active = 0x20
+    monkeypatch.setattr(A.bg, "has_own_focus", lambda h: True)
+    monkeypatch.setattr(A.uia, "control_window", lambda el: own)  # one that has a window gets its letters there
+    monkeypatch.setattr(A.uia, "has_focus", lambda el: says.pop(0))
+    monkeypatch.setattr(A.uia, "give_focus", lambda el: calls.append("give_focus"))
+    with contextlib.nullcontext() if sent else pytest.raises(A.bg.BackgroundUnsupported, match="this field"):
+        ladder._keep_own_focus(field)
+    assert not says
 
 
 @pytest.mark.parametrize("step, direct, real", [

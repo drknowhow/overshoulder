@@ -1,10 +1,13 @@
+import subprocess
 import sys
 
 import pytest
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows-only driver")
 
-from overshoulder.driver.person import BUTTON_DOWN, BUTTON_UP, WM_MOUSEMOVE  # noqa: E402
+from overshoulder.driver import windows  # noqa: E402
+from overshoulder.driver.input import OURS  # noqa: E402
+from overshoulder.driver.person import BUTTON_DOWN, WM_MOUSEMOVE  # noqa: E402
 from overshoulder.watchdog import HUMAN_REASON, HeldButton, WatchdogState, parse_hotkey  # noqa: E402
 
 DRIVING = {"paused": None, "active": {"client": "a"}}
@@ -71,45 +74,57 @@ def test_the_agents_pointer_shows_its_last_action_point_for_a_while():
 
 @pytest.fixture
 def held():
-    """An agent's drag from (10, 20) that has got to (30, 20), with the clock and what was let go."""
-    now, let_go = [100.0], []
-    button = HeldButton(lambda x, y: let_go.append((x, y)), lambda: now[0])
-    button.saw(BUTTON_DOWN[0], 10, 20, True)
-    button.saw(WM_MOUSEMOVE, 30, 20, True)
-    return button, now, let_go
+    """An agent's drag from (10, 20) that has got to (30, 20), whether its program runs, and what was let go."""
+    runs, let_go = {7: True}, []
+    button = HeldButton(lambda x, y: let_go.append((x, y)), runs.get)
+    button.saw(BUTTON_DOWN[0], 10, 20, OURS | 7 << 32)
+    button.saw(WM_MOUSEMOVE, 30, 20, OURS | 7 << 32)
+    return button, runs, let_go
 
 
 def test_a_button_that_a_drag_left_down_is_let_go_of_where_the_drag_began(held):
-    button, now, let_go = held
-    now[0] += 1.9
+    button, runs, let_go = held
     button.look()
     assert let_go == []  # the drag may only be slow
-    button.saw(WM_MOUSEMOVE, 90, 90, False)  # the person moves on
-    now[0] += 0.2
+    button.saw(WM_MOUSEMOVE, 90, 90, 0)  # the person moves on
+    button.saw(BUTTON_DOWN[1] + 1, 90, 90, 0)  # and lets go of the other button
+    runs[7] = False
     button.look()
     button.look()
     assert let_go == [(10, 20)]
 
 
-@pytest.mark.parametrize("ours", [True, False])
-def test_a_button_that_somebody_has_let_go_of_is_left_alone(held, ours):
-    button, now, let_go = held
-    button.saw(BUTTON_UP[0], 30, 20, ours)
-    button.saw(BUTTON_DOWN[0], 50, 50, False)  # the person's own drag
-    now[0] += 60
+@pytest.mark.parametrize("message, extra", [(BUTTON_DOWN[0] + 1, OURS | 7 << 32), (BUTTON_DOWN[0] + 1, 0),
+                                            (BUTTON_DOWN[0], 0)])
+def test_a_button_that_is_up_or_that_the_person_holds_is_left_alone(held, message, extra):
+    button, runs, let_go = held
+    button.saw(message, 30, 20, extra)
+    runs[7] = False
     button.look()
     assert let_go == []
 
 
-def test_letting_go_is_tried_again_when_it_fails(held, capsys):
-    button, now, let_go = held
+def test_letting_go_is_tried_again_when_it_fails(held, monkeypatch):
+    button, runs, let_go = held
 
     def locked(x, y):
         raise OSError("the PC is locked")
 
+    def gone(*args, **kw):
+        raise BrokenPipeError
+
     works, button._let_go = button._let_go, locked
-    now[0] += 3
+    runs[7] = False
+    monkeypatch.setattr("builtins.print", gone)  # its output has nowhere to go, and the panic key needs this thread
     button.look()
     button._let_go = works
     button.look()
-    assert let_go == [(10, 20)] and "the PC is locked" in capsys.readouterr().out
+    monkeypatch.undo()
+    assert let_go == [(10, 20)]
+
+
+def test_a_program_that_has_ended_does_not_run():
+    child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+    assert windows.is_running(child.pid)
+    child.communicate(b"\n")
+    assert not windows.is_running(child.pid)  # although a handle of it is still open here

@@ -25,7 +25,7 @@ from collections.abc import Callable
 from typing import NamedTuple
 
 from overshoulder.driver import windows as w
-from overshoulder.driver.input import OURS
+from overshoulder.driver.input import is_ours
 
 log = logging.getLogger(__name__)
 
@@ -34,7 +34,6 @@ LLKHF_INJECTED, LLMHF_INJECTED, LLKHF_ALTDOWN = 0x10, 0x01, 0x20
 WM_QUIT = 0x0012
 KEY_DOWN = (0x0100, 0x0104)  # WM_KEYDOWN, WM_SYSKEYDOWN
 BUTTON_DOWN = (0x0201, 0x0204, 0x0207, 0x020B)  # left, right, middle, side
-BUTTON_UP = (0x0202, 0x0205, 0x0208, 0x020C)
 BUTTONS = (0x01, 0x02, 0x04, 0x05, 0x06)  # their virtual keys
 WM_MOUSEMOVE = 0x0200
 VK_TAB, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_RWIN = 0x09, 0x11, 0x1B, 0x5B, 0x5C
@@ -176,7 +175,7 @@ class PersonWatch:
 
     def _key(self, message: int, lparam) -> None:
         k = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-        if k.dwExtraInfo == OURS:
+        if is_ours(k.dwExtraInfo):
             return
         self.key_tick = k.time
         self.seen = True
@@ -205,7 +204,7 @@ class PersonWatch:
 
     def _mouse(self, message: int, lparam) -> None:
         m = ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-        if m.dwExtraInfo == OURS or (message == WM_MOUSEMOVE and not physical_mouse(lparam)):
+        if is_ours(m.dwExtraInfo) or (message == WM_MOUSEMOVE and not physical_mouse(lparam)):
             return  # an injected move may be our own SetCursorPos, which carries no mark
         if message in BUTTON_DOWN:
             self.pressed = press_at(m.pt.x, m.pt.y)
