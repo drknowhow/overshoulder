@@ -11,9 +11,11 @@ import json
 import re
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 TASKS = {"serve": "Overshoulder Gateway", "watchdog": "Overshoulder Watchdog"}
+ASK_S = 5.0  # how long the gateway that runs gets to say whether a panic is on
 
 
 def _pythonw() -> Path:
@@ -39,12 +41,49 @@ def _chosen_hotkey() -> str | None:
     return m and m.group(1)
 
 
+def _running_status() -> dict:
+    """The status of the gateway that runs, or {}. On a thread of its own, for another program on the gateway's port
+    may answer without end."""
+    from overshoulder.server import DEFAULT_PORT, ensure_operator_key
+    from overshoulder.watchdog import Operator
+    got = []
+
+    def ask():
+        try:
+            got.append(Operator(DEFAULT_PORT, ensure_operator_key())._req("status", method="GET"))
+        except (OSError, ValueError):  # the key file can't be read
+            pass
+
+    t = threading.Thread(target=ask, daemon=True)
+    t.start()
+    t.join(ASK_S)
+    return got[0] or {} if got else {}
+
+
+def _keep_panic() -> str | None:
+    """Record a panic that the running gateway holds in memory only, as version 0.1.0 does, so that the gateway that
+    takes its place starts with it. Returns what to tell the person, or None when there was nothing to record."""
+    from overshoulder.gateway import core
+    from overshoulder.gateway.clients import default_home
+    from overshoulder.gateway.lease import PANIC_SUFFIX
+    paused, record = _running_status().get("paused"), default_home() / core.PANIC_FILE
+    if not isinstance(paused, str) or not paused.endswith(PANIC_SUFFIX) or record.exists():
+        return None
+    try:
+        core.Gateway.write_panic(record, paused.removesuffix(PANIC_SUFFIX))
+    except OSError as e:
+        return f"not kept ({e}): press the panic key again if agents are to stay stopped"
+    return "kept: agents stay stopped until you run `overshoulder resume` and answer Yes"
+
+
 def install(start_now: bool = True, hotkey: str | None = None) -> dict:
     """Register both tasks and start them. What still runs from before, such as before an update, is stopped
-    first. The panic key stays the one that was chosen last, unless hotkey names another."""
+    first; a panic that is on stays on. The panic key stays the one that was chosen last, unless hotkey names
+    another."""
     from overshoulder.watchdog import DEFAULT_HOTKEY, parse_hotkey
     hotkey = re.sub(r"\s", "", hotkey or _chosen_hotkey() or DEFAULT_HOTKEY).lower()
     parse_hotkey(hotkey)  # one that can't work must fail here, not at the next login
+    panic = _keep_panic()  # before the gateway that holds it is stopped
     out = {}
     for cmd, name in TASKS.items():
         delay = "PT10S" if cmd == "watchdog" else "PT0S"  # let the gateway bind its port first
@@ -66,7 +105,7 @@ Register-ScheduledTask -TaskName {_quote(name)} -Action $action -Trigger $trigge
 """
         r = _ps(script)
         out[name] = "registered" if r.returncode == 0 else f"failed: {r.stderr.strip()[:300]}"
-    return {**out, "panic_key": hotkey}
+    return {**out, "panic_key": hotkey, **({"panic": panic} if panic else {})}
 
 
 def uninstall() -> dict:

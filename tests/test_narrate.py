@@ -135,6 +135,16 @@ def test_a_render_without_narration_has_no_voice_and_no_old_narration_files(tmp_
     assert not (rec / "tutorial" / "narration.srt").exists() and not (rec / "tutorial" / "narration.wav").exists()
 
 
+def test_half_an_emoji_in_a_controls_name_ends_neither_the_voice_nor_the_subtitles(tmp_path):
+    nr.write_srt(tmp_path / "n.srt", [(0.0, 1.0, "Click Party \ud83c.")])
+    assert cues(tmp_path / "n.srt") == [(0.0, 1.0, "Click Party ?.")]
+
+
+def test_a_tts_command_gets_a_line_with_half_an_emoji_in_it(tmp_path):
+    out, = nr.command("copy {text_file} {out}")(["Click Party \ud83c."], tmp_path)
+    assert out.read_text(encoding="utf-8") == "Click Party ?."
+
+
 @needs_ffmpeg
 def test_any_tts_command_can_speak_the_lines(tmp_path):
     script = tmp_path / "fake_tts.py"

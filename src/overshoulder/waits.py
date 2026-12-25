@@ -32,6 +32,10 @@ class WaitError(ValueError):
     code = "wait_refused"
 
 
+class NotNow(Exception):
+    """From authorize(): no look at the desktop this time, but the wait goes on."""
+
+
 BUSY_S = 0.25  # an app that takes longer to answer is left for the next poll
 
 
@@ -230,23 +234,29 @@ def wait(conditions: list[dict], settings: Settings, timeout_s: float | None = N
     and released while sleeping, so a long wait does not hold up other callers.
     authorize: called before the first look and every later one; returns the settings, hidden programs
     and (optionally) the client's file wait folders that apply now, or raises to end the wait (a removed
-    token, a panic). The timeout stays the one from the settings the wait started with."""
+    token, a panic), or NotNow to skip the look. The timeout stays the one from the settings the wait started
+    with."""
     lock = lock or contextlib.nullcontext()
-    roots = None
-    with lock:
-        if authorize is not None:
-            settings, hidden, *rest = authorize()
-            roots = rest[0] if rest else None
-        waiter = Waiter(conditions, settings, hidden, roots)
+    waiter = fired = None
     limit = settings.max_wait_minutes * 60
     timeout_s = limit if timeout_s is None else min(float(timeout_s), limit)
     t0 = time.monotonic()
     period = settings.poll_interval_ms / 1000
     while True:
-        with lock:
-            if authorize is not None:
-                waiter.refresh(*authorize())
-            fired = waiter.check()
+        try:
+            with lock:
+                if waiter is None:
+                    roots = None
+                    if authorize is not None:
+                        settings, hidden, *rest = authorize()
+                        roots = rest[0] if rest else None
+                    waiter = Waiter(conditions, settings, hidden, roots)
+                    continue
+                if authorize is not None:
+                    waiter.refresh(*authorize())
+                fired = waiter.check()
+        except NotNow:
+            pass
         if fired:
             if settings.beep_on_detect:
                 import winsound

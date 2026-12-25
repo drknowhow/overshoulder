@@ -14,6 +14,7 @@ import json
 import logging
 import secrets
 import threading
+import time
 from pathlib import Path
 from urllib.parse import quote
 
@@ -29,6 +30,7 @@ from overshoulder.driver import input as inp
 from overshoulder.gateway.clients import default_home
 from overshoulder.gateway.core import Gateway
 from overshoulder.gateway.errors import GatewayError, Paused, Unauthorized
+from overshoulder.gateway.lease import BEAT_S
 from overshoulder.narrate import NarrationError
 from overshoulder.scope import ScopeError
 from overshoulder.service import ACTIONS, Service
@@ -440,12 +442,14 @@ class Daemon:
             file {path, event: exists|modified|gone}. For long waits, prefer running
             `overshoulder wait` as a background command if your host supports that."""
             from overshoulder import settings as st
-            from overshoulder.waits import WaitError, wait
+            from overshoulder.waits import NotNow, WaitError, wait
 
             def go(token):
                 client = d.gw.registry.authenticate(token)
+                silent_since = None  # when this wait first saw no working panic key
 
                 def authorize():
+                    nonlocal silent_since
                     # Before every look: a removed token, a panic or a limit the person adds ends or
                     # narrows the wait at once, not when it times out.
                     try:
@@ -454,8 +458,19 @@ class Daemon:
                         raise WaitError(str(e)) from e
                     if d.gw.registry.authenticate(token).name != client.name:
                         raise WaitError("the client's token changed during the wait")
-                    if paused := d.gw.leases.paused_reason(human_ok=True):
-                        raise WaitError(f"agents are paused ({paused}), so the wait stopped")
+                    pauses = d.gw.leases.pauses()
+                    pauses.pop("human", None)
+                    if list(pauses) == ["watchdog"]:
+                        # When the PC wakes from sleep, the watchdog's last sign of life is old and the next one is
+                        # a moment away. Only a silence that lasts ends the wait.
+                        now = time.monotonic()
+                        silent_since = now if silent_since is None else silent_since
+                        if now - silent_since <= BEAT_S:
+                            raise NotNow
+                    else:
+                        silent_since = None
+                    if pauses:
+                        raise WaitError(f"agents are paused ({next(iter(pauses.values()))}), so the wait stopped")
                     return (st.load_or_default(), d.gw.hidden_for(client.name).deny_processes,
                             d.gw.registry.wait_roots_for(d.gw.registry.get(client.name)))
 
@@ -489,7 +504,7 @@ class Daemon:
             if not operator_ok(request):
                 return JSONResponse({"error": "forbidden"}, status_code=403)
             # For the person only: the agent's own status tool doesn't carry these.
-            return JSONResponse({**d.person_status(), "panic_key": d.gw.leases.hotkey,
+            return JSONResponse({**d.person_status(), "version": __version__, "panic_key": d.gw.leases.hotkey,
                                  "agent_box": d.box_watch.status()})
 
         @mcp.custom_route("/operator/{verb}", methods=["POST"])
@@ -602,6 +617,19 @@ def serve(port: int = DEFAULT_PORT, listen_wsl: bool = False) -> None:
     import socket
 
     import uvicorn
+
+    from overshoulder.wslbridge import BOX_HOSTNAME, BOX_LOOPBACK, WslBridge
+    hosts, socks = ["127.0.0.1", BOX_LOOPBACK], []
+    try:  # first, and kept from here on: a second gateway must end before it asks the person anything
+        for h in hosts:
+            socks.append(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+            socks[-1].setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            socks[-1].bind((h, port))
+    except OSError as e:
+        for s in socks:
+            s.close()
+        raise SystemExit(f"Overshoulder can't start: port {port} is taken ({e.strerror}), probably by an Overshoulder "
+                         "that still runs. End that one first") from e
     quiet_status_polls()  # on the logger, which uvicorn's own logging setup leaves in place
     daemon = Daemon(port=port)
     daemon.gw.leases.need_watchdog()
@@ -610,8 +638,6 @@ def serve(port: int = DEFAULT_PORT, listen_wsl: bool = False) -> None:
     mcp = daemon.build()
     from overshoulder.catalog import start_weekly_check
     start_weekly_check(daemon.svc.catalog, daemon.gw.settings_source)  # does nothing while the setting is off
-    from overshoulder.wslbridge import BOX_HOSTNAME, BOX_LOOPBACK, WslBridge
-    hosts = ["127.0.0.1", BOX_LOOPBACK]
     security = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
         allowed_hosts=[f"{h}:{port}" for h in (*hosts, "localhost", BOX_HOSTNAME)], allowed_origins=[])
@@ -621,11 +647,5 @@ def serve(port: int = DEFAULT_PORT, listen_wsl: bool = False) -> None:
     guard = daemon.gw.config_guard
     WslBridge(port, lambda: listen_wsl or bool(guard.accepted("settings").get("listen_wsl")), wsl_host_address,
               allowed_hosts=security.allowed_hosts, record=daemon.gw.log.write).start(daemon._stop)
-    socks = []
-    for h in hosts:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        s.bind((h, port))
-        socks.append(s)
     server = uvicorn.Server(uvicorn.Config(app, log_level=mcp.settings.log_level.lower()))
     asyncio.run(server.serve(sockets=socks))

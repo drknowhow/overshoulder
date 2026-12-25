@@ -38,8 +38,9 @@ KEY_TAKEN = "another program holds the panic key {}"
 # panic key by itself.
 FOR_AGENTS = "; only the person can fix this; tell them"
 START_WATCHDOG = ". `overshoulder watchdog` starts it; `overshoulder autostart install` restarts both programs"
-FREE_KEY = (". The watchdog takes it once it is free, or another one given with --hotkey (`overshoulder watchdog`, "
-            "`overshoulder autostart install`)")
+FREE_KEY = (". It may be an Overshoulder watchdog from before an update: end that one, or run `overshoulder autostart "
+            "install` if it starts at login. Otherwise the watchdog takes the key once it is free, or another one "
+            "given with --hotkey (`overshoulder watchdog`, `overshoulder autostart install`)")
 REVOKED_MEMORY = 1000
 
 

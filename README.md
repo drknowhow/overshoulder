@@ -52,6 +52,11 @@ python -m venv .venv
 
 Run Overshoulder from a normal user session. It refuses to start elevated.
 
+To update, run `pip install -U overshoulder` with the same `pip`, then `overshoulder autostart install` if both
+programs start at login, or stop and start both if you run them in terminals. Until then the old version runs on.
+Restart both: a new gateway keeps agents stopped until the watchdog is new too, but an old gateway lets them go on
+beside a new watchdog, without the fixes. `overshoulder status` says when the gateway that runs is another version.
+
 ## Quick start
 
 Start the gateway and the watchdog, each in its own terminal. Agents can act only while both run:
@@ -256,7 +261,9 @@ refusal is logged.
   them during such an action stops it. If Overshoulder can't watch for your input, it doesn't use
   your mouse or keyboard at all. **Ctrl+Alt+P** revokes the lease and pauses until you run
   `overshoulder resume` and then answer Yes in the box on screen, so a program that can read the
-  operator key can't lift a panic by itself. Restarting Overshoulder doesn't lift it either.
+  operator key can't lift a panic by itself. Restarting Overshoulder doesn't lift it either. A panic from
+  version 0.1.0 is kept when you update with `overshoulder autostart install`, but not when you stop and
+  start the programs yourself; then press the panic key again.
   The watchdog is a separate process, so agents can't stop it. If it ends, hangs or can't get its key,
   the gateway stops every agent within five seconds until the key works again; `overshoulder status`
   and the settings page say why. It also outlines the active scope and
@@ -264,13 +271,14 @@ refusal is logged.
 - **Settings that give agents more.** The gateway keeps the settings, phone and client files as you
   last accepted them, in memory and in `accepted-config.json`. A change that gives agents more (a new
   client or token, a looser grant or limit, a higher input mode, a new phone channel or destination,
-  vision switched on) pauses every agent and asks you in a box on screen, whether it came from the
-  settings page, `overshoulder client add` or another program. No puts the old file back. If the box
-  closes unanswered, nothing changes and agents stay paused; it asks again until you answer.
+  vision switched on) and comes from outside the settings page, such as from `overshoulder client add` or
+  another program, pauses every agent and asks you in a box on screen. No puts the old file back. If the box
+  closes unanswered, nothing changes and agents stay paused; it asks again until you answer. The settings
+  page asks in the same box before it saves, while agents go on working; without your Yes it saves nothing.
   A change that only takes something away is kept without asking. The gateway compares the files with
   the saved copy when it starts, so a change made while it was stopped is asked about too.
-- **The first start without a saved copy** (after updating to this version, or if the copy was
-  removed) compares the files with the defaults and asks once about everything past them, such as
+- **A start without a saved copy** (the very first one, or if the copy was removed or damaged; updating
+  from 0.1.0 keeps it) compares the files with the defaults and asks about everything past them, such as
   every client. No sets those files aside as `<name>.refused` instead of deleting them.
 - **Logs.** Every action goes to a JSONL file in `%LOCALAPPDATA%\Overshoulder\logs`. Typed text is
   recorded only as its length, unless the agent took the scope with `log_text=true` (needed for

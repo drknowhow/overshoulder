@@ -307,6 +307,21 @@ def test_a_title_that_is_not_ascii_is_sent_as_an_encoded_word(ntfy):
     assert title.startswith("=?UTF-8?B?") and "Envoyé" in base64.b64decode(title[10:-2]).decode()
 
 
+@pytest.mark.parametrize("where", ["title", "reason", "process"])
+def test_a_question_with_half_an_emoji_in_it_reaches_the_phone(ntfy, monkeypatch, where):
+    """Apps cut names in the middle of one. Unsent, the question would get no answer, which is No."""
+    from overshoulder.driver import windows as w
+    half = "Party \ud83c"
+    monkeypatch.setattr(w, "title", lambda h: half if where == "title" else "Mail")
+    s = ntfy_settings(ntfy.base, share_title=True)
+    q = phone.make_question({**REQUEST, **({where: half} if where != "title" else {})}, s, 10)
+    t, out, stop = ask_async(phone.Ntfy(s), q)
+    question = ntfy.wait_question(s.ntfy_topic)
+    stop.set()
+    t.join(5)
+    assert "Party ?" in question["message"]
+
+
 def test_an_unreachable_ntfy_server_is_an_error_not_an_answer():
     s = ntfy_settings("http://127.0.0.1:9")
     ch = phone.Ntfy(s)

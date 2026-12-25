@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import sys
 import time
+import urllib.error
 import urllib.request
 
 from overshoulder.gateway.clients import ClientRegistry, default_home
@@ -21,6 +23,27 @@ def _operator(verb: str, port: int, body: dict | None = None, method: str = "POS
                                           "content-type": "application/json"})
     with no_proxy.open(req, timeout=timeout) as r:
         return json.loads(r.read())
+
+
+def _ask_gateway(verb: str, port: int, *args, timeout: float = 10, **kwargs) -> dict:
+    """_operator for a command: without a good answer the command ends with exit code 1 and says what to do. Errors
+    that are not about the gateway's answer, such as an unreadable key file, stay as they are."""
+    try:
+        out = _operator(verb, port, *args, timeout=timeout, **kwargs)
+        if isinstance(out, dict):
+            return out
+        why = f"what answers on port {port} is not an Overshoulder gateway"
+    except urllib.error.HTTPError as e:
+        why = (f"the gateway on port {port} belongs to another Windows user, or its data folder is not {default_home()}"
+               if e.code == 403 else f"the gateway on port {port} answered with HTTP {e.code}")
+    except TimeoutError:
+        why = f"the gateway on port {port} did not answer within {timeout:.0f} seconds"
+    except (urllib.error.URLError, ConnectionError):
+        why = (f"no gateway answers on port {port}. Start it with `overshoulder serve` or `overshoulder autostart "
+               f"install`; one that starts at login writes what is wrong to {default_home() / 'logs' / 'serve.log'}")
+    except (http.client.HTTPException, json.JSONDecodeError, UnicodeDecodeError):
+        why = f"what answers on port {port} is not an Overshoulder gateway, or it was just stopped"
+    raise SystemExit(why)
 
 
 def _wait(a) -> int:
@@ -584,7 +607,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if a.cmd == "settings":
         import os
-        url = _operator("settings_link", a.port)["url"]
+        url = _ask_gateway("settings_link", a.port)["url"]
         os.startfile(url)
         print("opened the settings page in your browser")
         return 0
@@ -634,11 +657,16 @@ def main(argv: list[str] | None = None) -> int:
         print(default_home())
         return 0
     if a.cmd == "status":
-        print(json.dumps(_operator("status", a.port, method="GET"), indent=2))
+        from overshoulder import __version__
+        from overshoulder.watchdog import other_version
+        out = _ask_gateway("status", a.port, method="GET")
+        print(json.dumps(out, indent=2))
+        if out.get("version") != __version__:
+            print(other_version(out.get("version")), file=sys.stderr)
     elif a.cmd in ("panic", "pause"):
-        print(json.dumps(_operator(a.cmd, a.port, {"reason": a.reason}), indent=2))
+        print(json.dumps(_ask_gateway(a.cmd, a.port, {"reason": a.reason}), indent=2))
     elif a.cmd == "resume":
-        out = _operator("resume", a.port, timeout=660)  # the person may take a while to answer
+        out = _ask_gateway("resume", a.port, timeout=660)  # the person may take a while to answer
         print(json.dumps(out, indent=2))
         if not out.get("ok"):
             print(f"still paused: {out['status']['paused']}", file=sys.stderr)
@@ -648,7 +676,7 @@ def main(argv: list[str] | None = None) -> int:
                       "screen", file=sys.stderr)
             return 1
     else:
-        print(json.dumps(_operator(a.cmd, a.port), indent=2))
+        print(json.dumps(_ask_gateway(a.cmd, a.port), indent=2))
     return 0
 
 

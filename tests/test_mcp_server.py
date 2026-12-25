@@ -33,7 +33,8 @@ def daemon(tmp_path, monkeypatch):
     d = Daemon(Service(gateway_for_tests(tmp_path), shots_dir=tmp_path / "shots"))
     port = _free_port()
     app = d.build().streamable_http_app(host="127.0.0.1")
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning",
+                                           timeout_graceful_shutdown=1))  # a client may still be connected
     t = threading.Thread(target=server.run, daemon=True)
     t.start()
     for _ in range(100):
@@ -220,6 +221,33 @@ def test_answered_status_polls_stay_out_of_the_access_log(tmp_path, monkeypatch)
             access.removeFilter(f)
         server.should_exit = True
         t.join(timeout=10)
+
+
+def test_a_gateway_takes_its_port_before_anything_else_starts(tmp_path, monkeypatch):
+    """One that finds it taken must not have asked the person about changed settings by then."""
+    from overshoulder import cli, server
+
+    class Started(Exception):
+        pass
+
+    def start(port):
+        for address in ("127.0.0.1", "127.0.0.2"):
+            for option in (socket.SO_EXCLUSIVEADDRUSE, socket.SO_REUSEADDR):
+                with socket.socket() as other, pytest.raises(OSError):
+                    other.setsockopt(socket.SOL_SOCKET, option, 1)
+                    other.bind((address, port))
+        raise Started
+
+    monkeypatch.setattr(server, "Daemon", start)
+    with pytest.raises(Started):
+        server.serve(_free_port())
+    with socket.socket() as other:
+        other.bind(("127.0.0.1", 0))
+        other.listen()
+        port = other.getsockname()[1]
+        with pytest.raises(SystemExit) as ended:
+            cli.main(["--port", str(port), "serve"])
+    assert f"port {port}" in ended.value.code and "still runs" in ended.value.code
 
 
 def test_foreign_host_header_is_rejected(daemon):

@@ -123,6 +123,20 @@ def test_a_limit_saved_in_the_same_tick_of_the_clock_applies_too(tmp_path):
     assert refused(g, token, lease["lease_id"], "type", params={"text": "x"}).set_by == "person"
 
 
+def test_a_token_renewed_in_the_same_tick_of_the_clock_replaces_the_old_one(tmp_path):
+    """The file is as long as before: only its number on the disk differs."""
+    gateway = ClientRegistry(tmp_path / "clients.json")
+    old = ClientRegistry(gateway.path).add("a")
+    assert gateway.authenticate(old).name == "a"
+    last = gateway.path.stat()
+    new = ClientRegistry(gateway.path).add("a")
+    os.utime(gateway.path, ns=(last.st_atime_ns, last.st_mtime_ns))
+    assert gateway.path.stat().st_size == last.st_size
+    with pytest.raises(E.Unauthorized):
+        gateway.authenticate(old)
+    assert gateway.authenticate(new).name == "a"
+
+
 def test_rotating_a_token_keeps_the_clients_limits(tmp_path):
     reg = ClientRegistry(tmp_path / "clients.json")
     reg.add("a", window="allow", limits={"no_typing": True, "deny_processes": ["chrome"]})

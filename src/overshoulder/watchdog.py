@@ -30,7 +30,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 
-from overshoulder import brand  # noqa: E402
+from overshoulder import __version__, brand  # noqa: E402
 from overshoulder.gateway.lease import HUMAN_PAUSE as HUMAN_REASON  # noqa: E402
 
 # -- decisions (pure, unit-tested) ---------------------------------------------------------------
@@ -98,10 +98,21 @@ def pointer_target(status: dict | None, now: float) -> tuple[int, int] | None:
 no_proxy = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+OLD_GATEWAY_BEAT_S = 10.0  # between the signs of life to a gateway too old to take one: it logs each it refuses
+
+
+def other_version(version: str | None) -> str:
+    """What the person is told when the gateway that runs is not of this version. 0.1.0 names none."""
+    return (f"the gateway that runs is {f'version {version}' if version else 'an older version'}, and this is "
+            f"{__version__}. `overshoulder autostart install` restarts both programs; if you started them yourself, "
+            "stop and start `overshoulder serve` and `overshoulder watchdog`")
+
+
 class Operator:
     def __init__(self, port: int, key: str):
         self.base = f"http://127.0.0.1:{port}/operator"
         self.key = key
+        self._beat_at = 0.0  # when a gateway too old to take a sign of life is sent the next one; 0: none runs
 
     def _req(self, path: str, body: dict | None = None, method: str = "POST") -> dict | None:
         data = json.dumps(body or {}).encode() if method == "POST" else None
@@ -116,9 +127,21 @@ class Operator:
         return out if isinstance(out, dict) else None  # another program answers on the gateway's port
 
     def beat(self, state: dict) -> dict | None:
-        """Send the sign of life; returns the gateway's status. One older than this watchdog knows only status."""
-        return (self._req("beat", {**state, "pid": os.getpid()}) or {}).get("status") or self._req("status",
-                                                                                                    method="GET")
+        """Send the sign of life; returns the gateway's status. One from before the sign of life knows only status,
+        without a version in it. A newer one that starts in its place shows by its version and gets the next beat."""
+        now = time.monotonic()
+        if now >= self._beat_at:
+            if status := (self._req("beat", {**state, "pid": os.getpid()}) or {}).get("status"):
+                self._beat_at = 0.0
+                return status
+        status = self._req("status", method="GET")
+        if status and "version" in status:
+            self._beat_at = 0.0
+        elif status and now >= self._beat_at:
+            if not self._beat_at:
+                print(f"watchdog: {other_version(None)}", flush=True)
+            self._beat_at = now + OLD_GATEWAY_BEAT_S
+        return status
 
     def panic(self, reason: str) -> dict | None:
         return self._req("panic", {"reason": reason})

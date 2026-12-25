@@ -50,6 +50,7 @@ from overshoulder.gateway.limits import PROCESS_NAMES, LeaseLimits, Limits, Narr
 from overshoulder.gateway.log import ActionLog
 from overshoulder.profiles import ProfileStore
 
+PANIC_FILE = "panic.json"  # beside the client file; Gateway.write_panic and _kept_panic know what is in it
 KEYBOARD_ACTIONS = frozenset({"type", "hotkey"})
 # How long an approval stays good once given; a step that runs later asks again.
 APPROVAL_TTL_S = 30.0
@@ -505,7 +506,7 @@ class Gateway:
         # Keeps the config the person accepted and asks about changes that widen it (gateway.guard).
         self.config_guard = config_guard
         # A panic is kept here until the person lifts it, so that restarting the gateway does not.
-        self._panic_file = self.registry.path.parent / "panic.json"
+        self._panic_file = self.registry.path.parent / PANIC_FILE
         self._panic_lock = threading.Lock()
         if (reason := self._kept_panic()) is not None:
             self.leases.panic(reason)
@@ -652,13 +653,18 @@ class Gateway:
         except (OSError, ValueError, KeyError, TypeError):
             return "panic before the gateway last stopped"
 
+    @staticmethod
+    def write_panic(path: Path, reason: str) -> None:
+        """Record a panic for the gateway that starts next, as _kept_panic reads it."""
+        path.write_text(json.dumps({"reason": reason, "at": time.time()}), encoding="utf-8")
+
     def _keep_panic(self, reason: str | None) -> None:
         """Keep the panic on disk; None removes it."""
         try:
             if reason is None:
                 self._panic_file.unlink(missing_ok=True)
             else:
-                self._panic_file.write_text(json.dumps({"reason": reason, "at": time.time()}), encoding="utf-8")
+                self.write_panic(self._panic_file, reason)
         except OSError as e:  # it holds all the same, until the gateway stops
             self.log.note("panic_file_error", error=str(e))
 

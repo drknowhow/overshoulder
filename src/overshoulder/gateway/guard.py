@@ -13,7 +13,7 @@ the files with it before each use.
 
 The accepted versions are also saved to a file (`saved`), and a gateway that starts compares the files
 with that copy, so stopping the gateway, changing the files and starting it again is asked about too. With
-no saved copy (the first start of this version, or the copy was removed) the defaults count as accepted:
+no readable saved copy (removed or damaged; an update leaves it as it is) the defaults count as accepted:
 the person is asked about everything wider than them, and a No sets the files aside as `<name>.refused`.
 
 A program that runs as the person can still rewrite the saved copy along with the files, or Overshoulder
@@ -281,8 +281,9 @@ class ConfigGuard:
                     self._unsaved = False
                     self._save()
                 return []
-            first = ["no saved copy of the settings you last accepted was found (first start of this version, or it"
-                     " was removed), so they are compared with the defaults"] if self._unsaved else []
+            first = ["no saved copy of the settings you last accepted was found (this is the very first start, or it"
+                     " was removed or damaged; an update does not remove it), so they are compared with the defaults"
+                     ] if self._unsaved else []
             self._pause(CONFIG_PAUSE)
             self._asking = threading.Thread(target=self._decide, args=(changed, first), daemon=True,
                                             name="overshoulder-config-question")

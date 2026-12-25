@@ -192,6 +192,23 @@ def test_a_long_list_in_one_change_is_cut_in_the_box_and_whole_in_the_log(tmp_pa
     assert line.endswith("characters)") and all(n in why[0] for n in names)
 
 
+def test_a_long_name_does_not_push_the_next_one_out_of_the_question(tmp_path):
+    names = ["a" * 700 + ".exe", "bank.exe"]
+    lines, _ = _asked_and_logged(tmp_path, [_client("a", limits={"deny_processes": names})], [_client("a")])
+    line, = [x for x in lines if "may now reach" in x]
+    assert "aaa" in line and line.endswith("bank.exe")
+
+
+def test_a_long_word_for_the_old_input_mode_does_not_hide_the_new_one(tmp_path):
+    ev = Events()
+    g = ev.guard(tmp_path, settings={"input_mode": "m" * 700})
+    (tmp_path / "settings.json").write_text('{"input_mode": "full"}', encoding="utf-8")
+    g.check()
+    g.wait(5)
+    line, = [x for x in approvals._summary(ev.asked[0]).split("\n") if "input mode" in x]
+    assert "mmm" in line and line.endswith("-> full")
+
+
 def test_no_other_entry_hides_a_program_that_every_client_is_denied(tmp_path):
     from overshoulder.gateway.limits import BUILTIN_DENY
     junk = ["a-harmless-program-" + "x" * 60 + ".exe", "0.exe"]  # not on that list, so allowing them does nothing
@@ -366,7 +383,7 @@ def test_with_no_saved_copy_everything_past_the_defaults_is_asked_and_a_no_sets_
     g = saved_guard(tmp_path, ev, clients={"clients": [_client("a")]}, settings={"input_mode": "full"})
     reasons = g.check()
     g.wait(5)
-    assert "no saved copy" in reasons[0]
+    assert "removed or damaged; an update does not remove it" in reasons[0]  # so nobody takes it for the update
     assert any("'a'" in r for r in reasons) and any("input mode" in r for r in reasons)
     assert not (tmp_path / "clients.json").exists() and (tmp_path / "clients.json.refused").exists()
     assert ev.resumed == [CONFIG_PAUSE]
@@ -511,15 +528,19 @@ def test_a_failed_save_undoes_neither_a_narrowing_nor_the_settings_page(tmp_path
 @pytest.mark.parametrize("answer", [True, False])
 def test_a_log_that_cannot_be_written_keeps_nobody_stopped(daemon, monkeypatch, answer):  # noqa: F811
     d, _, _ = daemon
-    asked = []
+    asked, write, disk = [], d.gw.log.write, {"full": False}
+
+    def write_or_fail(*a, **k):
+        if disk["full"]:
+            raise OSError(28, "No space left on device")
+        return write(*a, **k)
+
+    monkeypatch.setattr(d.gw.log, "write", write_or_fail)  # first, so that the guard can't keep the real one
     g = d.start_config_guard(ask=lambda req: asked.append(req) or (True if len(asked) == 1 else answer), poll_s=60)
     g.wait(5)
-
-    def full(*a, **k):
-        raise OSError(28, "No space left on device")
+    disk["full"] = True
 
     try:
-        monkeypatch.setattr(d.gw.log, "write", full)
         g.files["settings"].write_text('{"input_mode": "full"}', encoding="utf-8")
         assert g.check() and d.gw.status()["paused"]
         g.wait(5)

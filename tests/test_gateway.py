@@ -785,7 +785,7 @@ class BoundScope(FakeScope):
 def _borrow_gateway(tmp_path, idles):
     """A borrow-mode gateway whose person goes idle along `idles` (one value per check, last one repeats)."""
     from overshoulder import settings as st
-    seen = {"forward": [], "restored": [], "saved": 0}
+    seen = {"forward": [], "restored": [], "held": [], "saved": 0}
     left = list(idles)
 
     def desk_state():
@@ -794,7 +794,8 @@ def _borrow_gateway(tmp_path, idles):
 
     checks = ok_checks(person_idle_s=lambda: left.pop(0) if len(left) > 1 else left[0],
                        bring_forward=lambda h: seen["forward"].append(h) or True, desk_state=desk_state,
-                       restore_desk=lambda s: seen["restored"].append(s) or {"cursor": True, "foreground": True})
+                       restore_desk=lambda s: seen["restored"].append(s) or {"cursor": True, "foreground": True},
+                       hold_front=lambda scope, *windows: seen["held"].append(windows))
     scope = BoundScope()
     g = gateway_for_tests(tmp_path, checks=checks, scope_factory=lambda s: scope,
                           settings_source=lambda: st.Settings(input_mode="borrow", borrow_idle_s=5))
@@ -804,10 +805,12 @@ def _borrow_gateway(tmp_path, idles):
 
 def test_borrow_waits_for_idle_then_puts_the_cursor_and_foreground_back(tmp_path):
     g, token, lease_id, seen = _borrow_gateway(tmp_path, [1.0, 2.5, 4.0, 6.0])
+    g.checks.foreground = lambda: seen["forward"][-1] if seen["forward"] else PERSON_WINDOW
     out = g.run(token, lease_id, "click", lambda t, p: real(p), target=Target("point", x=5, y=5))
     assert out["ok"]
     assert seen["forward"] == [0x10]  # the scope's window came forward for the click
     assert seen["restored"] == [((7, 8), PERSON_WINDOW)]  # and the person's cursor and window went back
+    assert seen["held"] == [(0x10, PERSON_WINDOW)]  # and it stays there if the scope's window comes again
 
 
 def test_borrow_reports_what_it_did(tmp_path):
