@@ -244,7 +244,8 @@ def app(tmp_path, monkeypatch):
     monkeypatch.setattr(service.uia, "ref_of", lambda cache, c, hwnd: c.name or f"e{c.key[0]}")
     monkeypatch.setattr(service, "_roots", lambda scope: list(app.titles))
     monkeypatch.setattr(service.w, "title", lambda h: app.titles.get(h, ""))
-    for name, value in (("EVERY_S", 0.01), ("CALM_S", 0.01), ("SETTLE_S", 0.3), ("WAIT_S", 0.3), ("SLOW_S", 5.0)):
+    for name, value in (("EVERY_S", 0.01), ("CALM_S", 0.01), ("LATE_S", 0.1), ("SETTLE_S", 0.3), ("WAIT_S", 0.3),
+                        ("SLOW_S", 5.0)):
         monkeypatch.setattr(live, name, value)
     app.settings, app.scope = st.Settings(input_mode="full"), Scope()
     checks = ok_checks(answers=lambda h: True, unreadable=lambda h: False)
@@ -505,6 +506,15 @@ def test_it_waits_until_the_window_has_settled(app):
         threading.Timer(0.02 * n, lambda n=n: app.show(control(n, f"Row {n}", "Text"))).start()
     live.CALM_S = 0.05
     assert len(app.do("watch", 5)["changes"]["appeared"]) == 5
+
+
+def test_a_control_that_is_listed_after_it_is_drawn_is_told_with_its_picture(app):
+    app.look()
+    live.LATE_S = live.SETTLE_S = 5.0
+    app.picture.paste("black", (20, 20, 60, 40))
+    threading.Timer(0.2, lambda: app.show(control(3, "Finish"))).start()
+    out = app.do("watch", 5)
+    assert names(out) == ["Finish"] and "areas" in out["changes"] and out["after_s"] < 3
 
 
 def test_what_only_the_picture_shows_can_be_left_out(app):
