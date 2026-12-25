@@ -71,7 +71,9 @@ class FakeBorrow:
 def env(monkeypatch):
     calls = Calls()
     p = {"abort": lambda: None, "borrow": lambda: FakeBorrow(calls),
-         "background_target": calls.hook("background_target"), "scope_focus": {"hwnd": 0x20, "type": "Document"}}
+         "background_target": calls.hook("background_target"), "scope_focus": {"hwnd": 0x20, "type": "Document"},
+         "tried": True}
+    monkeypatch.setattr(A.uia, "_focus_quietly", lambda el: False)
     monkeypatch.setattr(A.w, "app_window_at", lambda main, x, y: main)
     monkeypatch.setattr(A.w, "is_shown", lambda h: True)
     monkeypatch.setattr(A.w, "closed_to_input", lambda h: 0)
@@ -540,12 +542,13 @@ def test_a_control_that_is_a_window_is_known(monkeypatch, own, is_one):
     assert A.uia.control_window(Field()) == A.uia.control_window(None) == 0
 
 
-@pytest.mark.parametrize("own, focusable, inside, ways", [
-    (0x40, True, True, ["inside"]), (0x40, True, False, ["inside", "in front"]),
-    (0x40, True, bg.BackgroundUnsupported("no"), ["inside", "in front"]),
-    (0x40, False, True, ["in front"]), (0, True, True, ["in front"])])
-def test_the_focus_moves_inside_the_app_where_it_can(monkeypatch, own, focusable, inside, ways):
-    """The other way brings the app in front. It is for what is no window, takes no focus or can't be reached."""
+@pytest.mark.parametrize("own, focusable, inside, quietly, ways", [
+    (0x40, True, True, True, ["inside"]), (0x40, True, False, True, ["inside", "quietly"]),
+    (0x40, True, bg.BackgroundUnsupported("no"), True, ["inside", "quietly"]),
+    (0x40, False, True, True, ["quietly"]), (0, True, True, True, ["quietly"]),
+    (0, True, True, False, ["quietly", "in front"])])
+def test_the_focus_moves_inside_the_app_where_it_can(monkeypatch, own, focusable, inside, quietly, ways):
+    """The last way brings the app in front. It is for what offers no other."""
     el, went = NativeEl(own), []
     el.info.element = type("E", (), {"CurrentIsKeyboardFocusable": focusable})
 
@@ -556,6 +559,7 @@ def test_the_focus_moves_inside_the_app_where_it_can(monkeypatch, own, focusable
         return inside
 
     monkeypatch.setattr(A.uia, "control_window", lambda e: own)
+    monkeypatch.setattr(A.uia, "_focus_quietly", lambda e: went.append("quietly") or quietly)
     monkeypatch.setattr(A.uia, "focus", lambda e: went.append("in front"))
     monkeypatch.setattr(A.bg, "give_focus", give)
     A.uia.give_focus(el)
@@ -711,20 +715,66 @@ def test_a_focus_steal_is_restored_and_reported_but_not_refused(env, monkeypatch
     assert calls.count("uia_invoke") == 2
 
 
-def test_background_chromium_typing_is_not_trusted_to_posted_messages(env, monkeypatch):
+@pytest.mark.parametrize("step, direct, real", [
+    (lambda ladder: ladder.type_text(None, "abc"), "posted_chars", "real_typing"),
+    (lambda ladder: ladder.hotkey("ctrl+b"), "posted_keys", "real_keys")])
+def test_an_app_that_drops_keys_gets_them_with_a_focus_of_its_own(env, monkeypatch, step, direct, real):
     calls, p = env
-    monkeypatch.setattr(A.bg, "is_chromium", lambda h: True)
-    monkeypatch.setattr(A.Ladder, "_scope_in_front", lambda self: False)
-    monkeypatch.setattr(A.bg, "post_text", calls.hook("posted_chars"))
-    with pytest.raises(A.NeedsRealInput):
-        A.Ladder(FakeScope(), p, "background").type_text(None, "abc")
-    assert "posted_chars" not in calls
-    out = A.Ladder(FakeScope(), p, "auto").type_text(None, "abc").to_dict()
-    assert out["method"] == "real_typing"
-    monkeypatch.setattr(A.Ladder, "_scope_in_front", lambda self: True)
+    in_front, takes_it, holds = False, [True, True], []
+    p["holds_focus"] = holds.append
+    monkeypatch.setattr(A.bg, "drops_keys", lambda h: True)
+    monkeypatch.setattr(A.bg, "own_focus",
+                        lambda h: calls.append("own_focus") or takes_it[calls.count("own_focus") - 1])
+    monkeypatch.setattr(A.Ladder, "_scope_in_front", lambda self: in_front)
     monkeypatch.setattr(A.Ladder, "_read", staticmethod(lambda el, h: None))
-    out = A.Ladder(FakeScope(), p, "background").type_text(None, "abc").to_dict()
-    assert out["method"] == "posted_chars"  # in front, posted characters are fine
+    for name in ("post_text", "post_hotkey"):
+        monkeypatch.setattr(A.bg, name, calls.hook("sent"))
+
+    def act(method):
+        del calls[:]
+        return step(A.Ladder(FakeScope(), p, method)).to_dict()["method"]
+
+    # The second time is right before they go: the guard may have brought the person's window back in between.
+    assert act("background") == direct and calls[-3:] == ["own_focus", "own_focus", "sent"] and holds == [0x20]
+    for answers in ([False], [True, False]):
+        takes_it = answers
+        with pytest.raises(A.NeedsRealInput, match="this app drops keys|did not stay active"):
+            act("background")
+        assert "sent" not in calls
+        assert act("auto") == real and "sent" not in calls
+    in_front = True
+    assert act("background") == direct and "own_focus" not in calls
+
+
+@pytest.mark.parametrize("step, direct, real", [
+    (lambda ladder: ladder.press(None, POINT), "posted_click", "real_click"),
+    (lambda ladder: ladder.drag(POINT, POINT), "posted_drag", "real_drag"),
+    (lambda ladder: ladder.type_text(None, "abc"), "posted_chars", "real_typing"),
+    (lambda ladder: ladder.hotkey("ctrl+b"), "posted_keys", "real_keys")])
+def test_an_agent_that_chooses_the_persons_input_gets_the_direct_way_first(env, monkeypatch, step, direct, real):
+    calls, p = env
+    for name in ("post_click", "post_drag", "post_text", "post_hotkey"):
+        monkeypatch.setattr(A.bg, name, calls.hook(name))
+    for name in ("click", "drag", "hotkey", "type_text"):
+        monkeypatch.setattr(A.inp, name, calls.hook("real"))
+    monkeypatch.setattr(A.Ladder, "_read", staticmethod(lambda el, h: None))
+    p["tried"] = False
+    out = step(A.Ladder(FakeScope(), p, "input")).to_dict()
+    assert out["method"] == direct and "borrow" not in calls and "look" in out["input"]
+    p["tried"] = True
+    out = step(A.Ladder(FakeScope(), p, "input")).to_dict()
+    assert out["method"] == real and "input" not in out
+
+
+def test_the_persons_input_goes_on_at_once_where_there_is_no_direct_way(env, monkeypatch):
+    calls, p = env
+    p["tried"] = False
+
+    def no(*a):
+        raise bg.BackgroundUnsupported("no posted mouse here")
+    monkeypatch.setattr(A.bg, "post_click", no)
+    out = A.Ladder(FakeScope(), p, "input").press(None, POINT).to_dict()
+    assert out["method"] == "real_click" and "input" not in out
 
 
 def test_real_typing_opens_the_borrow_before_focusing_anything(env, monkeypatch):

@@ -271,15 +271,6 @@ class WpfApp(NetApp):
     SOURCE = "wpfapp.cs"
     USES = (r"WPF\PresentationFramework.dll", r"WPF\PresentationCore.dll", r"WPF\WindowsBase.dll", "System.Xaml.dll")
 
-    def focus(self, name: str) -> None:
-        """Have it give a control the focus itself, which leaves its window behind the person's."""
-        order, before = f"focus {name}", self.said.count(f"focus {name}")
-        self.order(order)
-        end = time.monotonic() + 5
-        while self.said.count(order) == before:
-            assert time.monotonic() < end, f"no answer to {order!r}"
-            time.sleep(0.01)
-
 
 class Hands:
     """The person at the keyboard and mouse: a process of its own (hands.py), so nothing it does looks like ours."""

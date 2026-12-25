@@ -38,7 +38,7 @@ No physical input was recorded during the runs, so a person at the desk did not 
 | Character Map | press Select | UIA Invoke, `BM_CLICK` | yes |
 | Character Map | click a grid cell | posted click to `CharGridWClass` | yes |
 | VS Code (Electron/Chromium) | type text | `WM_CHAR` posted to the render widget | no on its own |
-| VS Code | type text | UIA `SetFocus` on the editor element, then `WM_CHAR` to the render widget | only while VS Code had never been active; see Corrections |
+| VS Code | type text | UIA `SetFocus` on the editor element, then `WM_CHAR` to the render widget | only while VS Code had never been active; since 0.2 always, see Corrections |
 | VS Code | set editor text | UIA ValuePattern | no |
 | VS Code | click activity-bar tab | posted click to the window | yes on the **second** click; the first after inactivity was swallowed |
 | VS Code | select activity-bar tab | UIA SelectionItem | yes |
@@ -55,7 +55,7 @@ So the driver needs a ladder per action, checked live rather than chosen from a 
 2. **Set a field's whole value:** UIA ValuePattern, then `WM_SETTEXT` for Win32 edits.
 3. **Type at the caret:** `WM_CHAR` posted to the target thread's focus window; `EM_REPLACESEL`
    for edit controls. Verify by read-back; real input only if both fail. Chromium/Electron windows
-   that are not in front skip straight to real input (see Corrections).
+   are made the active window of their own app first (since 0.2, see Corrections).
 4. **Press a control:** UIA Invoke / Toggle / SelectionItem, or `BM_CLICK` for Win32 buttons.
 5. **Click a point:** posted mouse messages to the deepest child window under the point (Win32 and
    Chromium; verify; since 0.1.1 never a second time, see Corrections). Not for UWP
@@ -132,6 +132,27 @@ further keys went nowhere, so it is now tried again. After that, 120 jumps while
 apart cost 3 keys, each pressed within a thousandth of a second of a jump. Such a key is on its way already,
 and no hook can hold it. The other keys waited 68 ms at most.
 
+**An app behind the person's window can have a focus of its own (0.2, 2026-12-25).** The correction about VS Code above
+drew the wrong conclusion. Browsers and WPF drop posted letters because no window of theirs is active, and
+that is a matter of the app's own input queue, not of the foreground. After `AttachThreadInput` to the app's
+thread, `SetActiveWindow` on its window makes it active there, while the person's window stays in front and
+keeps their keys. The state outlasts the detaching. It ends when another window of that queue is made active,
+for which the driver uses a hidden one that it destroys right after. A line break has to go as the Enter key, and letters
+are lost while the thread's key state says that Ctrl is down, so the driver takes the person's keys out of it.
+
+What brought apps in front was mostly UI Automation itself: its client gives a control the focus before Invoke, SetValue or
+Select. The Windows 8 client (`CUIAutomation8`, `IUIAutomation2`) can be told not to (`AutoSetFocus`). For the focus
+alone, `Select` with `SELFLAG_TAKEFOCUS` of the LegacyIAccessible pattern moves it without that, in WPF only once the
+window is active.
+
+Measured on GitHub's Windows runner through the tool itself, with `method="background"`: 17 steps each in Edge, Chrome and
+a WebView2 window, seven each in VS Code and a WPF window. They were text in fields, several lines, shortcuts, a list that
+closes when its page isn't active, clicks by ref and at a point, and four with the window fully covered. A simulated person
+typed 152 letters in each step, or held Ctrl or Shift. Every letter of both arrived, and a loop that asked for the
+foreground window all the time saw only the person's. With nobody at the PC, Windows does let the app come in
+front as it is made active; the guard puts the person's window back, and the driver makes the app active again right before
+the keys go out. Windows Settings (XAML) took no posted letters even in front; Invoke, Select and SetValue work there and
+no longer bring it in front. `tests/test_desktop_focus.py` repeats this for a page in Edge and a WPF window on every change.
+
 **Not covered here, for later steps:** launching apps (UWP apps always come to the front at launch);
-games and DirectX canvases (expected to need real input); browser pages in Chrome itself
-(Chromium behaved the same in VS Code, but untested in Chrome); multi-monitor setups.
+games and DirectX canvases (expected to need real input); Firefox; multi-monitor setups.

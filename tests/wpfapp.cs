@@ -8,8 +8,7 @@
 //                     "Delete" only in a text: one has no name, the other that of its object
 //       "Confirm"     with asks: a dialog that says "Delete 3 files?", with "_Yes", "_No" and a field "Name"
 // It prints its window handles as one JSON line, then "pressed ..." for each press and "Title: ..." for each change of
-// a field, until stdin closes. A line "focus Title" on stdin gives that control the focus, which it confirms: when UI
-// Automation does it, Windows brings the window in front.
+// a field, until stdin closes.
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
@@ -24,12 +23,8 @@ using System.Windows.Interop;
 class Command { }
 
 class WpfApp {
-    static readonly Dictionary<string, IInputElement> named = new Dictionary<string, IInputElement>();
-
     static void Say(string line) { Console.WriteLine(line); Console.Out.Flush(); }
 
-    [DllImport("user32.dll")]
-    static extern IntPtr SetFocus(IntPtr window);
     [DllImport("user32.dll")]
     static extern int GetWindowLong(IntPtr window, int index);
     [DllImport("user32.dll")]
@@ -37,16 +32,10 @@ class WpfApp {
 
     static IntPtr Handle(Window window) { return new WindowInteropHelper(window).Handle; }
 
-    static void Focus(IInputElement element) {
-        SetFocus(Handle(Window.GetWindow((DependencyObject)element)));
-        Keyboard.Focus(element);
-    }
-
     static Button Push(object content, string says, Panel where) {
         Button b = new Button { Content = content, Margin = new Thickness(4), Padding = new Thickness(8, 4, 8, 4) };
         b.Click += delegate { Say("pressed " + says); };
         where.Children.Add(b);
-        named[says] = b;
         return b;
     }
 
@@ -55,7 +44,6 @@ class WpfApp {
         AutomationProperties.SetName(field, name);
         field.TextChanged += delegate { Say(name + ": " + field.Text); };
         where.Children.Add(field);
-        named[name] = field;
         return field;
     }
 
@@ -81,17 +69,14 @@ class WpfApp {
         CheckBox check = new CheckBox { Content = "_Erase disk", Margin = new Thickness(4) };
         check.Click += delegate { Say("pressed Erase disk"); };
         all.Children.Add(check);
-        named["Erase disk"] = check;
         Hyperlink link = new Hyperlink(new Run("Remove account"));
         link.Click += delegate { Say("pressed Remove account"); };
         all.Children.Add(new TextBlock(link) { Margin = new Thickness(4) });
-        named["Remove account"] = link;
         ListBox list = new ListBox { Width = 120, Height = 60, Margin = new Thickness(4) };
         ListBoxItem one = new ListBoxItem { Content = "one" };
         list.Items.Add(one);
         list.Items.Add("two");
         all.Children.Add(list);
-        named["one"] = one;
         Field("Title", all);
 
         Grid grid = new Grid();
@@ -134,11 +119,7 @@ class WpfApp {
             Say("{\"main\": " + Handle(main) + ", \"question\": " + Handle(question) + "}");
         };
         Thread orders = new Thread(delegate() {
-            for (string line; (line = Console.In.ReadLine()) != null; ) {
-                string name = line.Substring("focus ".Length);
-                main.Dispatcher.Invoke(new Action(delegate { Focus(named[name]); }));
-                Say(line);
-            }
+            Console.In.ReadToEnd();
             Environment.Exit(0);
         });
         orders.IsBackground = true;

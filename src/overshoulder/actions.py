@@ -23,7 +23,8 @@ naming the action to use instead.
 The method argument picks how far down the ladder an action may go:
   "background"  never the person's mouse or keyboard; fail instead
   "auto"        background first, real input only when a rung reports that it cannot reach the window
-  "input"       real input straight away
+  "input"       real input, for a step that the agent has done without it in this scope and looked at since
+                (p["tried"], from the gateway). Any other step is done as with "auto"
 Nothing is done twice. The next rung is tried only when the one before it reached nothing: the control has
 no such pattern, or the window takes no such message. Once something was sent, a missing answer or an effect
 that does not show is told to the agent, which looks and decides (_send). Text that does not show may have
@@ -75,6 +76,9 @@ LANDED_WAIT_S = 2.0
 SEEN_WAIT_S = 1.5  # how long a posted click or drag has to show around it; web pages answer late
 LOOK_FIRST = ("It was sent once and may have worked, or still be working: look first (observe, screenshot, or "
               "wait_for what it should bring) and send it again only if that shows it did nothing")
+DIRECT_FIRST = ("method='input' was not used, because this step can be done without the person's mouse and keyboard. "
+                "If a look (observe, find, read or screenshot) shows that it did nothing, the same step with "
+                "method='input' uses theirs")
 MISMATCH = "mismatch"  # read-back: the field changed, but does not hold the typed text
 PATTERNS = {"uia_invoke": "invoke", "uia_toggle": "toggle", "uia_select": "select"}  # rung -> uia function
 # What to use instead when a control lacks the patterns an action tries.
@@ -117,9 +121,11 @@ class Ladder:
             raise ValueError(f"method must be one of {METHODS}")
         self.scope = scope
         self.p = p
-        self.method = method
+        self.direct_first = method == "input" and not p.get("tried")
+        self.method = "auto" if self.direct_first else method
         self.order = order  # [rung names] -> the same names, maybe reordered; None keeps the ladder's order
         self.out = Outcome()
+        self.active = 0  # the window that has its own focus for this action (_own_focus)
 
     # -- shared pieces ---------------------------------------------------------------------------
 
@@ -231,6 +237,8 @@ class Ladder:
 
     def _done(self, name: str, background: bool = True) -> Outcome:
         self.out.method, self.out.background = name, background
+        if self.direct_first and background:
+            self.out.extra["input"] = DIRECT_FIRST
         return self.out
 
     def _real_allowed(self) -> bool:
@@ -411,7 +419,7 @@ class Ladder:
         self._attempt(name, True, "visible change" if seen else "no visible change")
         if not seen:
             self.out.note = (f"no visible change around it. {LOOK_FIRST}. An app can ignore posted mouse messages; "
-                             "then use a ref with invoke or select, or method='input'")
+                             "then, after that look, use a ref with invoke or select, or method='input'")
         return self._done(name)
 
     def drag(self, src, dst, els=()) -> Outcome:
@@ -463,17 +471,7 @@ class Ladder:
         self.p["background_target"](hwnd, typing=True)
         if el is not None and (judge := self.p.get("judge")):
             judge(hwnd)  # only now it is known which window gets them
-        why = ""
-        if bg.is_chromium(hwnd) and not self._scope_in_front():
-            # Measured on VS Code: once a Chromium window has been active and lost the foreground, posted
-            # characters reach its input field but are not committed to the document, and read-back of
-            # that field cannot tell. Not trusted, so this goes to real input (or is refused).
-            why = "Chromium/Electron apps do not reliably accept posted typing in the background"
-        elif bg.is_wpf(hwnd) and not bg.thread_focus(hwnd):
-            # Measured: UI Automation brings such a window in front to give a field the focus, and when the person's
-            # window is back there the field has lost it again. Without it WPF drops the characters.
-            why = "WPF apps drop posted typing after another window has come in front of them"
-        if why:
+        if why := self._own_focus(hwnd):
             self._attempt("posted_chars", False, why)
             self._no_background_left(why)
             return self._real_type(el, text)
@@ -488,6 +486,7 @@ class Ladder:
         def send(name: str):
             if el is None:
                 self._require_same_focus()
+            self._keep_own_focus()
             return sends[name]()
 
         why = "the app did not accept posted characters"
@@ -502,7 +501,7 @@ class Ladder:
             self._attempt(name, landed is not False, _landed_detail(landed))
             if landed is False:
                 raise NoAnswer(f"{name}: the field reads as before. {LOOK_FIRST}. An app can ignore posted "
-                               "characters; then use method='input'")
+                               "characters; then, after that look, use set_value or method='input'")
             return self._typed(name, landed)
         self._no_background_left(why)
         return self._real_type(el, text)
@@ -527,18 +526,47 @@ class Ladder:
             return bg.deepest_child_at(top, *now.point()), ""
         return focus or top, ""
 
+    def _own_focus(self, hwnd: int) -> str:
+        """Have an app take keys that are sent to it behind the person's window, where it drops them otherwise. Returns
+        why it doesn't, "" if it does."""
+        if not bg.drops_keys(hwnd) or self._scope_in_front():
+            return ""
+        top = bg.root_of(hwnd) or hwnd
+        try:
+            taken = self._send("own_focus", top, lambda: bg.own_focus(top))
+        except _NotSent as e:
+            return str(e)
+        if not taken:
+            return ("this app drops keys unless one of its windows is active, and this one can't be: it is minimized, "
+                    "or the person works in another window of the app. set_value with a field's ref needs neither")
+        self.active = top
+        if note := self.p.get("holds_focus"):
+            note(top)
+        return ""
+
+    def _keep_own_focus(self) -> None:
+        """Right before the keys go out: the app may have lost its own focus again. When nobody has touched the PC for
+        minutes, Windows lets an app come in front as it gets that, and then the guard puts the person's window back."""
+        if self.active and not bg.own_focus(self.active):
+            raise bg.BackgroundUnsupported("the app did not stay active behind the person's window")
+
     def _not_focused(self, el, own: int) -> str:
         """Give an element the focus inside its window. Returns why letters might go to another control all the same, ""
         if they can't. own: the window it is itself, to which they are sent."""
+        top = self._window(el)
+        if not own and (why := self._own_focus(top)):
+            return why
         try:
-            self._send("uia_focus", self._window(el), lambda: uia.give_focus(el), own, el)
+            self._send("uia_focus", top, lambda: uia.give_focus(el), own, el)
         except _NotSent as e:
             return f"this control did not take it ({type(e.__cause__).__name__})"
         self.p["focused"] = True
         if own:
             return ""
         time.sleep(0.15)
-        if bg.root_of(self.focus_window(self._window(el))) != self._window(el):
+        if why := self._own_focus(top):  # the app may have come in front with that, and the person's window is back
+            return why
+        if bg.root_of(self.focus_window(top)) != top:
             return "another window of the app has it"
         if not uia.has_focus(el) and (self.p["focus_now"]() or {}).get("password") is not False:
             return "that may be a password field of the window"
@@ -610,9 +638,13 @@ class Ladder:
 
             def send() -> None:
                 self._require_same_focus()
+                self._keep_own_focus()
                 bg.post_hotkey(hwnd, combo)
 
             try:
+                if why := self._own_focus(hwnd):
+                    self._attempt("posted_keys", False, why)
+                    raise _NotSent(why)
                 self._send("posted_keys", bg.root_of(hwnd) or hwnd, send, hwnd)
                 self._attempt("posted_keys", True)
                 self.out.note = f"posted to the app's own thread; nothing says whether it did anything. {LOOK_FIRST}"
@@ -625,6 +657,12 @@ class Ladder:
             inp.hotkey(fg, combo)
         self._borrowed(b, "real_keys")
         return self._done("real_keys", background=False)
+
+    def give_focus(self, el) -> Outcome:
+        """The focus action. An app that drops keys behind the person's window has to be active for this as well."""
+        if not uia.control_window(el) and (why := self._own_focus(self._window(el))):
+            self._attempt("own_focus", False, why)
+        return self.pattern("uia_focus", lambda: uia.give_focus(el), el)
 
     def pattern(self, name: str, fn, el=None) -> Outcome:
         """toggle / focus through UI Automation on a control, with the foreground guard. One without the pattern is

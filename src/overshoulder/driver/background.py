@@ -47,7 +47,7 @@ ERROR_ACCESS_DENIED, ERROR_TIMEOUT = 5, 1460
 CWP_SKIPINVISIBLE, CWP_SKIPDISABLED, CWP_SKIPTRANSPARENT = 0x0001, 0x0002, 0x0004
 GA_ROOT, GW_HWNDNEXT = 2, 2
 GWL_STYLE, GWL_EXSTYLE = -16, -20
-WS_EX_TRANSPARENT, WS_EX_NOACTIVATE = 0x00000020, 0x08000000
+WS_POPUP, WS_EX_TRANSPARENT, WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE = 0x80000000, 0x00000020, 0x00000080, 0x08000000
 BS_TYPE, BS_GROUPBOX = 0xF, 0x7
 ES_PASSWORD, ES_READONLY, ES_WANTRETURN = 0x0020, 0x0800, 0x1000
 SM_SWAPBUTTON = 23
@@ -81,6 +81,11 @@ user32.GetAncestor.restype = wt.HWND
 user32.GetForegroundWindow.restype = wt.HWND
 user32.SetForegroundWindow.argtypes = [wt.HWND]
 user32.BringWindowToTop.argtypes = [wt.HWND]
+user32.SetActiveWindow.argtypes = [wt.HWND]
+user32.CreateWindowExW.argtypes = [wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD, *[ctypes.c_int] * 4,
+                                   wt.HWND, wt.HMENU, wt.HINSTANCE, wt.LPVOID]
+user32.CreateWindowExW.restype = wt.HWND
+user32.DestroyWindow.argtypes = [wt.HWND]
 user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
 user32.AttachThreadInput.argtypes = [wt.DWORD, wt.DWORD, wt.BOOL]
 user32.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
@@ -93,7 +98,8 @@ user32.SetWinEventHook.restype = wt.HANDLE
 
 # Window classes whose input does not come through posted mouse messages (UWP/XAML core windows).
 NO_POSTED_MOUSE = frozenset({"Windows.UI.Core.CoreWindow", "ApplicationFrameInputSinkWindow"})
-CHROMIUM = frozenset({"Chrome_RenderWidgetHostHWND", "Chrome_WidgetWin_1", "Intermediate D3D Window"})
+WEB_PAGE = "Chrome_RenderWidgetHostHWND"
+CHROMIUM = frozenset({WEB_PAGE, "Chrome_WidgetWin_1", "Intermediate D3D Window"})
 # Windows that follow the real mouse during a drag, so posted button messages cannot drag in them: the
 # common list and tree views and Explorer's item view start drags with DragDetect or OLE drag and drop,
 # and Tk polls the real cursor every 250 ms while it thinks a button is held (measured: a posted drag
@@ -391,10 +397,15 @@ def deepest_child_at(top: int, x: int, y: int) -> int:
 
 def _child_at(parent: int, x: int, y: int) -> int:
     """The child of a window that gets a click at a screen point, or 0. A group box gets none itself. In classic dialogs
-    it lies over the controls that it frames, which are not its children there."""
+    it lies over the controls that it frames, which are not its children there. A transparent child counts only if it
+    has one of its own at that point, as the frame around a web page in WinForms does."""
     pt = wt.POINT(x, y)
     user32.ScreenToClient(parent, ctypes.byref(pt))
     c = user32.ChildWindowFromPointEx(parent, pt, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT)
+    if c in (None, 0, parent):
+        c = user32.ChildWindowFromPointEx(parent, pt, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED)
+        if c and c != parent and not _child_at(c, x, y):
+            return 0
     while c and c != parent and is_group_box(c) and not _child_at(c, x, y):
         c = w.user32.GetWindow(c, GW_HWNDNEXT)
         while c and not (user32.IsWindowVisible(c) and user32.IsWindowEnabled(c) and w.window_rect(c).contains(x, y)
@@ -496,9 +507,10 @@ def is_chromium(hwnd: int) -> bool:
 
 
 def post_text(hwnd: int, text: str, abort: Callable[[], object] | None = None, delay: float = 0.004) -> None:
-    """Post WM_CHAR for each UTF-16 unit; newlines become Enter (\\r)."""
+    """Post WM_CHAR for each UTF-16 unit; a line break becomes Enter (\\r). An app that drops_keys takes a line break
+    from the key only, and no letter while the person holds Ctrl down in their own window."""
     from overshoulder.driver.input import say_part_typed, utf16_units
-    begun = False
+    begun, drops = False, drops_keys(hwnd)
     for ch in text.replace("\r\n", "\n"):
         if abort is not None:
             try:
@@ -507,9 +519,19 @@ def post_text(hwnd: int, text: str, abort: Callable[[], object] | None = None, d
                 if begun:
                     say_part_typed(e)
                 raise
-        for unit in ([0x0D] if ch == "\n" else utf16_units(ch)):
-            _post(hwnd, WM_CHAR, unit, 1, begun)
-            begun = True
+        try:
+            if drops and ch == "\n":
+                post_hotkey(hwnd, "enter")  # comes back when the app has taken it, for letters would overtake it
+                begun = True
+                continue
+            with without_their_keys(hwnd) if drops else contextlib.nullcontext():
+                for unit in ([0x0D] if ch == "\n" else utf16_units(ch)):
+                    _post(hwnd, WM_CHAR, unit, 1, begun)
+                    begun = True
+        except BackgroundUnsupported as e:
+            if begun:
+                raise NoAnswer(f"{e}. Part of the text was typed before that") from e
+            raise
         if delay:
             time.sleep(delay)
 
@@ -615,6 +637,53 @@ def give_focus(hwnd: int, kind: str = "", to_press: bool = False) -> bool:
     return True
 
 
+def drops_keys(hwnd: int) -> bool:
+    """Whether an app drops the letters that are sent to it while none of its windows is the active one, and takes a
+    line break from the key only. Web pages do, also in a window of another kind (WebView2), and WPF."""
+    return is_chromium(hwnd) or is_wpf(hwnd) or bool(_first_child(root_of(hwnd) or hwnd, WEB_PAGE))
+
+
+def own_focus(hwnd: int) -> bool:
+    """Make a window the active one of its app, as a click into it does, while the person's window stays in front: every
+    app has a focus of its own. It stays active until leave_focus, because a list that opens while somebody types
+    closes when its window isn't active any more. False if that can't be: the window is minimized, or the person is in
+    another one of the app, which would lose the focus."""
+    top = root_of(hwnd) or hwnd
+
+    def has_it() -> bool:
+        gui = _gui(top)
+        return gui.hwndActive == top and bool(gui.hwndFocus) and root_of(gui.hwndFocus) == top
+
+    def take() -> None:
+        with _joined(top):
+            user32.SetActiveWindow(top)
+            if not has_it():
+                user32.SetFocus(top)
+
+    if has_it():
+        return True
+    if user32.IsIconic(top) or _beside(top):
+        return False
+    in_app(top, take, 1)
+    return has_it()
+
+
+def leave_focus(hwnd: int) -> None:
+    """End own_focus: the app has no active window any more, unless the person is in it by now."""
+    def leave() -> None:
+        nowhere = user32.CreateWindowExW(WS_EX_TOOLWINDOW, "Static", None, WS_POPUP, 0, 0, 1, 1, None, None, None, None)
+        try:
+            with _joined(hwnd):
+                if _gui(hwnd).hwndActive == hwnd != (user32.GetForegroundWindow() or 0):
+                    user32.SetActiveWindow(nowhere)  # it is never shown; there is no other way to say "none"
+        finally:
+            user32.DestroyWindow(nowhere)
+
+    if user32.IsWindow(hwnd):
+        with contextlib.suppress(BackgroundUnsupported, NoAnswer):
+            in_app(hwnd, leave, 1)
+
+
 def click_button(hwnd: int) -> None:
     """BM_CLICK, without waiting for its end: a button that opens a dialog ends only when that is closed. The app
     has taken the click once it answers the next message (answers)."""
@@ -685,8 +754,9 @@ def _keys_down(hwnd: int, keys: list[int]):
 
 @contextlib.contextmanager
 def without_their_keys(hwnd: int):
-    """For a click that is sent to an app: it would take it for one with the Ctrl, say, that the person holds down for
-    their own window just then. Nothing hides that from another window of the same app, so give them a moment there."""
+    """For a click or a letter that is sent to an app: it would take it for one with the Ctrl, say, that the person
+    holds down for their own window just then. Nothing hides that from another window of the same app, so give them a
+    moment there."""
     def held() -> bool:
         return any(map(_is_held, HELD))
 

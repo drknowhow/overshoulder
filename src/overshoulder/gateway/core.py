@@ -44,6 +44,7 @@ from overshoulder.gateway.errors import (
     PersonActive,
     TargetChanged,
     TargetStale,
+    TypingMismatch,
     Unauthorized,
     VerifyFailed,
 )
@@ -62,6 +63,9 @@ SURFACES = frozenset({"window", "pane", "group", "custom", "image"})  # the app 
 # Half the size of the box an approval picture outlines around a bare point.
 POINT_BOX = 40
 MOUSE_ACTIONS = frozenset({"click", "double_click", "right_click", "drag"})
+LOOKS = frozenset({"observe", "find", "read_value", "screenshot"})  # what shows an agent how its last step went
+SAME_PLACE = 12  # pixels: a step this near to another one is meant for the same thing
+STEPS_KEPT = 100
 
 
 @dataclass(frozen=True)
@@ -100,6 +104,29 @@ class Target:
         if self.kind == "point":
             d["x"], d["y"] = self.x, self.y
         return d
+
+
+@dataclass
+class _Step:
+    """A step that an agent did without the person's mouse and keyboard, and whether it has looked at the window
+    since: only then may it ask for theirs."""
+    action: str
+    places: list[tuple[int, int]]
+    combo: str
+    looked: bool = False
+
+    @classmethod
+    def of(cls, action: str, targets, params: dict) -> _Step:
+        places = [t.point() for t in targets
+                  if t is not None and (t.kind == "point" or t.rect is not None and not t.rect.empty)]
+        return cls(action, places, str(params.get("combo") or "") if action == "hotkey" else "")
+
+    def again(self, other: _Step) -> bool:
+        """Whether the other one is this step once more. What is typed may differ, for part of it may have arrived, and
+        without a target it goes to the field that has the focus, which may be the same one."""
+        near = all(abs(a - b) <= SAME_PLACE for p, q in zip(self.places, other.places, strict=False)
+                   for a, b in zip(p, q, strict=True))
+        return (self.action, self.combo) == (other.action, other.combo) and near
 
 
 def _hit_test(scope, x: int, y: int) -> int:
@@ -401,6 +428,8 @@ class Checks:
     restore_desk: Callable[[Any], dict] = _restore_desk
     hold_front: Callable[[Any, int, int], None] = _hold_front
     person_watch: Callable[..., Any] = PersonWatch
+    # Ends what keeps a window active behind the person's own, so that it took the keys sent to it.
+    leave_focus: Callable[[int], None] = bg.leave_focus
     # Notes from now on which window gets the focus in any app, so that keys go there while the person's is in front.
     follow_focus: Callable[[], None] = bg.follow_focus
     left_open: Callable[[Any, int], bool] = _left_open
@@ -546,7 +575,7 @@ class Gateway:
                  log: ActionLog | None = None, approver: policy.Approver | None = None,
                  checks: Checks | None = None, scope_factory: Callable[[str], Any] = sc.parse_scope,
                  allow_elevated: bool = False, protected_pids: set[int] | None = None,
-                 human_wait_s: float = 20.0, settings_source: Callable[[], Any] | None = None,
+                 human_wait_s: float = 30.0, settings_source: Callable[[], Any] | None = None,
                  profiles: ProfileStore | None = None, config_guard: Any = None):
         # An elevated gateway could drive elevated windows past UIPI, defeating the elevated-window deny.
         if not allow_elevated and policy.self_elevated():
@@ -656,6 +685,9 @@ class Gateway:
         self.log.write("lease_released", client=client.name, lease=lease_id)
 
     def _lease_ended(self, lease, reason: str) -> None:
+        for hwnd in lease.meta.pop("own_focus", ()):
+            threading.Thread(target=self.checks.leave_focus, args=(hwnd,), name="overshoulder-focus",
+                             daemon=True).start()
         rows = lease.meta.pop("rows", None)
         if rows:
             t = threading.Thread(target=self._learn, args=(lease.id, rows), name="overshoulder-learn", daemon=True)
@@ -930,8 +962,21 @@ class Gateway:
                 scope, hwnd, typing, menu_of)
             params["scope_focus"] = focus_info
             params["focus_now"] = lambda: self.checks.scope_focus(scope)
+            params["holds_focus"] = lease.meta.setdefault("own_focus", set()).add
+            step, done = _Step.of(action, (target, to_target), params), lease.meta.setdefault("direct_steps", [])
+            params["tried"] = any(x.looked and x.again(step) for x in done)
             t_act = time.time()
-            result = perform(target, params)
+            try:
+                result = perform(target, params)
+            except (NoAnswer, TypingMismatch):  # it was sent
+                done.append(step)
+                raise
+            if action in LOOKS:
+                for x in done:
+                    x.looked = True
+            elif isinstance(result, dict) and result.get("background"):
+                done.append(step)
+            del done[:-STEPS_KEPT]
             self.leases.count_action(lease)
             try:
                 verdict = verify(target, params, result) if verify else {"ok": True, "method": "none"}

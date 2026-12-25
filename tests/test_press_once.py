@@ -553,6 +553,30 @@ def test_a_click_is_none_with_the_keys_that_the_person_holds(keyboard, monkeypat
     assert press() == [set()] * messages and keys.joined == []  # nothing needs to be hidden
 
 
+def test_a_letter_is_none_with_the_keys_that_the_person_holds(keyboard, monkeypatch):
+    """A browser and WPF take none while Ctrl is down, and a line break with it for another one."""
+    keys = keyboard(held=[bg.VK_CONTROL])
+    monkeypatch.setattr(bg, "drops_keys", lambda h: True)
+    bg.post_text(APP, "a\nb", delay=0)
+    assert keys.taken() == [(m, set()) for m in (bg.WM_KEYDOWN, bg.WM_KEYUP, bg.WM_CHAR, bg.WM_CHAR)]
+    assert keys.down() == {bg.VK_CONTROL}
+
+
+def test_text_that_can_not_go_on_says_that_part_of_it_was_typed(keyboard, monkeypatch):
+    """The person goes to another window of the app halfway, and has Ctrl down there."""
+    keys, letters = keyboard(), iter("ab")
+    monkeypatch.setattr(bg, "drops_keys", lambda h: True)
+
+    def abort():
+        if next(letters) == "b":
+            keys.front = DIALOG
+            keys.held.add(bg.VK_CONTROL)
+
+    with pytest.raises(bg.NoAnswer, match="another window of this app.*Part of the text was typed"):
+        bg.post_text(APP, "ab", abort, delay=0)
+    assert len(keys.taken()) == 1
+
+
 def test_a_click_waits_until_a_person_in_another_window_of_the_app_lets_go_of_their_keys(keyboard):
     """Nothing can hide them there, and to type a capital letter takes only a moment."""
     keys = keyboard(front=DIALOG, held=[bg.VK_SHIFT])
@@ -625,6 +649,18 @@ def test_a_click_inside_a_group_box_goes_to_what_lies_there(fields):
         assert bg.deepest_child_at(app.hwnd["main"], x, y) == app.hwnd["main"]  # it takes no click
         reopen()
         assert bg.deepest_child_at(app.hwnd["main"], x, y) == app.hwnd["number"]
+
+
+def test_a_click_reaches_what_lies_in_a_transparent_frame():
+    """WinForms shows a web page in one. One with nothing in it takes no click."""
+    make, child = bg.user32.CreateWindowExW, 0x50000000  # WS_CHILD, WS_VISIBLE; the window around them is never shown
+    top = make(0, "Static", None, bg.WS_POPUP, 0, 0, 200, 200, None, None, None, None)
+    try:
+        frame = make(bg.WS_EX_TRANSPARENT, "Static", None, child, 0, 0, 200, 200, top, None, None, None)
+        page = make(0, "Static", None, child, 0, 0, 100, 100, frame, None, None, None)
+        assert bg.deepest_child_at(top, 50, 50) == page and bg.deepest_child_at(top, 150, 150) == top
+    finally:
+        bg.user32.DestroyWindow(top)
 
 
 def _selection(field: int) -> tuple[int, int]:

@@ -3,6 +3,7 @@ apps lie right of every monitor and are never activated."""
 
 import contextlib
 import sys
+import time
 
 import pytest
 
@@ -11,7 +12,9 @@ pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows-only dr
 from bghelpers import WpfApp, live_service  # noqa: E402
 
 from overshoulder import settings as st  # noqa: E402
+from overshoulder.driver import background as bg  # noqa: E402
 from overshoulder.driver import uia  # noqa: E402
+from overshoulder.driver import windows as w  # noqa: E402
 from overshoulder.gateway import errors as E  # noqa: E402
 
 
@@ -55,7 +58,7 @@ def wpf(folder, tmp_path, monkeypatch):
     with contextlib.ExitStack() as apps:
         def start(*args):
             app = apps.enter_context(WpfApp(folder, *args))
-            monkeypatch.setattr(uia, "focus", lambda el: app.focus(el.info.name))
+            monkeypatch.setattr(uia, "focus", lambda el: pytest.fail("it would bring the app in front"))
             agent = Agent(app, tmp_path / "-".join(args))
             apps.callback(agent.s.release, agent.token, agent.lease)
             return app, agent
@@ -108,14 +111,13 @@ def test_a_shortcut_gets_there_with_its_ctrl(wpf):
 
 
 def test_text_that_wpf_would_drop_is_not_sent(wpf, monkeypatch):
-    """With a window of the person's in front the field loses the focus as soon as it has it, and nothing arrives."""
+    """The person is in another window of the app, and only one can be active."""
     app, agent = wpf("Search")
-    monkeypatch.setattr(uia, "focus", lambda el: None)
-    with pytest.raises(E.NeedsRealInput, match="WPF apps drop posted typing"):
+    monkeypatch.setattr(bg, "_beside", lambda hwnd: True)
+    with pytest.raises(E.NeedsRealInput, match="drops keys unless one of its windows is active"):
         agent.act("type", "Title", "Edit", text="one two")
-    app.focus("Title")
-    agent.act("type", "Title", "Edit", text="one two")
-    assert "Title: one two" in app.said
+    agent.act("set_value", "Title", "Edit", value="one two")
+    assert app.said == ["Title: one two"]
 
 
 @pytest.mark.parametrize("name, kind, combo", [("Remove account", "Hyperlink", "enter"),
@@ -188,6 +190,21 @@ def test_a_greyed_out_button_gets_nothing(wpf, action):
     with pytest.raises(E.Unavailable, match="greyed out"):
         agent.act(action, "Discard draft", "Button")
     assert app.wait_pressed(timeout=0.5) == []
+
+
+def test_an_app_has_a_focus_of_its_own_while_an_agent_types_in_it(wpf):
+    """It drops the letters otherwise. Its window stays where it is, and afterwards the app has no active one."""
+    app, agent = wpf("Search")
+    main, front = app.hwnd["main"], w.foreground()
+    assert not bg._gui(main).hwndActive
+    agent.act("type", "Title", "Edit", text="one")
+    agent.act("type", "Title", "Edit", text=" two")
+    assert "Title: one two" in app.said and bg._gui(main).hwndActive == main and w.foreground() == front
+    agent.s.release(agent.token, agent.lease)
+    end = time.monotonic() + 5
+    while bg._gui(main).hwndActive and time.monotonic() < end:
+        time.sleep(0.01)
+    assert not bg._gui(main).hwndActive and w.foreground() == front
 
 
 def test_a_dialog_the_app_draws_gets_a_name_but_no_yes(wpf):
