@@ -974,7 +974,9 @@ class Gateway:
         and what it was sent it would take when it wakes, on whatever is there by then."""
         if self.checks.unreadable(hwnd):
             raise AppBusy("it is not done with what it was sent before, perhaps because a dialog that opened then "
-                          "waits for an answer, and it shows nothing until then")
+                          "waits for an answer, and it shows nothing until then",
+                          "Ask the person to answer the dialog. Another time, click such a control by x/y instead of "
+                          "its ref: then the app can still be read")
         if not self.checks.answers(hwnd):
             raise AppBusy(f"it has not answered for {bg.ANSWER_S:g} s")
 

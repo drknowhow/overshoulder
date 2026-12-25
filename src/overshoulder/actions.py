@@ -281,7 +281,7 @@ class Ladder:
                 if self.method == "input" or not native or not bg.is_button(native):
                     continue
                 self.p["background_target"](native)
-                hwnd, fn = bg.root_of(native) or native, lambda n=native: bg.click_button(n)
+                hwnd, fn = bg.root_of(native) or native, lambda n=native: self._press_button(el, n)
             elif name == "uia_invoke" and uia.takes_a_click(el):
                 continue
             else:
@@ -294,6 +294,14 @@ class Ladder:
             self._attempt(name, True)
             return self._done(name)
         return None
+
+    def _press_button(self, el, hwnd: int) -> None:
+        """Windows' own buttons take the focus when they get the message, as from a click. Those of a toolkit such as
+        WinForms leave that out, so they get it first; except a radio button, which presses itself with it."""
+        kind = getattr(getattr(el, "info", None), "control_type", None) or ""
+        if w.class_name(hwnd).lower() != "button" and kind.lower() != "radiobutton" and bg.give_focus(hwnd):
+            self._gate()  # the app had time to change something
+        bg.click_button(hwnd)
 
     def invoke(self, el, target=None) -> Outcome:
         done = self._rungs(el, ["button_message", "uia_invoke", "uia_toggle", "uia_select"])

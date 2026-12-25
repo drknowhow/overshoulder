@@ -35,14 +35,14 @@ _sending = ctypes.WinDLL("user32", use_last_error=True)
 
 ANSWER_S = 10.0  # an app that takes longer than this to answer a message is busy
 WM_NULL, WM_SETTEXT, WM_GETTEXT, WM_GETDLGCODE = 0x0000, 0x000C, 0x000D, 0x0087
-DLGC_WANTALLKEYS, DLGC_HASSETSEL, DLGC_WANTCHARS = 0x0004, 0x0008, 0x0080
+DLGC_WANTALLKEYS, DLGC_HASSETSEL, DLGC_WANTCHARS, DLGC_BUTTON = 0x0004, 0x0008, 0x0080, 0x2000
 WM_KEYDOWN, WM_KEYUP, WM_CHAR, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x0100, 0x0101, 0x0102, 0x0104, 0x0105
 WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK = 0x0200, 0x0201, 0x0202, 0x0203
 WM_RBUTTONDOWN, WM_RBUTTONUP = 0x0204, 0x0205
 EM_REPLACESEL, BM_CLICK = 0x00C2, 0x00F5
 MK_LBUTTON, MK_RBUTTON = 0x0001, 0x0002
 SMTO_NORMAL = 0x0000
-ERROR_ACCESS_DENIED, ERROR_INVALID_WINDOW_HANDLE, ERROR_TIMEOUT = 5, 1400, 1460
+ERROR_ACCESS_DENIED, ERROR_TIMEOUT = 5, 1460
 CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT = 0x0001, 0x0004
 GA_ROOT = 2
 GWL_STYLE = -16
@@ -243,10 +243,11 @@ def is_button_class(hwnd: int) -> bool:
 
 
 def is_button(hwnd: int) -> bool:
-    """A classic button, or one that a toolkit such as WinForms or Delphi has built its own on."""
+    """A classic button, or one that a toolkit such as WinForms or Delphi has built its own on. With visual styles
+    Windows no longer tells what such a one is built on, but the button does."""
     kind = ctypes.create_unicode_buffer(32)
     user32.RealGetWindowClassW(hwnd, kind, 32)
-    return kind.value == "Button"
+    return kind.value == "Button" or is_button_class(hwnd) and bool(dialog_code(hwnd) & DLGC_BUTTON)
 
 
 def is_password_edit(hwnd: int) -> bool:
@@ -399,6 +400,34 @@ def set_text(hwnd: int, text: str) -> None:
     if not is_edit_class(hwnd):
         raise BackgroundUnsupported(f"{w.class_name(hwnd)} is not an edit control")
     _send_text(hwnd, WM_SETTEXT, 0, text)
+
+
+def give_focus(hwnd: int) -> bool:
+    """Give a control the focus inside its app, as a click on it does; the app stays where it is. False if it has the
+    focus, or if the person is in another window of the app, which would lose it. What had the focus may check its
+    text as it goes and open a dialog about it: NoAnswer, because that comes first."""
+    them, front = thread_of(hwnd), user32.GetForegroundWindow() or 0
+    if thread_focus(hwnd) == hwnd or (front and thread_of(front) == them and root_of(front) != root_of(hwnd)):
+        return False
+
+    def move() -> None:
+        _ensure_queue()
+        me = kernel32.GetCurrentThreadId()
+        if user32.AttachThreadInput(me, them, True):
+            try:
+                user32.SetFocus(hwnd)  # comes back when the app has done all it does then
+            finally:
+                user32.AttachThreadInput(me, them, False)
+
+    mover, deadline = threading.Thread(target=move, name="focus", daemon=True), clock() + ANSWER_S
+    mover.start()
+    mover.join(1)
+    while mover.is_alive():
+        waits = answers(hwnd, 0.25)  # it takes messages and has not done: a dialog is open
+        mover.join(0.25)
+        if mover.is_alive() and (waits or clock() > deadline):
+            raise NoAnswer("the control with the focus does not let go of it, as when the app asks about its text")
+    return True
 
 
 def click_button(hwnd: int) -> None:

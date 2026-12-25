@@ -688,6 +688,18 @@ def _revoked():
     raise Revoked("revoked")
 
 
+def test_a_press_is_checked_again_when_the_focus_moved_before_it(env, monkeypatch):
+    """The app may take its time to move it: a panic may have come by then, or the button may be another one."""
+    calls, p = env
+    monkeypatch.setattr(A.bg, "is_button", lambda h: True)
+    monkeypatch.setattr(A.bg, "give_focus", lambda h: p.update(gate=_revoked) or True)
+    monkeypatch.setattr(A.bg, "click_button", calls.hook("bm_click"))
+    monkeypatch.setattr(A.uia, "invoke", calls.hook("uia_invoke"))
+    with pytest.raises(Revoked):
+        A.Ladder(FakeScope(), p, "background").invoke(NativeEl(0x40))
+    assert "bm_click" not in calls and "uia_invoke" not in calls
+
+
 def _gated(env, monkeypatch):
     calls, p = env
     p["gate"] = _revoked

@@ -106,8 +106,8 @@ class AppBusy(GatewayError):
     """The app is not answering, so nothing was sent to it."""
     code = "app_busy"
 
-    def __init__(self, why: str):
-        super().__init__(f"the app is busy: {why}, so nothing was sent to it. Wait, then look again")
+    def __init__(self, why: str, then: str = "Wait, then look again"):
+        super().__init__(f"the app is busy: {why}, so nothing was sent to it. {then}")
 
 
 class NeedsRealInput(GatewayError):

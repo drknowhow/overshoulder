@@ -68,6 +68,7 @@ INSTRUCTIONS = """Overshoulder lets you see and operate desktop apps on this Win
    Two are about the app: no_answer means your action was sent once and may have worked, so look first
    (observe, screenshot, wait_for) and never just repeat it; the same goes for any result whose verify
    says changed: false. app_busy means the app is not answering and nothing was sent: wait, look again.
+   If it says that a dialog may be open, only the person can answer that one: ask them.
 6. You work beside the person: act() reaches the window through UI Automation and messages to the
    window itself, so their cursor and the app they are using stay theirs. They choose how much you may
    use their real mouse and keyboard (status() shows input_mode): "never", "borrow" (only after they

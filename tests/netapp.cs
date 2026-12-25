@@ -3,8 +3,13 @@
 //     "Waits", "Tool waits" (in a tool bar), "Item waits..." (in "Menu") and "Check waits" run a message loop of
 //     their own until "Done" is pressed, as a dialog does until it is answered; "Fails" does its work, then
 //     raises an error; "Delete everything" is the second item of "Menu"
-// It prints its window handles as one JSON line, then "pressed ..." for each press, until stdin closes. With the
-// argument "painted" its window has nothing but the painted buttons "Save", "Open" and "Delete".
+//     a radio button "Choice", and a text field "Name" that opens a dialog with "Fine" as it loses the focus while
+//     its text is "odd", and doesn't let the focus go before that is pressed
+// It prints its window handles as one JSON line, then "pressed ..." for each press, until stdin closes. Arguments:
+//     painted    a window with nothing but the painted buttons "Save", "Open" and "Delete"
+//     asks       an empty window and a dialog of it with the label "Details:", the question in a read-only field, a
+//                password field that is read-only too, "OK" and "Cancel"
+//     plain      without the visual styles that nearly every app switches on: its buttons are of another class then
 using System;
 using System.Drawing;
 using System.Runtime.InteropServices;
@@ -67,14 +72,66 @@ class Painted : Quiet {
     }
 }
 
+class Asks : Quiet {
+    class Question : Quiet {
+        public Question() {
+            Text = "Confirm";
+            Top += 200;
+            Controls.Add(new Label { Text = "Details:", Bounds = new Rectangle(10, 10, 60, 20) });
+            Controls.Add(new TextBox { Text = "All 3 files will be permanently deleted.", ReadOnly = true,
+                                       Bounds = new Rectangle(80, 10, 300, 20) });
+            Controls.Add(new TextBox { Text = "hunter2", ReadOnly = true, PasswordChar = '*',
+                                       Bounds = new Rectangle(80, 40, 300, 20) });
+            int left = 80;
+            foreach (string name in new string[] { "OK", "Cancel" }) {
+                string says = "pressed " + name;
+                Button b = new Button { Text = name, Bounds = new Rectangle(left, 70, 80, 30) };
+                b.Click += delegate { Say(says); };
+                Controls.Add(b);
+                left += 90;
+            }
+        }
+    }
+
+    public Asks() {
+        Form question = new Question();
+        Shown += delegate {
+            question.Show(this);
+            Say("{\"main\": " + Handle.ToInt64() + ", \"question\": " + question.Handle.ToInt64() + "}");
+        };
+    }
+}
+
 class NetApp : Quiet {
     bool done;
 
+    class Check : Quiet {
+        public bool Answered;
+
+        public Check() {
+            Top += 300;
+            Button fine = new Button { Text = "Fine", Bounds = new Rectangle(10, 10, 80, 30) };
+            fine.Click += delegate { Say("pressed Fine"); Answered = true; };
+            Controls.Add(fine);
+        }
+    }
+
     NetApp() {
+        Height = 220;
         Place(new Button(), "Waits", 10, Wait);
         Control answer = Place(new Button(), "Done", 100, delegate { done = true; });
         Place(new Button(), "Fails", 190, delegate { throw new InvalidOperationException("after its work"); });
         Place(new CheckBox(), "Check waits", 280, Wait);
+        Place(new RadioButton(), "Choice", 10, delegate { }).Top = 110;
+        TextBox name = new TextBox { AccessibleName = "Name", Bounds = new Rectangle(100, 115, 170, 20) };
+        name.Validating += delegate {
+            if (name.Text != "odd") return;
+            using (Check check = new Check()) {
+                check.Show(this);
+                while (!check.Answered) { WaitMessage(); Application.DoEvents(); }
+            }
+        };
+        Controls.Add(name);
         ToolStrip bar = new ToolStrip();
         bar.Items.Add(new ToolStripButton("Tool waits", null, delegate { Say("pressed Tool waits"); Wait(); }));
         bar.Items.Add(new ToolStripButton("Under the menu", null, delegate { Say("pressed Under the menu"); }));
@@ -113,6 +170,8 @@ class NetApp : Quiet {
         end.Start();
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
         Application.ThreadException += delegate { };
-        Application.Run(args.Length > 0 ? (Form)new Painted() : new NetApp());
+        string kind = args.Length > 0 ? args[0] : "";
+        if (kind != "plain") Application.EnableVisualStyles();
+        Application.Run(kind == "painted" ? new Painted() : kind == "asks" ? new Asks() : (Form)new NetApp());
     }
 }
