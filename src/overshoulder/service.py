@@ -369,9 +369,8 @@ class Service:
             where, every, drawn = self._where(lease, hwnd, t, area)
             m = marks.Mark(lease_id, kind, hwnd, plain(lease.label), lease.place, where, lease.scope.bounds,
                            drawn=drawn, text=text, number=number or 0, every=every)
-            drawing = self.gw.marks.add(m)
-            with self.gw.turn.given():
-                self.gw.marks.wait(drawing)
+            with self.gw.turn.given():  # it takes a while in some apps
+                self.gw.marks.wait(self.gw.marks.add(m))
             why = self.gw.marks.unseen(m)
             return {"id": m.id, "shown": not why, **({"why": why} if why else {}), "seconds": round(marks.LIFE_S),
                     "marks": [other.id for other in self.gw.marks.of(lease_id)]}

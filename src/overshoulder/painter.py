@@ -324,6 +324,7 @@ STALE_S = 1.5  # what the gateway has not said again for so long is no longer sh
 HUNG_S = 3.0  # a process that has not answered for so long is ended
 IDLE_S = 30.0  # and one that has had nothing to show for so long
 MOST_WAIT_S = 10.0  # between two starts, when it fails each time
+START_S = 10.0  # it has so long to say its number
 
 
 class Painter:
@@ -339,6 +340,8 @@ class Painter:
         self._has, self._seen = 0, frozenset()  # the number that the process last answered, and what can be seen of it
         self._asked = 0.0  # when it was told the first thing that it has not answered; 0 if it has answered all
         self._process: subprocess.Popen | None = None
+        self._known: subprocess.Popen | None = None  # the last one that has said its number
+        self._ended: subprocess.Popen | None = None  # and that has ended
         self._thread: threading.Thread | None = None
         self.fault = ""  # why the last process ended
 
@@ -387,15 +390,16 @@ class Painter:
                 if idle and now - idle > IDLE_S:
                     self._process = self._thread = None
                     break
-            sent = n
             if process is None:
-                if not windows:
-                    continue
-                time.sleep(min(tries * BEAT_S, MOST_WAIT_S))
-                tries += 1
-                if (process := self._start()) is None:
-                    continue
-            elif self._has >= n:
+                sent = n
+                if windows:
+                    time.sleep(min(tries * BEAT_S, MOST_WAIT_S))
+                    tries += 1
+                    self._start()
+                    sent = 0  # by now something else may be wanted, or nothing
+                continue
+            sent = n
+            if self._has >= n:
                 tries = 0
             with self._news:
                 self._asked = self._asked or time.monotonic()
@@ -408,24 +412,30 @@ class Painter:
         if process is not None:
             process.stdin.close()
 
-    def _start(self) -> subprocess.Popen | None:
+    def _start(self) -> None:
         try:
             process = subprocess.Popen(self._command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                        stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
         except OSError as e:
             self.fault = str(e)
             log.exception("the marks can't be shown")
-            return None
-        with self._news:
-            self._process, self._has, self._seen, self._asked = process, 0, frozenset(), 0.0
+            return
         threading.Thread(target=self._listen, args=(process,), name="overshoulder-marks-listen", daemon=True).start()
-        return process
+        with self._news:  # it makes no window before it has something to show, and that waits until its number is known
+            self._news.wait_for(lambda: process in (self._known, self._ended), START_S)
+            if self._known is not process:
+                process.kill()
+                return
+            self._process, self._has, self._seen, self._asked = process, 0, frozenset(), 0.0
 
     def _listen(self, process: subprocess.Popen) -> None:
         for line in process.stdout:
             said = json.loads(line)
             if "pid" in said:
                 self._started(said["pid"])
+                with self._news:
+                    self._known = process
+                    self._news.notify_all()
             elif "fault" in said:
                 self.fault = said["fault"]
                 log.error("the marks can't be shown: %s", self.fault)
@@ -436,9 +446,10 @@ class Painter:
                         self.fault = ""
                         self._news.notify_all()
         with self._news:
+            self._ended = process
             if self._process is process:
                 self._process, self._seen = None, frozenset()
-                self._news.notify_all()
+            self._news.notify_all()
 
 
 if __name__ == "__main__":

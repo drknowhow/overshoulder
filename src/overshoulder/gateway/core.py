@@ -44,6 +44,7 @@ from overshoulder.gateway.errors import (
     GatewayError,
     LeaseRevoked,
     LookFirst,
+    MarkRefused,
     NeedsRealInput,
     NoAnswer,
     NotYourTurn,
@@ -440,7 +441,7 @@ class Checks:
     draws_controls: Callable[[int], bool] = _draws_controls
     shown_buttons: Callable[[int, int], list[uia.Shown]] = uia.shown_buttons
     # The buttons in a window that no mark comes near.
-    deciding: Callable[[int, bool], list] = deciding
+    deciding: Callable[[int, Rect, bool, bool], list] = deciding
     # Whether a top-level window is a file dialog (Open, Save, Browse).
     file_dialog: Callable[[int], bool] = _is_file_dialog
     # A PNG of the scope around a rect with the rect drawn, for an approval about a vision box.
@@ -864,6 +865,7 @@ class Gateway:
         for a in agents if scope is not None else ():
             if in_the_way(a.scope, scope):
                 a.meta.pop("may_mark", None)
+                a.meta["cleared"] = a.meta.get("cleared", 0) + 1
                 gone += self.marks.remove(a.id)
         return gone > 0
 
@@ -878,11 +880,9 @@ class Gateway:
     def _marks_on(self) -> bool:
         return getattr(self.settings_source(), "marks", True)
 
-    def _deciding(self, hwnd: int, drawn: bool) -> list:
+    def _deciding(self, hwnd: int, near: Rect, drawn: bool) -> list:
         """The buttons that no mark comes near (marks.deciding)."""
-        if drawn and not getattr(self.settings_source(), "ocr_enabled", True):
-            raise RuntimeError("reading text on screen is turned off on the settings page")
-        return self.checks.deciding(hwnd, drawn)
+        return self.checks.deciding(hwnd, near, drawn, getattr(self.settings_source(), "ocr_enabled", True))
 
     def _ask_to_mark(self, lease, client: str, scope) -> str | None:
         """An agent needs the person's Yes for marks, once in each lease. Returns who said it, if they were asked."""
@@ -896,8 +896,11 @@ class Gateway:
         req = {"kind": "marks", "client": lease.label, "scope": scope.describe(), **self._asked_about(scope, None),
                "reason": "draw on your screen, to show you things in its window: boxes, arrows and short notes. Your "
                          "clicks go through them, and you can clear them on its badge"}
+        cleared = lease.meta.get("cleared", 0)
         self.ask(req, lease.session or lease.client, still)
         still()
+        if lease.meta.get("cleared", 0) != cleared:
+            raise MarkRefused("the person has just cleared the marks in this window, after they were asked about yours")
         lease.meta["may_mark"] = True
         return req.get("answered_by")
 

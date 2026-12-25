@@ -13,6 +13,7 @@ ANSWERS = """
 import json, os, sys, time
 def say(x):
     print(json.dumps(x), flush=True)
+time.sleep(float(sys.argv[1]))
 say({"pid": os.getpid()})
 for line in sys.stdin:
     message = json.loads(line)
@@ -20,16 +21,16 @@ for line in sys.stdin:
     if 13 in shown:
         say({"fault": "it can't draw 13"})
         os._exit(1)
+    say({"n": message["n"], "seen": shown})
     if 66 in shown:
         time.sleep(60)
-    say({"n": message["n"], "seen": shown})
 """
 
 
 @pytest.fixture
 def painter():
     pids = []
-    p = pt.Painter(pids.append, [sys.executable, "-c", ANSWERS])
+    p = pt.Painter(pids.append, [sys.executable, "-c", ANSWERS, "0"])
     p.pids = pids
     yield p
     p.show([])
@@ -83,9 +84,9 @@ def test_one_that_hangs_is_ended(painter, monkeypatch):
     monkeypatch.setattr(pt, "HUNG_S", 0.5)
     painter.wait(painter.show(window(7)), 8)
     first = painter._process
-    began = time.monotonic()
     painter.show(window(66))
-    until(lambda: painter._asked)  # it has been told
+    until(lambda: painter.can_see(66))  # from now on it takes nothing in
+    began = time.monotonic()
     painter.show([])
     assert time.monotonic() - began < 0.4  # nobody waits for it: a panic must not
     until(lambda: painter.show([]) and first.poll() is not None)
@@ -99,3 +100,29 @@ def test_it_ends_when_there_is_nothing_to_show(painter, monkeypatch):
     painter.show([])
     until(lambda: process.poll() is not None and painter._thread is None)
     assert painter.is_clear() and painter.wait(painter.show(window(7)), 8) and painter.can_see(7)
+
+
+def test_what_is_taken_away_while_it_starts_never_shows(painter, monkeypatch):
+    painter._command[-1] = "0.5"
+    told, tell = [], pt.json.dumps
+    monkeypatch.setattr(pt.json, "dumps", lambda message: told.append(len(message["windows"])) or tell(message))
+    painter.show(window(7))
+    until(lambda: painter._thread)
+    time.sleep(0.2)
+    assert painter.wait(painter.show([]), 8) and painter.is_clear()
+    assert told and not any(told) and len(painter.pids) == 1
+
+
+def test_it_makes_no_window_before_its_number_is_known(painter, monkeypatch):
+    order, tell = [], pt.json.dumps
+    painter._started = lambda pid: time.sleep(0.3) or order.append("known")
+    monkeypatch.setattr(pt.json, "dumps", lambda message: order.append("told") or tell(message))
+    assert painter.wait(painter.show(window(7)), 8) and order[:2] == ["known", "told"]
+
+
+def test_one_that_cannot_start_is_tried_again(painter):
+    good, painter._command = painter._command, [sys.executable, "-c", "pass"]
+    painter.show(window(7))
+    time.sleep(0.3)
+    painter._command = good
+    until(lambda: painter.show(window(7)) and painter.can_see(7))

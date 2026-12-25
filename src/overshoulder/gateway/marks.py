@@ -13,8 +13,10 @@ import logging
 import threading
 import time
 from collections.abc import Callable, Iterable
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+
+from PIL import Image, ImageChops
 
 from overshoulder import brand
 from overshoulder import painter as pt
@@ -34,8 +36,12 @@ LIFE_S = 120.0
 TICK_S = 0.15
 DRAWN_S = 5.0  # the first mark waits this long at most for the process that draws it
 NEAR = 24  # pixels at 96 dpi: no mark comes this close to a button that decides something
-# How often a window is searched for such buttons again, and how many times longer than a search took that is at least.
-LOOK_S, LOOK_TIMES = 2.0, 10
+# How often it is looked whether there is a new one near a mark, and how many times longer than a search took that is
+# at least. A window that looks the same near its marks is searched again after SEARCH_S only.
+LOOK_S, LOOK_TIMES, SEARCH_S = 0.5, 4, 10.0
+REACH = 124  # pixels at 96 dpi: how far from what it marks a mark goes, besides its note, with NEAR and half a button
+CARET_PX, PIXEL_STEP = 6, 24  # a change that is no wider is the text cursor, which blinks
+HUSH_S = 0.3  # a question waits this long at most until the marks are out of sight
 GAP, AROUND, LIT = 8, 6, 8  # between a control and its note, its box and the edge of its light
 ARROW = (60, 46)  # how far to the side and down an arrow comes from
 LABEL_LEN = 30  # what is read on the screen and is longer than this is no label of a button
@@ -45,27 +51,71 @@ SAME_SPAN_S = 0.5  # a mark that was out of sight for less than this stays in on
 Named = tuple[str, Rect]
 
 
-def deciding(hwnd: int, drawn: bool) -> list[Named]:
-    """The buttons in a window that decide something, on the screen. drawn: the app may draw some itself, so every
-    label that can be read in its picture counts too. Raises if they can't be told."""
-    out = [(name, r) for names, r in uia.pressable(hwnd) for name in names if policy.decides(name)]
-    if not drawn:
+def deciding(hwnd: int, near: Rect, drawn: bool, reads: bool = True) -> list[Named]:
+    """The buttons in a window that decide something, on the screen. near: the part of the screen that marks may lie in.
+    Where UI Automation doesn't say what is there, the app may draw a button itself, so what can be read there counts
+    too. drawn: that goes for all of that part, and it has to be read. reads: whether text may be read. Raises if the
+    buttons can't be told."""
+    places = uia.places(hwnd)
+    out = [(name, p.rect) for p in places if p.press for name in p.names if policy.decides(name)]
+    if not drawn and not _may_draw(places, near):
         return out
     from overshoulder.driver import capture, ocr
-    if not ocr.available():
-        raise RuntimeError("Windows can't read text on this PC")
+    if not reads or not ocr.available():
+        if drawn:
+            raise RuntimeError("Windows can't read text on this PC" if reads
+                               else "reading text on screen is turned off on the settings page")
+        return out
     frame = w.frame_bounds(hwnd)
-    looks = [img for img in (capture.window_image(hwnd, frame), capture.printed_image(hwnd, frame)) if img]
-    if not looks:
+    part = near.intersect(frame)
+    x, y = part.left, part.top
+    box = x - frame.left, y - frame.top, part.right - frame.left, part.bottom - frame.top
+    looks = [img.crop(box) for img in (capture.window_image(hwnd, frame), capture.printed_image(hwnd, frame)) if img]
+    if not looks or part.empty:
         raise RuntimeError("it gives no picture of itself")
     for img in looks[:1] if looks[1:] == looks[:1] else looks:  # each can lack a label that the other has
         for ph in ocr.phrases(ocr.read(img, 2)):
             b, name = ph.box, ph.text
-            if len(name) <= LABEL_LEN and (policy.decides(name) or policy.decides(name.replace(" ", ""))):
-                around = _grown(b, b.height)  # the button is larger than what is written on it
-                out.append((name, Rect(frame.left + around.left, frame.top + around.top, frame.left + around.right,
-                                       frame.top + around.bottom)))
+            if len(name) > LABEL_LEN or not (policy.decides(name) or policy.decides(name.replace(" ", ""))):
+                continue
+            around = _grown(b, b.height)  # the button is larger than what is written on it
+            r = Rect(x + around.left, y + around.top, x + around.right, y + around.bottom)
+            if drawn or not _told(places, *r.center()):
+                out.append((name, r))
     return out
+
+
+def _told(places: list[uia.Place], x: int, y: int) -> bool:
+    """Whether UI Automation says what is at a point of the screen: the smallest thing there counts, and of several as
+    large, the innermost, which is told last."""
+    here = [p for p in reversed(places) if p.rect.contains(x, y)]
+    return bool(here) and min(here, key=lambda p: p.rect.width * p.rect.height).told
+
+
+def _may_draw(places: list[uia.Place], near: Rect, step: int = 24) -> bool:
+    """Whether there is a spot in this part of the screen where the app may have drawn something itself."""
+    there = [p for p in places if _touch(p.rect, near)]
+    return any(not _told(there, x, y) for y in range(near.top + step // 2, near.bottom, step)
+               for x in range(near.left + step // 2, near.right, step))
+
+
+def _same(one: Image.Image | None, other: Image.Image | None) -> bool:
+    """Whether two pictures show the same, but for a text cursor."""
+    if one is None or other is None or one.size != other.size:
+        return False
+    off = ImageChops.difference(one.convert("L"), other.convert("L")).point(lambda v: 255 if v > PIXEL_STEP else 0)
+    box = off.getbbox()
+    return box is None or box[2] - box[0] <= CARET_PX
+
+
+def _moved(r: Rect, frame: Rect) -> Rect:
+    """A part of a window, on the screen."""
+    return Rect(r.left + frame.left, r.top + frame.top, r.right + frame.left, r.bottom + frame.top)
+
+
+def _from(r: Rect, frame: Rect) -> Rect:
+    """A part of the screen, in the window."""
+    return Rect(r.left - frame.left, r.top - frame.top, r.right - frame.left, r.bottom - frame.top)
 
 
 # -- where they go ------------------------------------------------------------------------------------
@@ -183,12 +233,31 @@ class Mark:
     parts: list[dict] = field(default_factory=list)  # as it is drawn; empty while it is out of sight
 
 
+def _reach(marks: list[Mark], shape: tuple[int, int, float]) -> Rect:
+    """The part of a window that these marks may lie in, or be too near to."""
+    width, height, scale = shape
+    boxes = []
+    for m in marks:
+        across, down = (n + round(REACH * scale) for n in (pt.note_size(m.name, m.text, scale) if m.text else (0, 0)))
+        boxes.append(Rect(m.at.left - across, m.at.top - down, m.at.right + across, m.at.bottom + down))
+    return Rect(min((b.left for b in boxes), default=0), min((b.top for b in boxes), default=0),
+                max((b.right for b in boxes), default=0), max((b.bottom for b in boxes), default=0)).intersect(
+        Rect(0, 0, width, height))
+
+
 class Screen:
     """What is asked of Windows, for tests to take its place."""
     frame = staticmethod(w.frame_bounds)
     on_screen = staticmethod(overlay.on_screen)
     answers = staticmethod(bg.answers)
     at = staticmethod(w.window_at)
+
+    @staticmethod
+    def view(hwnd: int, frame: Rect, near: Rect) -> Image.Image | None:
+        """What a window shows in a part of the screen, also where something covers it."""
+        from overshoulder.driver import capture
+        img, r = capture.window_image(hwnd, frame), near.intersect(frame)
+        return img and img.crop((r.left - frame.left, r.top - frame.top, r.right - frame.left, r.bottom - frame.top))
 
     @staticmethod
     def scale(frame: Rect) -> float:
@@ -203,16 +272,20 @@ class Screen:
 class _Looked:
     """What was found in a window: its size and scale then, and the buttons to keep away from."""
     shape: tuple[int, int, float]
-    decisive: list[Named]
-    until: float
+    decisive: list[Named] | None = None  # None: not known
+    until: float = 0.0  # when to look again
+    searched: float = 0.0  # when it was searched
+    pause: float = LOOK_S  # between two looks
+    near: Rect = Rect(0, 0, 0, 0)  # the part of the screen that counted then
+    view: Image.Image | None = None  # what that showed
 
 
 class Marks:
     """All marks of all agents. may_show(mark) says whether the person may see it now, or None if it is to go.
-    find(hwnd, drawn) finds the buttons to keep away from, as deciding() does."""
+    find(hwnd, near, drawn) finds the buttons to keep away from, as deciding() does."""
 
     def __init__(self, painter: pt.Painter, may_show: Callable[[Mark], bool | None],
-                 find: Callable[[int, bool], list[Named]] = deciding, screen=Screen):
+                 find: Callable[[int, Rect, bool], list[Named]] = deciding, screen=Screen):
         self._painter, self._may_show, self._find, self._screen = painter, may_show, find, screen
         self._ids = itertools.count(1)
         self._all: dict[str, Mark] = {}
@@ -230,7 +303,8 @@ class Marks:
         return [m for m in self._all.values() if m.lease in leases]
 
     def add(self, mark: Mark) -> int:
-        """Show it. Returns the number for the painter's wait(). Raises MarkRefused if it can't be shown."""
+        """Show it. Returns the number for the painter's wait(). Raises MarkRefused if it can't be shown. It may take as
+        long as looking for buttons in the window does."""
         with self._looking:
             if len(self.of(mark.lease)) >= MOST:
                 raise MarkRefused(f"you have {MOST} marks, which is the most. Take one away first (kind \"clear\")")
@@ -241,18 +315,19 @@ class Marks:
                 raise MarkRefused("that can't be seen in its window now. Scroll to it first")
             others = [m for m in self._all.values() if m.hwnd == mark.hwnd]
             known = self._looked.get(mark.hwnd)
-            try:
-                looked = self._looked[mark.hwnd] = self._search([mark, *others], frame, shape)
-            except GatewayError:
-                raise
-            except Exception as e:
-                raise MarkRefused("no mark comes near a button that decides something, and in this window it can't be "
-                                  f"told where those are ({e})") from e
+            looked, error = self._search([mark, *others], frame, shape)
+            self._looked[mark.hwnd] = looked
+            still = known is not None and known.shape == shape  # if not, they come back with the next look
+            for n, m in enumerate(others):  # what was found now goes for them too
+                if m.parts:
+                    self._set(m, self._if_free(m, looked, others[:n]) if still else [], frame)
+            self._send()
+            if error is not None:
+                raise error if isinstance(error, GatewayError) else MarkRefused(
+                    "no mark comes near a button that decides something, and in this window it can't be told where "
+                    f"those are ({error})") from error
             parts = self._drawn(mark, looked, others)  # raises if there is no room for it
             mark.id, mark.until = f"m{next(self._ids)}", time.monotonic() + LIFE_S
-            if known and known.shape != shape:
-                for m in others:  # they come back with the next look
-                    self._set(m, [], frame)
             with self._lock:
                 self._all[mark.id] = mark
             may = self._may_show(mark)  # asked now that remove() finds it: a panic a moment ago didn't
@@ -309,12 +384,17 @@ class Marks:
         """While the person has a question to answer they see no marks."""
         with self._lock:
             self._quiet += 1
-            self._send_now()
+            n = self._send_now()
         try:
+            if not self._painter.is_clear():
+                self._painter.wait(n, HUSH_S)
             yield
         finally:
             with self._lock:
                 self._quiet -= 1
+                for m in self._all.values():  # they come back with the next look, which sees what is there now
+                    self._end_span(m)
+                    m.parts = []
                 self._send_now()
 
     def shown_of(self, lease: str) -> list[dict]:
@@ -378,23 +458,19 @@ class Marks:
             if looked is None or looked.shape != shape:
                 for m in marks:
                     m.due = 0.0
-            self._looked[hwnd] = _Looked(shape, [], 0.0)
+            self._looked[hwnd] = _Looked(shape)
             for m in marks:
                 self._set(m, [], frame)
             return
-        if time.monotonic() >= looked.until and marks:
-            try:
-                looked = self._looked[hwnd] = self._search(marks, frame, shape)
-            except Exception:  # it says nothing about its buttons now
-                for m in marks:
-                    self._set(m, [], frame)
-                return
+        now = time.monotonic()
+        if now >= looked.until and any(m.at for m in marks):
+            if looked.decisive is not None and now - looked.searched < SEARCH_S \
+                    and _same(looked.view, self._screen.view(hwnd, frame, _moved(looked.near, frame))):
+                looked.until = time.monotonic() + looked.pause
+            else:
+                looked = self._looked[hwnd] = self._search(marks, frame, shape)[0]
         for n, m in enumerate(marks):
-            parts = []
-            if m.at is not None and may_show[m]:
-                with suppress(MarkRefused):  # such a button is near it now
-                    parts = self._drawn(m, looked, marks[:n])
-            self._set(m, parts, frame)
+            self._set(m, self._if_free(m, looked, marks[:n]) if may_show[m] else [], frame)
 
     def _shape(self, frame: Rect) -> tuple[int, int, float]:
         return frame.width, frame.height, self._screen.scale(frame)
@@ -408,22 +484,41 @@ class Marks:
         r = m.where()
         m.due = time.monotonic() + m.every if m.every else 0.0
         r = r and r.intersect(frame)
-        return None if r is None or r.empty else Rect(r.left - frame.left, r.top - frame.top, r.right - frame.left,
-                                                      r.bottom - frame.top)
+        return None if r is None or r.empty else _from(r, frame)
 
-    def _search(self, marks: list[Mark], frame: Rect, shape: tuple[int, int, float]) -> _Looked:
-        began = time.monotonic()
-        found = [(name, Rect(r.left - frame.left, r.top - frame.top, r.right - frame.left, r.bottom - frame.top))
-                 for name, r in self._find(marks[0].hwnd, any(m.drawn for m in marks))]
-        now = time.monotonic()
-        return _Looked(shape, found, now + max(LOOK_S, LOOK_TIMES * (now - began)))
+    def _search(self, marks: list[Mark], frame: Rect,
+                shape: tuple[int, int, float]) -> tuple[_Looked, Exception | None]:
+        """What there is near these marks of a window, and the error if that can't be told."""
+        began, hwnd = time.monotonic(), marks[0].hwnd
+        near = _reach([m for m in marks if m.at], shape)
+        here = _moved(near, frame)
+        looked, error = _Looked(shape, near=near), None
+        try:
+            looked.view = self._screen.view(hwnd, frame, here)  # before the search, so that no change is missed
+            looked.decisive = [(name, _from(r, frame))
+                               for name, r in self._find(hwnd, here, any(m.drawn for m in marks))]
+        except Exception as e:
+            error = e
+        looked.searched = time.monotonic()
+        looked.pause = max(LOOK_S, LOOK_TIMES * (looked.searched - began))
+        looked.until = looked.searched + looked.pause
+        return looked, error
+
+    def _if_free(self, m: Mark, looked: _Looked, others: list[Mark]) -> list[dict]:
+        """How it is drawn, or nothing while it can't be."""
+        if m.at is None or looked.decisive is None:
+            return []
+        try:
+            return self._drawn(m, looked, others)
+        except MarkRefused:  # a button that decides something is near it now
+            return []
 
     @staticmethod
     def _drawn(m: Mark, looked: _Looked, others: list[Mark]) -> list[dict]:
         width, height, scale = looked.shape
         taken = [pt.area(p, scale) for other in others for p in other.parts if p["kind"] != "light"]
         parts = layout(m.kind, m.at, (width, height), scale, pt.note_size(m.name, m.text, scale) if m.text else None,
-                       looked.decisive, taken)
+                       looked.decisive or (), taken)
         for p in parts:
             p["place"] = m.place
             if p["kind"] == "note":
@@ -462,9 +557,10 @@ class Marks:
 
     def _send_now(self) -> int:
         windows: dict[int, dict] = {}
+        now = time.monotonic()
         for m in () if self._quiet else self._all.values():
             looked = self._looked.get(m.hwnd)
-            if m.parts and looked:
+            if m.parts and looked and now < m.until:
                 one = windows.setdefault(m.hwnd, {"hwnd": m.hwnd, "size": list(looked.shape[:2]),
                                                   "scale": looked.shape[2], "parts": []})
                 one["parts"] += m.parts

@@ -4,6 +4,7 @@ CI runs this file on every change. At a desk its windows come up for half a minu
 
 import ctypes
 import json
+import shutil
 import sys
 import time
 
@@ -162,6 +163,7 @@ def test_when_the_process_that_draws_dies_none_stays_and_they_come_back(shown):
     assert shown.svc.gw.checks.pid_of(panes()[0]) in shown.svc.gw.protected_pids
 
 
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg on PATH")
 def test_a_recording_keeps_them_in_its_layer(shown):
     shown.svc.record_start(shown.token, shown.lease, fps=5)
     shown.mark("number", "New", number=1, text="First")

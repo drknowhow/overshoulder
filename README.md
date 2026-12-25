@@ -312,7 +312,8 @@ refusal is logged.
   two minutes, or when the agent is done; an agent has five at most. Your clicks go through marks, and whatever covers
   the window covers them. They are in no screenshot, recording or shared screen; a tutorial that the agent records gets
   them as items you can edit. None comes near a button that decides something, such as *Pay*, *Send* or *Yes*, and
-  where Overshoulder can't tell, it shows none. It knows such a button by its name. They are out of sight while
+  where Overshoulder can't tell, it shows none. It knows such a button by its name, or by the text on it if the app only
+  draws it (not if you have turned off reading text). A spotlight dims those buttons with the rest. They are out of sight while
   Overshoulder asks you something, and gone after the panic key. **Clear marks** on the badge removes them, and the
   agent has to ask you again. A process of its own draws them. You can switch marks off on the settings page.
 - **The person always wins.** While you use the mouse or keyboard, agents keep to background work,

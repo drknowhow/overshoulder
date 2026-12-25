@@ -21,7 +21,7 @@ from overshoulder.gateway import marks as mk  # noqa: E402
 from overshoulder.gateway import policy  # noqa: E402
 from overshoulder.gateway.core import Target  # noqa: E402
 from overshoulder.gateway.guard import widened_settings  # noqa: E402
-from overshoulder.gateway.onscreen import View  # noqa: E402
+from overshoulder.gateway.onscreen import Taken, View  # noqa: E402
 from overshoulder.layer import Layer  # noqa: E402
 
 SIZE, FIELD, NOTE = (800, 600), Rect(100, 100, 300, 130), (200, 50)
@@ -143,10 +143,12 @@ class Scene:
         self.painted = Painted()
         self.marks = mk.Marks(self.painted, lambda m: self.may, self.find, SimpleNamespace(
             frame=lambda hwnd: self.frame, on_screen=lambda hwnd: self.seen, answers=lambda hwnd: self.answers,
-            scale=lambda frame: 1.0, at=lambda x, y: 7))
+            scale=lambda frame: 1.0, at=lambda x, y: 7, view=lambda hwnd, frame, near: self.picture))
+        self.picture, self.near = None, None
 
-    def find(self, hwnd, drawn):
+    def find(self, hwnd, near, drawn):
         self.searches += 1
+        self.near = near
         if isinstance(self.buttons, Exception):
             raise self.buttons
         return self.buttons
@@ -243,24 +245,69 @@ def test_where_the_buttons_cannot_be_told_there_is_no_mark(scene):
 
 
 def test_a_slow_window_is_searched_less_often(scene):
-    def slow(hwnd, drawn, find=scene.find):
+    def slow(hwnd, near, drawn, find=scene.find):
         scene.now += 1
-        return find(hwnd, drawn)
+        return find(hwnd, near, drawn)
 
     scene.marks._find = slow
     scene.add()
-    for _ in range(40):
+    for _ in range(19):
         scene.tick()
     assert scene.searches == 1
-    scene.tick(3)
+    scene.tick(0.4)
     assert scene.searches == 2
+
+
+def test_a_window_that_looks_the_same_is_not_searched_again_and_again(scene):
+    from PIL import Image
+    scene.picture = Image.new("RGB", (400, 300), "white")
+    scene.add()
+    for _ in range(20):
+        scene.tick(0.4)
+    assert scene.searches == 1 and scene.near == Rect(50, 50, 474, 304)  # only what is near the field counts
+    scene.picture = scene.picture.copy()
+    scene.picture.paste("black", (100, 100, 102, 130))  # the text cursor
+    scene.tick(mk.LOOK_S)
+    assert scene.searches == 1
+    scene.picture.paste("black", (100, 100, 140, 120))
+    scene.buttons = [("Send", Rect(360, 150, 440, 180))]
+    assert scene.tick(mk.LOOK_S) == [] and scene.searches == 2
+    scene.tick(mk.SEARCH_S)
+    assert scene.searches == 3
+
+
+def test_what_a_new_mark_finds_goes_for_the_others_too(scene):
+    scene.add()
+    scene.buttons = [("Send", Rect(360, 150, 440, 180))]
+    with pytest.raises(E.MarkRefused, match="too close to 'Send'"):
+        scene.add("spotlight")
+    assert not scene.painted.windows and len(scene.marks.of("a")) == 1
+    scene.buttons = []
+    assert scene.tick(mk.LOOK_S) == ["box"]
+    scene.buttons = RuntimeError("it says nothing")
+    with pytest.raises(E.MarkRefused, match="it says nothing"):
+        scene.add()
+    assert not scene.painted.windows
+
+
+def test_a_slow_look_shows_none_beyond_its_time(scene):
+    scene.add()
+    scene.now += mk.LIFE_S - 0.5
+
+    def slow(hwnd, near, drawn):
+        scene.now += 1
+        return []
+
+    scene.marks._find = slow
+    assert scene.tick(0) == []
 
 
 def test_a_question_hides_them_all_at_once(scene):
     mark = scene.add()
     with scene.marks.hushed():
         assert not scene.painted.windows and "question" in scene.marks.unseen(mark) and scene.tick() == []
-    assert scene.painted.kinds == ["box"] and scene.marks.unseen(mark) == ""
+    assert not scene.painted.windows  # what was there before the question need not be there now
+    assert scene.tick() == ["box"] and scene.marks.unseen(mark) == ""
 
 
 def test_the_agent_hears_why_it_is_not_seen(scene):
@@ -303,19 +350,34 @@ def test_a_drawn_button_is_read_from_the_picture(monkeypatch):
     img, blank = Image.new("RGB", (300, 200), "white"), Image.new("RGB", (300, 200))
     said = [SimpleNamespace(text=t, box=Rect(100, y, 140, y + 10)) for t, y in (
         ("P ay", 50), ("Name", 80), ("Please send us what you think of this page", 110))]
-    monkeypatch.setattr(mk.uia, "pressable", lambda hwnd: [(("", "Send"), Rect(1, 1, 9, 9)),
-                                                           (("Next",), Rect(0, 0, 5, 5))])
+    places = [mk.uia.Place(Rect(1000, 0, 1300, 200), ("App",), False, False),
+              mk.uia.Place(Rect(1001, 1, 1009, 9), ("Send",), True, True),
+              mk.uia.Place(Rect(1100, 80, 1140, 90), (), False, True),
+              mk.uia.Place(Rect(1200, 0, 1205, 5), ("Next",), True, True)]
+    monkeypatch.setattr(mk.uia, "places", lambda hwnd: places)
     monkeypatch.setattr(mk.w, "frame_bounds", lambda hwnd: Rect(1000, 0, 1300, 200))
     monkeypatch.setattr(capture, "window_image", lambda hwnd, rect: img)
     monkeypatch.setattr(capture, "printed_image", lambda hwnd, rect: blank)
     monkeypatch.setattr(ocr, "available", lambda: True)
     monkeypatch.setattr(ocr, "read", lambda picture, scale: picture)
-    monkeypatch.setattr(ocr, "phrases", lambda picture: said if picture is img else [])
-    assert mk.deciding(7, False) == [("Send", Rect(1, 1, 9, 9))]
-    assert mk.deciding(7, True)[1:] == [("P ay", Rect(1090, 40, 1150, 70))]
+    monkeypatch.setattr(ocr, "phrases", lambda picture: said if picture.getpixel((0, 0))[0] else [])
+    near, sent, pays = Rect(1000, 0, 1300, 200), ("Send", Rect(1001, 1, 1009, 9)), ("P ay", Rect(1090, 40, 1150, 70))
+    assert mk.deciding(7, near, True) == [sent, pays] == mk.deciding(7, near, False)  # drawn beside a control
+    assert mk.deciding(7, near, False, reads=False) == [sent]
+    with pytest.raises(RuntimeError, match="settings page"):
+        mk.deciding(7, near, True, reads=False)
     monkeypatch.setattr(ocr, "available", lambda: False)
     with pytest.raises(RuntimeError, match="read text"):
-        mk.deciding(7, True)
+        mk.deciding(7, near, True)
+    monkeypatch.setattr(ocr, "available", lambda: True)
+    places.append(mk.uia.Place(Rect(1095, 45, 1145, 65), ("Pay attention",), False, True))  # a text, and no button
+    assert mk.deciding(7, near, False) == [sent] and mk.deciding(7, near, True) == [sent, pays]
+    places.append(mk.uia.Place(Rect(1096, 46, 1144, 64), (), True, False))  # a button that doesn't say its name
+    assert mk.deciding(7, near, False) == [sent, pays]
+    places.insert(1, mk.uia.Place(near, ("Page",), False, True))  # in a page everything is told
+    places.pop()
+    monkeypatch.setattr(ocr, "read", None)
+    assert mk.deciding(7, near, False) == [sent]
 
 
 # -- what a recording keeps -----------------------------------------------------------------------------
@@ -386,10 +448,22 @@ def test_each_agent_is_allowed_marks_once_also_one_that_only_watches(team, two):
     one, other = two
     assert show(one)["ok"] and show(one)["ok"] and show(other)["ok"]
     assert [x[:2] for x in team.asked] == [("marks", "agent 1"), ("marks", "agent 2")]
-    assert team.asked[1][2] == [] and team.scene.painted.kinds == ["box"] * 3  # none shows beside a question
+    assert team.asked[1][2] == []  # none shows beside a question
+    team.g.marks.look()
+    assert team.scene.painted.kinds == ["box"] * 3
     assert "pointer" not in one.now.meta
     rows = team.g.log.path.read_text(encoding="utf-8")
     assert '"action": "mark"' in rows and "secret" not in rows
+
+
+def test_who_clears_them_clears_also_what_was_just_asked_for(team, two):
+    one, other = two
+    show(one)
+    key = Taken.key(one.now.scope)
+    team.g.approver = policy.CallbackApprover(lambda request: team.g.clear_marks(key))
+    with pytest.raises(E.MarkRefused, match="just cleared"):
+        show(other)
+    assert not team.scene.painted.windows and not other.now.meta.get("may_mark")
 
 
 def test_after_a_no_there_is_no_mark(team, two):
@@ -445,10 +519,8 @@ def test_they_can_be_turned_off(team, two):
 
 def test_reading_turned_off_leaves_only_controls_to_mark(team):
     team.settings.ocr_enabled = False
-    team.g.checks.deciding = lambda hwnd, drawn: []
-    assert team.g._deciding(1, False) == []
-    with pytest.raises(RuntimeError, match="settings page"):
-        team.g._deciding(1, True)
+    team.g.checks.deciding = lambda hwnd, near, drawn, reads: [reads]
+    assert team.g._deciding(1, Rect(0, 0, 9, 9), False) == [False]
 
 
 # -- the button on the badge ----------------------------------------------------------------------------

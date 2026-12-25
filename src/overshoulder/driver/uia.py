@@ -320,25 +320,38 @@ def shown_buttons(root_hwnd: int, focus: int = 0, timeout_s: float = 3.0) -> lis
     return _in_time(look, timeout_s, f"the buttons of window {root_hwnd:#x}")
 
 
-def pressable(root_hwnd: int, timeout_s: float = 3.0) -> list[tuple[tuple[str, ...], Rect]]:
-    """What can be pressed in a window and seen there now: the names of each, and where it is on the screen. A page's
-    clickable boxes count too. Reads like shown_buttons, and raises if it takes too long."""
-    def look() -> list[tuple[tuple[str, ...], Rect]]:
+class Place(NamedTuple):
+    """Something that can be seen in a window now."""
+    rect: Rect  # on the screen
+    names: tuple[str, ...]  # its own, and of what can be pressed also what the texts in it say; without empty ones
+    press: bool  # whether it can be pressed
+    told: bool  # whether UI Automation says what it is. If not, the app may draw anything there
+
+
+_PRESSED = frozenset({"button", "splitbutton", "hyperlink", "menuitem", "checkbox", "radiobutton"})
+_UNTOLD = frozenset({"", "window", "pane", "custom", "image"})
+
+
+def places(root_hwnd: int, timeout_s: float = 3.0) -> list[Place]:
+    """What can be seen in a window now. A page's clickable boxes can be pressed too. Raises if it takes too long."""
+    def look() -> list[Place]:
         ask, ids = _iuia(), _uia_ids()
-        kinds = ("Button", "SplitButton", "Hyperlink", "MenuItem", "CheckBox", "RadioButton")
-        of = [ask.CreatePropertyCondition(ids.UIA_ControlTypePropertyId, getattr(ids, f"UIA_{kind}ControlTypeId"))
-              for kind in kinds] + [ask.CreatePropertyCondition(ids.UIA_IsInvokePatternAvailablePropertyId, True)]
         out = []
-        for e in _all_that(root_hwnd, functools.reduce(ask.CreateOrCondition, of),
-                           ("Name", "ControlType", "FrameworkId", "BoundingRectangle", "IsOffscreen")):
-            r = e.CachedBoundingRectangle
+        for e in _all_that(root_hwnd, ask.CreatePropertyCondition(ids.UIA_IsOffscreenPropertyId, False),
+                           ("Name", "ControlType", "FrameworkId", "BoundingRectangle", "IsInvokePatternAvailable")):
+            r, kind, framework = e.CachedBoundingRectangle, _kind(e), e.CachedFrameworkId or ""
             rect = Rect(r.left, r.top, r.right, r.bottom)
-            if not e.CachedIsOffscreen and not rect.empty:
-                texts = texts_in(e) if not e.CachedName or e.CachedFrameworkId == "WPF" else ()
-                out.append((tuple(dict.fromkeys((e.CachedName or "", *texts))), rect))
+            if rect.empty:
+                continue
+            press = kind in _PRESSED or bool(
+                e.GetCachedPropertyValue(ids.UIA_IsInvokePatternAvailablePropertyId))
+            texts = texts_in(e) if press and (not e.CachedName or framework == "WPF") else ()
+            names = tuple(name for name in dict.fromkeys((e.CachedName or "", *texts)) if name.strip())
+            untold = kind in _UNTOLD or kind == "group" and framework != "Chrome" or press and not names
+            out.append(Place(rect, names, press, not untold))
         return out
 
-    return _in_time(look, timeout_s, f"the buttons of window {root_hwnd:#x}")
+    return _in_time(look, timeout_s, f"what window {root_hwnd:#x} shows")
 
 
 def seen_at(el: Element) -> tuple[str, Rect | None]:
