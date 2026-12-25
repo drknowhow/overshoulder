@@ -152,7 +152,6 @@ _SCOPE_ESCAPES = [
     frozenset({_VK_CTRL, _VK_SHIFT, _VK_ESC}), frozenset({_VK_CTRL, _VK_ALT, _VK_DEL}),
 ]
 _CONSEQUENTIAL_KEYS = [
-    frozenset({_VK_CTRL, _VK_ENTER}),
     # save (over a file), close a tab or window, quit the app
     frozenset({_VK_CTRL, _VK_S}), frozenset({_VK_CTRL, _VK_W}), frozenset({_VK_CTRL, _VK_SHIFT, _VK_W}),
     frozenset({_VK_CTRL, _VK_Q}),
@@ -397,7 +396,11 @@ def approval_reason(action: str, target_name: str = "", params: dict | None = No
         combo = str(params.get("combo", ""))
         keys = combo_keys(combo)
         # Delete and F4 do that whatever else is held down with them.
-        if keys in _CONSEQUENTIAL_KEYS or _VK_DEL in keys or _VK_F4 in keys and keys & {_VK_ALT, _VK_CTRL}:
+        if _VK_DEL in keys:
+            return f"hotkey {combo}, which may delete something"
+        if keys == {_VK_CTRL, _VK_ENTER}:
+            return f"hotkey {combo}, which may send something"
+        if keys in _CONSEQUENTIAL_KEYS or _VK_F4 in keys and keys & {_VK_ALT, _VK_CTRL}:
             return f"hotkey {combo}"
         if _is_enter(keys) and focused_type.lower() in TEXT_FIELDS:
             return f"Enter in a text field {MAY_SUBMIT}"

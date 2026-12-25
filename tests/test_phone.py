@@ -20,6 +20,7 @@ from test_gateway import FakeScope, ok_checks  # noqa: E402
 from overshoulder import approvals, phone, settings_page  # noqa: E402
 from overshoulder.driver.windows import Rect  # noqa: E402
 from overshoulder.gateway import errors as E  # noqa: E402
+from overshoulder.gateway import policy  # noqa: E402
 from overshoulder.gateway.core import Target, gateway_for_tests  # noqa: E402
 
 REQUEST = {"kind": "action", "client": "agent-a", "action": "click", "reason": "click on 'Send'",
@@ -500,6 +501,39 @@ def test_what_can_not_be_undone_is_asked_at_the_pc_alone(monkeypatch, ntfy, reas
     request = {"kind": "action", "client": "claude 1", "reason": reason}
     assert a.approve(request) and request.get("only_here", False) is at_the_pc
     assert boxes == ["" if at_the_pc else "your phone (ntfy)"] and bool(ntfy.messages) is not at_the_pc
+
+
+@pytest.mark.parametrize("combo", ["delete", "del", "shift+delete", "shift+del", "ctrl+enter"])
+def test_a_key_that_deletes_or_sends_is_final_however_it_is_spelled(combo):
+    reason = policy.approval_reason("hotkey", params={"combo": combo})
+    assert policy.cannot_be_undone({"kind": "action", "reason": reason})
+
+
+def test_a_question_that_was_closed_while_the_phone_was_being_reached_is_not_sent(ntfy, monkeypatch):
+    channel, stop = phone.Ntfy(ntfy_settings(ntfy.base)), threading.Event()
+    connect = channel._stream
+    monkeypatch.setattr(channel, "_stream", lambda since: (connect(since), stop.set())[0])
+    q = phone.make_question(dict(REQUEST), phone.PhoneSettings(), 10)
+    assert channel.ask(q, stop) is None and not ntfy.messages
+
+
+def test_the_time_between_two_questions_counts_from_when_the_phone_rang(monkeypatch):
+    monkeypatch.setattr(approvals, "PHONE_GAP_S", 0.4)
+    rang = []
+
+    class Slow(Fake):
+        def ask(self, q, stop):
+            time.sleep(0.3)  # the line
+            self.sent_at = time.monotonic()
+            rang.append(self.sent_at)
+            return True
+
+    monkeypatch.setattr(approvals, "DesktopBox", lambda also="": Fake("desktop", None))
+    monkeypatch.setattr(approvals.phone, "channels_for", lambda s: [Slow("ntfy", True)])
+    a = approvals.SettingsApprover(load=lambda: phone.PhoneSettings(timeout_s=10))
+    for _ in range(2):
+        assert a.approve({"kind": "lease", "reason": "the whole screen"})
+    assert rang[1] - rang[0] > 0.65
 
 
 def test_the_phone_gets_its_questions_some_seconds_apart(monkeypatch):

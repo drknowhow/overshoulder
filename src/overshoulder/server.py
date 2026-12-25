@@ -171,10 +171,11 @@ class Daemon:
         st.load_or_default()  # records the settings as they are as the last good ones
         phone.load()  # makes the phone secrets now, so making them later is not a change
         box = MessageBoxApprover()
+        gw.boxes.append(box)
 
         def ask_box(req):  # True, False, or None when the box closed unanswered
-            box.approve(req)
-            return box.last.get("answer")
+            yes = box.approve(req)
+            return yes if req.get("answered_by") else None
 
         g = ConfigGuard({"settings": st.settings_path(), "phone": phone.phone_path(), "clients": gw.registry.path},
                         ask or ask_box, lambda r: gw.pause(r, "config"), lambda r: gw.unpause("config"),
@@ -534,6 +535,10 @@ class Daemon:
                         silent_since = None
                     if pauses:
                         raise WaitError(f"agents are paused ({next(iter(pauses.values()))}), so the wait stopped")
+                    try:
+                        d.gw.leases.check_stopped(request, client.name)
+                    except Paused as e:
+                        raise WaitError(str(e)) from e
                     return (st.load_or_default(), d.gw.hidden_for(client.name, request).deny_processes,
                             d.gw.registry.wait_roots_for(d.gw.registry.get(client.name)),
                             d.svc.busy_windows(request))

@@ -181,11 +181,14 @@ class LeaseManager:
                 self._stopped.remove(s)
                 self._noes.pop(s, None)
 
-    def _check_stopped(self, agent: str | Session, new: bool = False) -> None:
-        """new: a session that begins. While another one of its client is stopped, that may be the same agent."""
-        for s in self._stopped:
-            if s == agent or new and isinstance(s, Session) and isinstance(agent, Session) and s.client == agent.client:
-                raise Paused(STOPPED.format(s.label if isinstance(s, Session) else s))
+    def check_stopped(self, request: Request | None, client: str) -> None:
+        """Raise Paused if the one who makes this request is stopped. One without a session, or with a new one, may be
+        any agent of its client."""
+        with self._lock:
+            known = request.session if request and not request.new else None
+            for s in self._stopped:
+                if s == (known or client) or known is None and isinstance(s, Session) and s.client == client:
+                    raise Paused(STOPPED.format(s.label if isinstance(s, Session) else s))
 
     # -- holder operations ---------------------------------------------------------------------
 
@@ -263,7 +266,7 @@ class LeaseManager:
                 if not request.session or request.session.client != client:
                     raise LeaseInvalid("take_scope needs a session for this client")
             owner = request.session if request else client
-            self._check_stopped(owner, new=bool(request and request.new))
+            self.check_stopped(request, client)
             a = self._active
             if a and (a.session or a.client) != owner:
                 hint = (". Another session of this client holds the desktop. If it is yours, use its session key"
@@ -321,7 +324,7 @@ class LeaseManager:
             if a is None or a.id != lease_id or a.client != client:
                 raise LeaseInvalid("not the active lease for this client")
             self._check_paused(human_ok)
-            self._check_stopped(a.session or a.client)
+            self.check_stopped(Request(0, a.session), client)
             return a
 
     def _check_paused(self, human_ok: bool) -> None:

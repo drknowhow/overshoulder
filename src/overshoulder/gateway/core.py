@@ -18,6 +18,7 @@ import re
 import string
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -55,7 +56,7 @@ from overshoulder.gateway.errors import (
 from overshoulder.gateway.lease import DEFAULT_TTL_S, HUMAN_PAUSE, PANIC_SUFFIX, STOPPED, LeaseManager, Request
 from overshoulder.gateway.limits import PROCESS_NAMES, LeaseLimits, Limits, NarrowedScope
 from overshoulder.gateway.log import ActionLog
-from overshoulder.gateway.presence import Presence
+from overshoulder.gateway.presence import LEFT_S, Presence
 from overshoulder.profiles import ProfileStore
 
 PANIC_FILE = "panic.json"  # beside the client file; Gateway.write_panic and _kept_panic know what is in it
@@ -437,7 +438,7 @@ class Checks:
     # The window the person works in, which is not always the one in front, and a watch for what they do in any
     # (Presence).
     persons_window: Callable[[], int] | None = None
-    watch_acts: Callable[[Callable[[int], None]], Callable[[], None] | None] = acts.watch
+    watch_acts: Callable[[Callable[[int, bool], None]], Callable[[], None] | None] = acts.watch
     bring_forward: Callable[[int], bool] = _bring_forward
     desk_state: Callable[[], Any] = _desk_state
     restore_desk: Callable[[Any], dict] = _restore_desk
@@ -621,6 +622,9 @@ class Gateway:
         self._returning = threading.Lock()  # held while one of them is given back
         # The windows that are active behind the person's own, and the lease each is for.
         self._own_focus: dict[int, str] = {}
+        # Where the person was in the last leases that ended, and when that was: the next one for such a window goes on
+        # from there.
+        self._presences: deque[tuple[float, Presence]] = deque(maxlen=8)
         self._focus_lock = threading.Lock()
         # App profiles (learn.py): a lease's action rows are kept with it and learned from when it ends.
         self.profiles = profiles or ProfileStore(default_home())
@@ -628,6 +632,7 @@ class Gateway:
         self.leases.on_end = self._lease_ended
         # Keeps the config the person accepted and asks about changes that widen it (gateway.guard).
         self.config_guard = config_guard
+        self.boxes: list[Any] = []  # what asks the person besides the approver; a panic closes these questions too
         # A panic is kept here until the person lifts it, so that restarting the gateway does not.
         self._panic_file = self.registry.path.parent / PANIC_FILE
         self._panic_lock = threading.Lock()
@@ -675,7 +680,8 @@ class Gateway:
                                  + (f" (limits: {eff.describe()})" if eff else ""),
                        **self._asked_about(scope, None)}
                 with self.leases.scope_question(request):
-                    self.ask(req, agent or client.name, lambda: self.leases.check_turn(client.name, request))
+                    self.ask(req, agent if agent and not request.new else client.name,
+                             lambda: self.leases.check_turn(client.name, request))
                 approved_by = req.get("answered_by")
             self.checks.follow_focus()
             if agent and self.registry.authenticate(token).token_sha256 != agent.credential:
@@ -683,13 +689,21 @@ class Gateway:
             renew = bool(held and held.meta.get("scope_spec") == scope_spec
                          and held.meta.get("session_limits") == session
                          and getattr(held.scope, "binding", None) == binding)
-            lease = self.leases.acquire(client.name, scope, ttl_s, request=request, renew=renew)
+            presence = Presence(scope, self.checks.persons_window, self.checks.person_idle_s)
+            end = self._watch_for(presence)  # before the last lease ends, so that nothing falls in between
+            try:
+                lease = self.leases.acquire(client.name, scope, ttl_s, request=request, renew=renew)
+            except BaseException:
+                end and end()
+                raise
             if held and lease.id != held.id:
                 self._give_back(held.id)
-            if "presence" not in lease.meta:
-                presence = Presence(scope, self.checks.persons_window, self.checks.person_idle_s)
-                end = lease.meta["end_watch"] = self.checks.watch_acts(presence.did)
-                lease.meta["presence"] = presence if end else None
+            if "presence" in lease.meta:  # it goes on
+                end and end()
+            else:
+                for ended, before in list(self._presences):
+                    presence.take_over(before, time.monotonic() - ended < LEFT_S)
+                lease.meta["presence"], lease.meta["end_watch"] = presence if end else None, end
                 if end and self.leases.active() is not lease:
                     end()
             lease.meta["scope_spec"] = scope_spec
@@ -731,6 +745,18 @@ class Gateway:
         self.log.write("lease_released", client=held.label if held and held.id == lease_id else client.name,
                        lease=lease_id)
 
+    def _watch_for(self, presence: Presence) -> Callable[[], None] | None:
+        """Tell it what the person does from now on. Answering a question in Overshoulder's own box is no part of it.
+        Returns how to end that, or None if Windows doesn't let us watch."""
+        return self.checks.watch_acts(
+            lambda hwnd, scrolled: None if self.checks.pid_of(hwnd) in self.protected_pids
+            else presence.did(hwnd, scrolled))
+
+    def _windows_of(self, scope, targets: list[Target], focus: dict | None = None) -> tuple[int, ...]:
+        """The top-level windows that an action is for."""
+        found = [t.hwnd or self._point_window(scope, t) for t in targets] + [(focus or {}).get("hwnd")]
+        return tuple({self.checks.root_of(h) or h for h in found if h})
+
     def _after_the_person(self, lease, client: str, windows: tuple[int, ...]) -> None:
         """An agent's window is the person's as long as they are in it. Wait until they have left. If they used it since
         the agent last looked, it has to look again."""
@@ -745,9 +771,13 @@ class Gateway:
                                    "else first, or ask them; you go on when they have left it")
             self.leases.heartbeat_unchecked(lease.id, client)
             time.sleep(0.1)
+        self._must_look(presence, windows, "nothing was sent")
+
+    @staticmethod
+    def _must_look(presence: Presence, windows: tuple[int, ...], so: str) -> None:
         if presence.unseen(windows):
-            raise LookFirst("the person has used this window since you last looked at it, so nothing was sent. Look "
-                            "first (observe, find, read or screenshot), then decide what is still to do")
+            raise LookFirst(f"the person has used this window since you last looked at it, so {so}. Look first "
+                            "(observe, find, read or screenshot), then decide what is still to do")
 
     def _yields(self) -> bool:
         return getattr(self.settings_source(), "yield_window", True)
@@ -770,6 +800,7 @@ class Gateway:
         threading.Thread(target=self._leave_focus, args=(lease.id,), name="overshoulder-focus", daemon=True).start()
         if end := lease.meta.pop("end_watch", None):
             end()
+            self._presences.append((time.monotonic(), lease.meta["presence"]))
         # End callbacks run under the lease lock. Joining the encoder here would block panic.
         if finish := lease.meta.pop("finish_recording", None):
             threading.Thread(target=finish, name="finish-recording", daemon=True).start()
@@ -848,8 +879,9 @@ class Gateway:
         with self._panic_lock:
             lease = self.leases.panic(reason)
             self._keep_panic(reason)
-        if cancel := getattr(self.approver, "cancel", None):
-            cancel()
+        for box in (self.approver, *self.boxes):
+            if cancel := getattr(box, "cancel", None):
+                cancel()
         self.log.note("lease_revoked", reason=reason, lease=getattr(lease, "id", None),
                       client=getattr(lease, "label", None))
 
@@ -1026,9 +1058,7 @@ class Gateway:
                         or policy.approval_reason(action, params=params, focused_type=focused_type)
                 else:
                     reason = self._press_reason(scope, action, named) if named is not None else None
-                windows = tuple({self.checks.root_of(h) or h for h in (
-                    *(t.hwnd for t in (target, to_target) if t is not None),
-                    (focus_info or {}).get("hwnd") if target is None else None) if h})
+                windows = self._windows_of(scope, [t for t in (target, to_target) if t is not None], focus_info)
                 self._after_the_person(lease, client.name, windows)
                 new_dialogs = self._file_dialogs(scope, lease, action, params,
                                                  [t for t in (target, to_target) if t is not None], focus_info)
@@ -1066,7 +1096,7 @@ class Gateway:
                 x, y = shown.point()
                 self.pointer = {"x": x, "y": y, "action": action, "client": lease.label, "lease": lease.id,
                                 "at": time.time()}
-            params["abort"] = lambda: self._check_background(lease_id, client.name, scope, windows)
+            params["abort"] = lambda: self._check_background(lease_id, client.name, scope, windows, read_only)
             params["gate"] = lambda: self._gate(token, lease_id, client.name, scope, action, read_only,
                                                  [t for t in (target, to_target) if t is not None], approved,
                                                  (target, to_target), focused=bool(params.get("focused")),
@@ -1078,7 +1108,7 @@ class Gateway:
                 scope, action, target, lease_id, client.name, to_target,
                 (params, reason or "") if action in KEYBOARD_ACTIONS else None,
                 (lambda: self._judge_again(scope, action, target, to_target, reason or ""))
-                if action in MOUSE_ACTIONS and target is not None else None)
+                if action in MOUSE_ACTIONS and target is not None else None, params["abort"])
             if target is not None and target.kind == "element":  # it may have moved, as when the app scrolls to it
                 params["judge"] = lambda to=0: self._judge_again(scope, action, replace(target, rect=None), None,
                                                                  reason or "", params, to)
@@ -1101,7 +1131,7 @@ class Gateway:
                 raise
             if action in LOOKS:
                 if presence:
-                    presence.looked(before)
+                    presence.looked(before, self._windows_of(scope, [target]) if target is not None else ())
                 for x in done:
                     x.looked = True
             elif not read_only:  # done with their input, it takes another direct try before it may have that again
@@ -1416,15 +1446,20 @@ class Gateway:
                 return {}
         return {}
 
-    def _check_background(self, lease_id: str, client: str, scope, windows: tuple[int, ...] = ()) -> None:
+    def _check_background(self, lease_id: str, client: str, scope, windows: tuple[int, ...] = (),
+                          read_only: bool = False) -> None:
         """Stop check between steps of background work. A panic, revoke or operator pause stops it. The
-        person using the PC does not, unless they are working in the agent's own window."""
+        person using the PC does not, unless they are or were in the agent's own window."""
         lease = self.leases.check(lease_id, client, human_ok=True)
+        if read_only or not self._yields():
+            return
         presence = lease.meta.get("presence")
-        if self._yields() and (presence.here(windows) if presence else  # without a watch any input of theirs counts
-                               self.leases.human_paused() and self._scope_in_front(scope)):
+        if presence.here(windows) if presence else (  # without a watch any input of theirs counts
+                self.leases.human_paused() and self._scope_in_front(scope)):
             raise PersonActive("the person is working in this window, so the agent stopped. Look first (observe, find, "
                                "read or screenshot) before you go on")
+        if presence:
+            self._must_look(presence, windows, "the agent stopped")
 
     def _facts(self, scope, target: Target | None, to_target: Target | None, action: str,
                read_label: bool = False) -> dict:
@@ -1468,7 +1503,7 @@ class Gateway:
         the person's limits as they are now; the scope and the desktop; Overshoulder's own windows. A call
         already handed to Windows cannot be taken back; this narrows the window, it does not close it.
         focused: the target has got the focus since it was approved, and the app may have scrolled to it."""
-        self._check_background(lease_id, client_name, scope, windows)
+        self._check_background(lease_id, client_name, scope, windows, read_only)
         self.check_config()
         if self.registry.authenticate(token).name != client_name:
             raise Unauthorized("the client's token changed while the action ran")
@@ -1487,6 +1522,7 @@ class Gateway:
             if focused:
                 bound = tuple(t and replace(t, rect=None) for t in bound)
             _same_as_approved(approved["facts"], self._facts(scope, *bound, action), moved=focused)
+        self._check_background(lease_id, client_name, scope, windows, read_only)  # all that can take a while
 
     def _scope_in_front(self, scope) -> bool:
         fg = self.checks.foreground()
@@ -1497,10 +1533,10 @@ class Gateway:
 
     def _borrow(self, scope, action: str, target: Target | None, lease_id: str, client: str,
                 to_target: Target | None = None, keys: tuple[dict, str] | None = None,
-                judge: Callable[[], None] | None = None) -> Borrow:
+                judge: Callable[[], None] | None = None, stop: Callable[[], None] = lambda: None) -> Borrow:
         """Open a Borrow of the person's mouse and keyboard for one action. keys: for one that presses keys, its
         params and what the person was asked about it. judge: for one of the mouse, checks after a wait for the
-        person that it still hits what it was judged by."""
+        person that it still hits what it was judged by. stop: raises if they were in the agent's window meanwhile."""
         s = self.settings_source()
         if s.input_mode == "never":
             raise NeedsRealInput(
@@ -1542,6 +1578,7 @@ class Gateway:
                     "borrowed. Use a ref with invoke, select or set_value, or method='background'")
             b.report["brought_forward"] = self._bring_scope_forward(scope, target)
             b.abort()  # that can take a while, and they may be back
+            stop()
             fg = self.checks.foreground()
             b.front = (self.checks.root_of(fg) or fg) if fg else 0
         except BaseException:

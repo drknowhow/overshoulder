@@ -136,6 +136,9 @@ class Question:
     title: str = ""  # only when the person shares window titles
     screenshot: bytes | None = None  # PNG, only when the person shares screenshots
 
+    def closed(self, stop: threading.Event) -> bool:
+        return stop.is_set() or self.expires_at <= time.time()
+
 
 def _whole(text: object) -> str:
     """The text without half characters: apps cut names in the middle of an emoji, and such a question could not be
@@ -384,8 +387,11 @@ class Ntfy:
             return None
         threading.Thread(target=self._read, args=(resp, q.id, got), daemon=True).start()
         try:
+            if q.closed(stop):  # connecting can take a while
+                return None
             try:
                 self.publish(q, confirm)
+                self.sent_at = time.monotonic()
             except (OSError, ChannelError) as e:
                 self.last_error = str(e)
                 return None
@@ -462,10 +468,13 @@ class Webhook:
             return None
 
     def ask(self, q: Question, stop: threading.Event) -> bool | None:
+        if q.closed(stop):
+            return None
         answered = None
         try:
             try:
                 status, body = self._post(self.payload(q))
+                self.sent_at = time.monotonic()
             except OSError as e:
                 self.last_error = f"webhook unreachable: {e}"
                 return None

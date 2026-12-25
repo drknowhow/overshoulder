@@ -24,7 +24,8 @@ HWND_MESSAGE = -3
 RID_INPUT = 0x10000003
 RIDEV_INPUTSINK = 0x100  # also while other programs are in front
 MOUSE, KEYBOARD = (0x01, 0x02), (0x01, 0x06)  # usage page and usage
-PRESSED = 0x0155 | 0x0C00  # a button of the mouse that went down, or the wheel
+CLICKED = 0x0155  # a button of the mouse that went down
+PRESSED = CLICKED | 0x0C00  # or the wheel
 KEY_UP = 0x01
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -86,35 +87,37 @@ def window_of(raw: RAWINPUT, held: Callable[[int], bool] = _held) -> int:
 
 
 class Acts:
-    """Calls each did(window) that watches, on a thread of its own, for everything the person does."""
+    """Calls each did(window, scrolled) that watches, on a thread of its own, for everything the person does. Whoever
+    comes when nobody watches gets a new thread and list, so that nothing from before reaches them."""
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._told: list[Callable[[int], None]] = []
+        self._told: list[Callable[[int, bool], None]] = []
         self._tid = 0
 
-    def watch(self, did: Callable[[int], None]) -> Callable[[], None] | None:
+    def watch(self, did: Callable[[int, bool], None]) -> Callable[[], None] | None:
         """Returns how to end it, or None if Windows doesn't let us watch."""
         with self._lock:
             self._told.append(did)
             if len(self._told) == 1:
                 ready = threading.Event()
-                threading.Thread(target=self._run, args=(ready,), name="overshoulder-acts", daemon=True).start()
+                threading.Thread(target=self._run, args=(ready, self._told), name="overshoulder-acts",
+                                 daemon=True).start()
                 ready.wait(5)
             if not self._tid:
                 self._told.remove(did)
                 return None
         return lambda: self._end(did)
 
-    def _end(self, did: Callable[[int], None]) -> None:
+    def _end(self, did: Callable[[int, bool], None]) -> None:
         with self._lock:
             if did in self._told:
                 self._told.remove(did)
                 if not self._told:
                     user32.PostThreadMessageW(self._tid, WM_QUIT, 0, 0)
-                    self._tid = 0
+                    self._tid, self._told = 0, []
 
-    def _run(self, ready: threading.Event) -> None:
+    def _run(self, ready: threading.Event, told: list[Callable[[int, bool], None]]) -> None:
         hwnd = user32.CreateWindowExW(0, "Static", None, 0, 0, 0, 0, 0, HWND_MESSAGE, None, None, None)
         devices = (_DEVICE * 2)(*(_DEVICE(*kind, RIDEV_INPUTSINK, hwnd) for kind in (MOUSE, KEYBOARD)))
         try:
@@ -129,18 +132,20 @@ class Acts:
                     size = wt.UINT(ctypes.sizeof(raw))
                     if user32.GetRawInputData(msg.lParam, RID_INPUT, ctypes.byref(raw), ctypes.byref(size),
                                               ctypes.sizeof(_HEADER)) != 0xFFFFFFFF:
-                        self._tell(raw)
+                        self._tell(raw, told)
                 user32.DispatchMessageW(ctypes.byref(msg))
         finally:
             ready.set()
             if hwnd:
                 user32.DestroyWindow(hwnd)
 
-    def _tell(self, raw: RAWINPUT) -> None:
+    @staticmethod
+    def _tell(raw: RAWINPUT, told: list[Callable[[int, bool], None]]) -> None:
         try:
             if hwnd := window_of(raw):
-                for did in list(self._told):
-                    did(hwnd)
+                scrolled = raw.header.type == 0 and not raw.body.mouse.buttons & CLICKED
+                for did in list(told):
+                    did(hwnd, scrolled)
         except Exception:  # the next one still counts
             log.exception("could not tell what the person did")
 

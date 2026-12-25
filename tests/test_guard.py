@@ -470,6 +470,32 @@ def test_the_daemons_box_reports_a_timeout_as_no_answer(monkeypatch, daemon):  #
         d.stop()
 
 
+def test_a_panic_closes_the_question_about_the_settings_too(monkeypatch, daemon):  # noqa: F811
+    from overshoulder import approvals
+    d, _, _ = daemon
+    open_, closed, answers = threading.Event(), threading.Event(), []
+
+    def ask(self, q, stop):
+        open_.set()
+        if stop.wait(5):
+            closed.set()
+        return None
+
+    monkeypatch.setattr(approvals.DesktopBox, "ask", ask)
+    monkeypatch.setattr(d.gw.log, "note", lambda event, **k: answers.append(event))
+    g = d.start_config_guard(poll_s=60)
+    g.ask_again_s = 0.01
+    try:
+        assert open_.wait(5)
+        d.gw.panic("test")
+        assert closed.wait(1)
+        monkeypatch.setattr(approvals.DesktopBox, "ask", lambda self, q, stop: True)
+        g.wait(10)
+        assert "config_unanswered" in answers and "panic" in d.gw.status()["pauses"]
+    finally:
+        d.stop()
+
+
 def test_accepted_holds_back_a_widening_change_until_the_person_says_yes(tmp_path):
     gate = threading.Event()
     ev = Events(answer=lambda req: gate.wait(5))

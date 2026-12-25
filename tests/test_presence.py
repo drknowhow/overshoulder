@@ -10,9 +10,11 @@ from test_gateway import Clock, FakeScope, ok_checks
 from overshoulder import settings as st
 from overshoulder.driver import acts
 from overshoulder.driver.input import OURS
+from overshoulder.driver.windows import Rect
 from overshoulder.gateway import errors as E
 from overshoulder.gateway import policy
 from overshoulder.gateway.core import Target, gateway_for_tests
+from overshoulder.gateway.limits import Limits
 from overshoulder.gateway.presence import LEFT_S, SWITCH_S, Presence
 
 THEIRS, AGENTS, DIALOG, BOX = 0x99, 0x10, 0x11, 0x77
@@ -31,11 +33,11 @@ class Desk:
     def move(self):
         self.at = self.clock()
 
-    def use(self, window=None, in_front=True):
-        """Click in a window or type in it."""
+    def use(self, window=None, in_front=True, scrolled=False):
+        """Click in a window, type in it or turn the wheel over it."""
         self.move()
         for did in list(self.told):
-            did(window or self.window)
+            did(window or self.window, scrolled)
         self.window = window if window and in_front else self.window
 
     def idle_s(self):
@@ -106,6 +108,39 @@ def test_going_away_without_a_click_is_leaving_too():
     assert not p.here() and p.unseen()
 
 
+def test_the_wheel_brings_nothing_in_front_and_they_are_there_all_the_same():
+    p, desk, clock = presence()
+    desk.use(AGENTS, in_front=False, scrolled=True)
+    clock.t += SWITCH_S + 5
+    assert p.here(), "their own window was in front before and still is"
+    desk.window = 0x55
+    assert not p.here()
+
+
+def test_a_look_at_one_window_of_the_screen_says_nothing_about_the_next():
+    p, desk, clock = presence(owned=(AGENTS, DIALOG), window_scope=False)
+    desk.use(AGENTS)
+    desk.use(DIALOG)
+    p.looked(p.count, [DIALOG])
+    assert p.unseen([AGENTS]) and not p.unseen([DIALOG])
+    p.looked(p.count)
+    assert not p.unseen([AGENTS])
+
+
+def test_a_new_lease_for_the_window_goes_on_where_the_last_one_was():
+    before, desk, clock = presence()
+    clock.t += 1
+    desk.use(AGENTS)
+    elsewhere, now, later = (Presence(before._scope, lambda: desk.window, desk.idle_s, clock) for _ in range(3))
+    elsewhere._scope = FakeScope(owned=(0x55,))
+    elsewhere.take_over(before, there=True)
+    assert not elsewhere.here() and not elsewhere.unseen()
+    now.take_over(before, there=True)
+    assert now.here() and now.unseen()
+    later.take_over(before, there=False)
+    assert not later.here() and not later.unseen(), "the one before has it now"
+
+
 def test_a_dialog_of_the_app_is_the_same_place():
     p, desk, clock = presence()
     clock.t += 1
@@ -161,19 +196,42 @@ def test_the_watch_runs_for_as_long_as_someone_wants_it():
         return [t for t in threading.enumerate() if t.name == "overshoulder-acts"]
 
     watch, seen = acts.Acts(), []
-    first, second = watch.watch(seen.append), watch.watch(lambda hwnd: None)
+    first, second = watch.watch(lambda hwnd, scrolled: seen.append(hwnd)), watch.watch(lambda hwnd, scrolled: None)
     assert first and second and len(threads()) == 1
     first()
     first()
     assert threads()
     second()
-    again = watch.watch(seen.append)  # at once, while the last thread may still be there
+    again = watch.watch(lambda hwnd, scrolled: seen.append(hwnd))  # at once, while the last thread may still be there
     assert again
     deadline = time.monotonic() + 5
     while len(threads()) > 1 and time.monotonic() < deadline:
         time.sleep(0.01)
     assert len(threads()) == 1
     again()
+
+
+def test_what_was_on_its_way_to_the_last_watch_does_not_reach_the_next_one(monkeypatch):
+    began, go_on, seen = threading.Event(), threading.Event(), []
+
+    def slow(raw):
+        began.set()
+        go_on.wait(5)
+        return AGENTS
+
+    watch = acts.Acts()
+    monkeypatch.setattr(watch, "_run", lambda ready, told: (setattr(watch, "_tid", 1), ready.set()))
+    monkeypatch.setattr(acts.user32, "PostThreadMessageW", lambda *a: 1)
+    monkeypatch.setattr(acts, "window_of", slow)
+    end = watch.watch(lambda *a: seen.append("last"))
+    t = threading.Thread(target=watch._tell, args=(_mouse(0x01), watch._told))
+    t.start()
+    assert began.wait(5)
+    end()
+    watch.watch(lambda *a: seen.append("next"))
+    go_on.set()
+    t.join(5)
+    assert not seen
 
 
 # -- what the gateway makes of it ----------------------------------------------------------------
@@ -292,3 +350,89 @@ def test_a_yes_in_front_of_the_agents_window_lets_the_step_go_on(driven):
         return {"background": True}
 
     assert act(perform, name="Delete")["ok"]
+
+
+@pytest.mark.parametrize("last_check", ["gate", "abort"])
+def test_a_panic_during_the_last_checks_still_stops_the_step(driven, last_check):
+    g, desk, act, _ = driven
+
+    def perform(target, params):
+        if last_check == "gate":
+            g.checks.desktop = lambda: g.panic("test")  # one that takes a while, after the look at the lease
+        else:
+            g.panic("test")
+        params[last_check]()
+        pytest.fail("agents are paused")
+
+    with pytest.raises(E.LeaseRevoked):
+        act(perform)
+
+
+def test_a_yes_does_not_cover_what_they_did_in_the_window_meanwhile(driven):
+    g, desk, act, _ = driven
+
+    def yes(req):
+        desk.use(AGENTS)
+        desk.use(THEIRS)
+        return True
+
+    g.approver = policy.CallbackApprover(yes)
+    with pytest.raises(E.LookFirst):
+        act(lambda t, p: p["gate"]() or pytest.fail("the window is another one now"), name="Delete")
+
+
+def test_their_own_mouse_is_not_borrowed_for_a_window_they_have_changed(driven):
+    g, desk, act, chosen = driven
+
+    def perform(target, params):
+        g._wait_for_person = lambda *a: desk.use(AGENTS) or desk.use(THEIRS) or 0.0
+        with params["borrow"]():
+            pytest.fail("the window is another one now")
+
+    with pytest.raises(E.LookFirst):
+        act(perform)
+
+
+def test_taking_the_window_again_does_not_send_them_away(tmp_path, monkeypatch):
+    monkeypatch.setattr("overshoulder.gateway.core.STILL_S", 0.2)
+    desk, scope = Desk(), FakeScope()
+    scope.binding = type("Binding", (), {"hwnd": AGENTS, "pid": 1, "process": "app.exe"})()
+    g = gateway_for_tests(tmp_path, checks=ok_checks(foreground=lambda: desk.window, person_idle_s=desk.idle_s,
+                                                     watch_acts=desk.watch),
+                          scope_factory=lambda spec: scope, human_wait_s=0.0,
+                          settings_source=lambda: st.Settings(input_mode="full"))
+    g.require_answer = lambda hwnd: None
+    token = g.registry.add("agent-a", window="allow")
+    client = g.registry.authenticate(token)
+    first = g.leases.request(client, None, start=True)
+    g.acquire(token, "window:16", request=first)
+    desk.use(AGENTS)
+    again = g.acquire(token, "window:16", limits=Limits(no_typing=True),
+                      request=g.leases.request(client, first.session.key))
+    assert again["lease_id"] != first.lease_id and len(desk.told) == 1
+    button = Target("element", rect=Rect(10, 10, 30, 30), name="Next", control_type="Button", hwnd=AGENTS, pid=1)
+    with pytest.raises((E.PersonActive, E.LookFirst)):
+        g.run(token, again["lease_id"], "click", lambda t, p: pytest.fail("they are in it"), target=button)
+
+
+def test_on_the_screen_a_point_belongs_to_the_window_under_it(tmp_path, monkeypatch):
+    monkeypatch.setattr("overshoulder.gateway.core.STILL_S", 0.2)
+    desk, scope = Desk(), FakeScope(owned=(AGENTS, DIALOG))
+    scope.kind, scope.binding = "screen", None
+    under = {20: AGENTS, 60: DIALOG}
+    g = gateway_for_tests(tmp_path, checks=ok_checks(foreground=lambda: desk.window, person_idle_s=desk.idle_s,
+                                                     watch_acts=desk.watch, window_under=lambda x, y: under[x]),
+                          scope_factory=lambda spec: scope, human_wait_s=0.0,
+                          settings_source=lambda: st.Settings(input_mode="full"))
+    token = g.registry.add("agent-a", window="allow", screen="allow")
+    lease = g.acquire(token, "screen:all")["lease_id"]
+    desk.use(AGENTS)
+
+    def click(x, sent):
+        return g.run(token, lease, "click", lambda t, p: sent.append(x) or {}, target=Target("point", x=x, y=20))
+
+    sent = []
+    with pytest.raises(E.PersonActive):
+        click(20, sent)
+    click(60, sent)
+    assert sent == [60]

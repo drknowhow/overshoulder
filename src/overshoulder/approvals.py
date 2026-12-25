@@ -173,10 +173,13 @@ class _Spaced:
 
     def ask(self, q: phone.Question, stop: threading.Event) -> bool | None:
         wait = self._rang.get(self.name, float("-inf")) + PHONE_GAP_S - time.monotonic()
-        if wait > 0 and (stop.wait(wait) or q.expires_at <= time.time()):
+        if wait > 0 and stop.wait(wait):
             return None
         self._rang[self.name] = time.monotonic()
-        return self._channel.ask(q, stop)
+        try:
+            return self._channel.ask(q, stop)
+        finally:  # a slow line may have let it ring much later
+            self._rang[self.name] = max(self._rang[self.name], getattr(self._channel, "sent_at", 0.0))
 
 
 class MessageBoxApprover(ApproverChain):
