@@ -772,7 +772,8 @@ class Gateway:
             lease.meta["log_text"] = bool(log_text)
             lease.meta["session_limits"] = session
             others = [a for a in self.leases.all() if a is not lease and not a.held and in_the_way(a.scope, scope)]
-            if lease is not held and (others or self.taken.had(scope) or held is not None and held.watches
+            if lease is not held and (others or self.taken.had(scope) or held is not None
+                                      and (held.watches or held.meta.get("unseen"))
                                       and in_the_way(held.scope, scope)):
                 lease.meta["unseen"] = True  # what they or another agent did there, this one may not have seen
             if self.taken.refuses(inner):  # they took it just now, and take_over() may not have found this lease

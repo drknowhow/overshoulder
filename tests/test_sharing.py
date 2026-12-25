@@ -162,6 +162,29 @@ def test_one_that_gets_the_turn_without_having_watched_looks_first_too(team):
     assert other.click()["ok"]
 
 
+def test_new_limits_do_not_replace_the_look(two):
+    one, other = two
+    with pytest.raises(E.LeaseBusy):
+        other.take()
+    one.take(watch=True)
+    other.take()
+    one.team.g.release(one.team.token, one.now.id)
+    other.take(limits={"no_typing": True})
+    with pytest.raises(E.LookFirst):
+        other.click()
+
+
+def test_one_that_watches_is_not_passed_over_in_the_queue(team, two):
+    one, other = two
+    third = Agent(team)
+    with pytest.raises(E.LeaseBusy):
+        other.take()
+    one.take(watch=True)
+    with pytest.raises(E.LeaseBusy, match="first in the queue"):
+        third.take()
+    assert other.take()
+
+
 def test_the_turn_does_not_pass_while_the_person_works_in_the_window(two):
     one, other = two
     lease = one.now

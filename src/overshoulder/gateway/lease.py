@@ -353,7 +353,7 @@ class LeaseManager:
                 # A retry without a key must not wait forever behind its own abandoned
                 # attempts. Never skip another client or a session that used its key.
                 if (isinstance(owner, Session) and isinstance(head, Session)
-                        and head.client == client and not head.returned):
+                        and head.client == client and not head.returned and head not in holders):
                     continue
                 # One that has a place needn't wait for one that can't have any now. The turn would stay with nobody.
                 if own is not None and head not in holders and self._places() <= len(self._leases):
