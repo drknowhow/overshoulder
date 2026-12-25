@@ -66,7 +66,7 @@ INSTRUCTIONS = """Overshoulder lets you see and operate desktop apps on this Win
    the target's own area ("area"); expect={"text_appears": "Saved"} checks with OCR that the words
    showed up, and expect={"area_changed": true} that the target's area changed.
 4. Typing goes to the focused control in your scope; pass ref to focus a control first.
-5. Refusals are deliberate (out_of_scope, denied, approval_denied, narrowed, paused, lease_revoked,
+5. Refusals are deliberate (taken_over, out_of_scope, denied, approval_denied, narrowed, paused, lease_revoked,
    needs_real_input, person_active, look_first): observe again or stop; never try to work around them. While the
    person uses the mouse or keyboard, background actions go on, but an action that needs their real
    input waits (up to ~30 s) for them to stop; person_active or paused after that means they are still
@@ -74,6 +74,8 @@ INSTRUCTIONS = """Overshoulder lets you see and operate desktop apps on this Win
    person can press the panic key at any time; after a panic only they can resume. They can also step
    into your window: nothing you send gets there until they have left it, and then look_first means that
    they changed it since you last looked: observe, and decide again what is still to do.
+   taken_over means that the person has the window for themselves now. You keep your place: try again later, or
+   ask them, and look at the window before you go on.
    approval_denied means No. Don't ask for the same thing in another way: after two No's in a row you
    are stopped until the person lets you go on.
    Three are about the app: no_answer means your action was sent once and may have worked, so look first
@@ -711,6 +713,8 @@ def serve(port: int = DEFAULT_PORT, listen_wsl: bool = False) -> None:
     daemon.start_config_guard()
     daemon.box_watch.start(daemon._stop)  # at start, then daily
     mcp = daemon.build()
+    from overshoulder.badge import Badges
+    Badges(daemon.gw.shown, daemon.gw.badge_pressed).start()
     from overshoulder.catalog import start_weekly_check
     start_weekly_check(daemon.svc.catalog, daemon.gw.settings_source)  # does nothing while the setting is off
     security = TransportSecuritySettings(

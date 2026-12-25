@@ -45,6 +45,16 @@ class Paused(GatewayError):
     code = "paused"
 
 
+class TakenOver(GatewayError):
+    """The person has this window for themselves until they hand it back."""
+    code = "taken_over"
+
+    def __init__(self, message: str = "the person has taken over this window. No agent can use it or see it until "
+                                      "they hand it back. Do something else meanwhile, or ask them; then look at the "
+                                      "window afresh"):
+        super().__init__(message)
+
+
 class Denied(GatewayError):
     """A hard deny: secure desktop, elevated window, password field. No grant unlocks these."""
     code = "denied"

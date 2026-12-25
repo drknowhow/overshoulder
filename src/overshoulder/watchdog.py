@@ -9,10 +9,10 @@
   person's real input (background work in the agent's own window goes on); it resumes by itself after
   a few idle seconds. Low-level hooks tell physical from injected input (LLKHF_INJECTED/LLMHF_INJECTED),
   so the agent's own SendInput never trips it.
-- An outline around the active scope (green driving, amber while the person is using the PC, red
-  stopped), and the agent's own pointer where it last acted, so the person can see what the agent does
-  in the background without it ever touching their cursor. Both are click-through and excluded from
-  screen capture, so they never appear in recordings.
+- An outline around each agent's window, in the agent's colour (amber while it waits for the person, red
+  while it is stopped), and the agent's own pointer where it last acted, so the person can see what the
+  agent does in the background without it ever touching their cursor. Both lie right over that window,
+  let clicks through and are excluded from screen capture, so they never appear in recordings.
 
 It talks to the daemon over the operator endpoints. Its sign of life carries its pid, so that agents can
 never click or type into its windows.
@@ -33,6 +33,7 @@ import urllib.request
 from dataclasses import dataclass
 
 from overshoulder import __version__, brand  # noqa: E402
+from overshoulder.driver import overlay  # noqa: E402
 from overshoulder.gateway.lease import HUMAN_PAUSE as HUMAN_REASON  # noqa: E402
 
 # -- decisions (pure, unit-tested) ---------------------------------------------------------------
@@ -102,9 +103,21 @@ def pointer_target(agent: dict | None, now: float) -> tuple[int, int] | None:
     return int(p["x"]), int(p["y"])
 
 
-def outline_colour(status: dict) -> str:
-    paused = status.get("paused")
-    return brand.SCOPE_GREEN if not paused else brand.PAUSED_AMBER if paused == HUMAN_REASON else brand.STOP_RED
+def outline_colour(agent: dict, status: dict) -> str:
+    """The agent's own colour while it works. Amber while it waits for the person, red while it is stopped."""
+    state = agent.get("state")
+    if state is None:  # from a gateway of 0.1
+        paused = status.get("paused")
+        state = "works" if not paused else "waits" if paused == HUMAN_REASON else "stopped"
+    if state in ("waits", "stopped"):
+        return brand.PAUSED_AMBER if state == "waits" else brand.STOP_RED
+    return brand.agent_colour(agent.get("place", 0))
+
+
+def is_shown(agent: dict) -> bool:
+    """Whether to draw an agent now: not on a window that is the person's, nor on one that can't be seen."""
+    hwnd = (agent.get("scope") or {}).get("hwnd")
+    return agent.get("state") != "yours" and (not hwnd or overlay.on_screen(hwnd))
 
 
 # -- daemon client -------------------------------------------------------------------------------
@@ -332,29 +345,32 @@ class PanicKey:
 # -- outline overlay (tkinter, main thread) -------------------------------------------------------
 
 GWL_EXSTYLE = -20
-WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_EX_TOPMOST = 0x80000, 0x20, 0x8
+WS_EX_LAYERED, WS_EX_TRANSPARENT = 0x80000, 0x20
 WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE = 0x80, 0x8000000
-WDA_EXCLUDEFROMCAPTURE = 0x11
 KEY = "#ff00fe"  # transparent colour key
 BORDER = 4
-POINTER_COLOUR = brand.AGENT_BLUE  # the agent's pointer: blue, so it never reads as the person's own cursor
 POINTER_SIZE = 40
 POINTER_SHAPE = [(0, 0), (0, 17), (4.5, 13), (7.5, 20), (10, 19), (7, 12), (13, 12)]
 
 
+def _hwnd(tk_window) -> int:
+    return user32.GetParent(tk_window.winfo_id()) or tk_window.winfo_id()
+
+
 def _click_through(tk_window) -> None:
-    hwnd = user32.GetParent(tk_window.winfo_id()) or tk_window.winfo_id()
+    hwnd = _hwnd(tk_window)
     style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-    user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST
-                          | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
-    user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+    user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW
+                          | WS_EX_NOACTIVATE)
+    overlay.claim(hwnd)
 
 
 class OnScreen:
-    """What the person sees of one agent: an outline around its window, and its pointer where it last acted. Both let
-    clicks through and are left out of screenshots."""
+    """What the person sees of one agent, in its colour: an outline around its window, and its pointer where it last
+    acted. Both let clicks through and are left out of screenshots. They lie right over that window, so what covers it
+    covers them."""
 
-    def __init__(self, root):
+    def __init__(self, root, place: int = 0):
         import tkinter as tk
         self.root = root
         self.frame, self.canvas = self._window(tk)
@@ -363,7 +379,7 @@ class OnScreen:
         # A small window whose top-left pixel is the arrow's tip.
         self.pointer, canvas = self._window(tk, width=POINTER_SIZE, height=POINTER_SIZE)
         canvas.pack()
-        canvas.create_polygon([c * 1.6 + 2 for xy in POINTER_SHAPE for c in xy], fill=POINTER_COLOUR,
+        canvas.create_polygon([c * 1.6 + 2 for xy in POINTER_SHAPE for c in xy], fill=brand.agent_colour(place),
                               outline="white", width=2)
         self.pointer.geometry(f"{POINTER_SIZE}x{POINTER_SIZE}+0+0")
         self.at = self.start = self.to = None  # where the pointer is, and what it glides from and to
@@ -376,14 +392,18 @@ class OnScreen:
     def _window(self, tk, **size):
         window = tk.Toplevel(self.root)
         window.overrideredirect(True)
-        window.attributes("-topmost", True)
         window.configure(bg=KEY)
         window.attributes("-transparentcolor", KEY)
         return window, tk.Canvas(window, bg=KEY, highlightthickness=0, **size)
 
-    def draw(self, agent: dict | None, colour: str) -> None:
-        self._draw_outline((agent or {}).get("bounds"), colour)
+    def draw(self, agent: dict | None, status: dict) -> None:
+        agent = agent if agent and is_shown(agent) else {}
+        self._draw_outline(agent.get("bounds"), outline_colour(agent, status))
         self._draw_pointer(pointer_target(agent, time.time()))
+        target = (agent.get("scope") or {}).get("hwnd") or 0
+        for window, shown in ((self.frame, self.geom), (self.pointer, self.at)):
+            if shown is not None:
+                overlay.put_over(_hwnd(window), target)
 
     def _draw_outline(self, bounds, colour: str) -> None:
         if not bounds:
@@ -469,9 +489,9 @@ def run(port: int | None = None, hotkey: str = DEFAULT_HOTKEY, idle_resume_s: fl
             op.resume_human()
         agents = agents_in(status)
         for place in agents.keys() - shown.keys():
-            shown[place] = OnScreen(root)
+            shown[place] = OnScreen(root, place)
         for place, view in shown.items():
-            view.draw(agents.get(place), outline_colour(status or {}))
+            view.draw(agents.get(place), status or {})
 
     print(f"watchdog: auto-pause on physical input; daemon port {port or DEFAULT_PORT}", flush=True)
     root.after(TICK_MS, poll)
