@@ -1,6 +1,8 @@
 """The gateway's end of the process that draws marks (painter.py), with one in its place that only answers."""
 
+import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -118,6 +120,25 @@ def test_it_makes_no_window_before_its_number_is_known(painter, monkeypatch):
     painter._started = lambda pid: time.sleep(0.3) or order.append("known")
     monkeypatch.setattr(pt.json, "dumps", lambda message: order.append("told") or tell(message))
     assert painter.wait(painter.show(window(7)), 8) and order[:2] == ["known", "told"]
+
+
+def test_one_that_ends_right_after_it_has_said_its_number_is_not_used(painter, monkeypatch):
+    class AtOnce(threading.Thread):
+        def start(self):
+            super().start()
+            self.join()
+
+    good = painter._command
+    painter._command = [sys.executable, "-c", "import json, os; print(json.dumps({'pid': os.getpid()}))"]
+    monkeypatch.setattr(pt.threading, "Thread", AtOnce)
+    painter._start()
+    assert painter.pids and painter._process is None
+    monkeypatch.undo()
+    painter._command = good
+    painter._process = dead = subprocess.Popen([sys.executable, "-c", "pass"], stdin=subprocess.PIPE,
+                                               stdout=subprocess.PIPE)
+    dead.wait()  # and one that nobody has noticed the end of
+    until(lambda: painter.show(window(7)) and painter.can_see(7))
 
 
 def test_one_that_cannot_start_is_tried_again(painter):

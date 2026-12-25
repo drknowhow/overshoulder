@@ -781,8 +781,10 @@ def test_the_letter_of_an_item_of_an_open_net_menu_asks_as_a_click_on_it_does(ne
 
 
 @pytest.mark.parametrize("action", ["invoke", "click"])
-def test_a_button_whose_own_code_failed_is_not_pressed_again(net, action):
+def test_a_button_whose_own_code_failed_is_not_pressed_again(net, monkeypatch, action):
     app, act = net
+    in_app = bg.in_app  # the first error in a .NET program can take longer than a press is waited for
+    monkeypatch.setattr(bg, "in_app", lambda hwnd, run, seconds: in_app(hwnd, run, max(seconds, 3.0)))
     with pytest.raises(GatewayError, match="own code.*look") as e:
         act(action, "Fails")
     assert e.value.code == "no_answer" and app.wait_pressed() == ["Fails"]
