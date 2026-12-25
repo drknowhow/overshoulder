@@ -224,11 +224,12 @@ refusal is logged.
   *Replace*, pressing Delete, Alt+F4, Ctrl+S, Ctrl+W, Ctrl+Shift+W, Ctrl+Q or Ctrl+F4, or pressing Enter
   in a single-line field all need a one-time Yes from the person at the desk. So does an *OK* or *Yes*
   in a dialog whose text says one of those words ("Delete 3 files?"), and the first action in an Open
-  or Save dialog that opens inside a window scope; context menus in such a dialog are refused. No
-  answer within 60 seconds is No. The box never takes your keyboard, so what you type goes on into your
-  own window and can't answer it: only a mouse click can. A click that a program made, such as a
-  remote-control app, counts too, and the log says so. The same question can also go to your phone; see
-  [Approvals on your phone](#approvals-on-your-phone).
+  or Save dialog that opens inside a window scope; context menus in such a dialog are refused. Keys
+  that would press such a button ask too: Enter or Space on it, its underlined letter, or the letter
+  of an item in an open menu. No answer within 60 seconds is No. The box never takes your keyboard,
+  so what you type goes on into your own window and can't answer it: only a mouse click can. A click
+  that a program made, such as a remote-control app, counts too, and the log says so. The same
+  question can also go to your phone; see [Approvals on your phone](#approvals-on-your-phone).
 - **Narrowing.** A session can do less than its scope allows. `read_only` refuses every action but
   observing, screenshots and recording; `no_typing` refuses typing, `set_value` and hotkeys;
   `deny_processes` (for example `chrome.exe`) takes a program's windows out of the scope, so agents
@@ -378,17 +379,20 @@ to a real mouse or keyboard, and `overshoulder settings` sets whether an agent m
 - **Only while I'm idle** (the default). An agent may borrow them once you've left them alone for a
   few seconds (5 unless you change it). It brings its window forward, acts, then puts your cursor and
   your window back. A menu or dialog it opened stays in front for its next step, for up to 30 seconds
-  or until you use the PC. If you use the mouse or keyboard while it works, it stops and puts your window
-  back in front, and a key you pressed arrives there. If you clicked on another window or switched to one
-  yourself, that one stays.
+  or until you use the PC; if you click in it, it stays. If you use the mouse or keyboard while it works,
+  it stops and puts your window back in front, and a key you pressed arrives there. If you clicked on
+  another window or switched to one yourself, that one stays.
 - **Full control.** An agent may use them whenever it needs to.
 
 In every mode, touching the mouse or keyboard stops an agent that is using them.
 
 Some apps come in front by themselves when an agent works in them. During an action and for two seconds after
 it, Overshoulder then puts your window back, before the next key you press arrives anywhere. It leaves the app
-in front if you went there yourself: with a click on it, the taskbar, Alt+Tab or the Windows key. Only a key
-that you press in the very moment the app comes in front can still end up there.
+in front if you went there yourself: with a click on it, the taskbar, Alt+Tab or the Windows key, or by opening
+something in a folder window with a click or Enter. If you then type on in your own window, you have not gone
+there. An action can also open another program, such as a browser. That one goes back only while you are typing,
+because at any other time you may have opened it yourself. Only a key that you press in the very moment a window
+comes in front can still end up there.
 
 What works in the background depends on the app. Overshoulder tries, in order: a Win32 control's own
 message (`BM_CLICK`, `WM_SETTEXT`, `EM_REPLACESEL`), UI Automation, then messages posted to the window
@@ -603,6 +607,19 @@ writes `tutorial-2.mlt` with its media in `edit-2/`.
   it. The cause is not known ([phone check](https://github.com/drknowhow/overshoulder/tree/main/docs/evidence/phase3-phone)). Both later runs passed: one
   asked its questions 10 s apart, and the other, after the titles began naming the action, 1.5 s apart.
   Use phone approvals for actions you could undo, or answer at the desk.
+- Approvals go by what a control is called and by the text of the dialog it is in. A dialog that an app
+  draws inside its own window isn't known as one, so there only the button's name counts. Nor does
+  Overshoulder know the shortcuts an app handles itself, such as Alt and a letter in a window it draws
+  itself. Edge doesn't say which letters its menu items have, so there any letter asks if one of the
+  items would.
+- Overshoulder doesn't notice every way of using the PC. Someone who watches a film or plays with a
+  controller counts as idle, so choose **Never** for that time; a full-screen game that minimizes itself when
+  another window comes in front stays minimized. On a touch screen, a tap on the agent's window may have to
+  be repeated while the agent acts there. Through a remote-control app, a click or a key stops an agent that
+  is using the mouse or keyboard, but moving the mouse alone doesn't.
+- While a dialog that an app opened waits for an answer, some apps can't be read, and agents get
+  `app_busy` until someone answers it. Items in the open list of a combo box take `select` or `invoke`,
+  not a click. In an open .NET menu, `observe` may list only some of the items.
 - For apps that hide their controls from UI Automation, OCR reads the languages installed for your
   Windows user. It was measured on two test windows only (the painted-buttons app at 100% and 125%,
   and Character Map). Refs found this way take only mouse actions; to type, click first.

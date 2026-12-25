@@ -1,3 +1,4 @@
+import ctypes
 import json
 import sys
 import threading
@@ -8,7 +9,9 @@ import pytest
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows-only driver")
 
+from overshoulder import actions  # noqa: E402
 from overshoulder import scope as sc  # noqa: E402
+from overshoulder.driver import person  # noqa: E402
 from overshoulder.driver.windows import Rect  # noqa: E402
 from overshoulder.gateway import core, policy  # noqa: E402
 from overshoulder.gateway import errors as E  # noqa: E402
@@ -73,7 +76,7 @@ def ok_checks(**over):
                 root_of=lambda h: h, is_password_window=lambda h: False, person_idle_s=lambda: 999.0,
                 foreground=lambda: PERSON_WINDOW, bring_forward=lambda h: True,
                 desk_state=lambda: ((7, 8), PERSON_WINDOW),
-                restore_desk=lambda s: {"cursor": True, "foreground": True}, hold_front=lambda s, h: None,
+                restore_desk=lambda s: {"cursor": True, "foreground": True}, hold_front=lambda *a: None,
                 person_watch=FakeWatch,
                 left_open=lambda s, front: False,
                 window_processes=lambda h: ["app.exe"], pid_process=lambda pid: "app.exe",
@@ -849,7 +852,8 @@ def test_a_key_is_not_held_for_long(tmp_path):
     took = []
 
     def perform(t, p):
-        with p["borrow"]() as b:  # and here the agent does not notice them
+        with p["borrow"]() as b:
+            b.check()  # its input may have begun, and here it does not notice them
             for _ in range(2):
                 t0 = time.monotonic()
                 _press(b.watch, seen, [])
@@ -857,6 +861,135 @@ def test_a_key_is_not_held_for_long(tmp_path):
 
     g.run(token, lease_id, "type", perform, params={"text": "abcdef"})
     assert took[0] < 0.3 and took[1] < 0.1  # Windows waits 0.3 s for a hook
+
+
+def _came_back(g, monkeypatch, **on_watch):
+    """A person whose first key comes at a chosen moment of a borrow. Returns what starts that key, and what had
+    been given back when it was delivered, with how long it was held."""
+    watches, arrived, keys = [], [], []
+
+    def watch(*a):
+        watches.append(FakeWatch(*a))
+        vars(watches[-1]).update(on_watch)
+        return watches[-1]
+
+    def press(w, seen):
+        t0 = time.monotonic()
+        w.seen = True
+        w.on_press()
+        arrived.append((list(seen["restored"]), time.monotonic() - t0))
+
+    def key(seen):
+        keys.append(threading.Thread(target=press, args=(watches[-1], seen)))
+        keys[-1].start()
+
+    monkeypatch.setattr(g.checks, "person_watch", watch)
+    return key, arrived, lambda: [k.join(5) for k in keys]
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_a_key_pressed_while_a_field_gets_the_focus_arrives_in_their_own_window(tmp_path, monkeypatch, moved):
+    g, token, lease_id, seen = _borrow_gateway(tmp_path, [6.0])
+    key, arrived, joined = _came_back(g, monkeypatch, moved=moved)
+    typed = []
+
+    def focus(el):  # an app can take longer for that than a key may wait
+        key(seen)
+        time.sleep(0.5)
+
+    monkeypatch.setattr(actions.uia, "focus", focus)
+    monkeypatch.setattr(actions.inp, "type_text", lambda *a, **k: typed.append(a))
+
+    def perform(t, p):
+        actions.Ladder(g.leases.active().scope, p, "input").type_text(object(), "abc")
+
+    with pytest.raises(E.PersonActive):
+        g.run(token, lease_id, "type", perform, params={"text": "abc"})
+    joined()
+    back = (None if moved else (7, 8), PERSON_WINDOW)
+    assert arrived[0][0] == [back] and arrived[0][1] < 0.4  # and not only once the app was done with it
+    assert not typed and seen["restored"] == [back]
+
+
+@pytest.mark.parametrize("then", ["comes in front", "stays behind", "they click", "they switch"])
+def test_a_key_pressed_while_the_agent_brings_its_window_forward(tmp_path, monkeypatch, then):
+    g, token, lease_id, seen = _borrow_gateway(tmp_path, [6.0])
+    key, arrived, joined = _came_back(g, monkeypatch)
+    front, did = [PERSON_WINDOW], []
+    g.checks.foreground = lambda: front[0]
+    watches, opened = [], g.checks.person_watch
+    g.checks.person_watch = lambda *a: watches.append(opened(*a)) or watches[-1]
+
+    def bring(hwnd):
+        key(seen)
+        time.sleep(0.1)
+        joined()
+        front[0] = PERSON_WINDOW if then == "stays behind" else 0x10
+        if then == "they click":
+            watches[0].pressed = (0x10, 1, "app.exe", 1.0)
+        elif then == "they switch":
+            watches[0].switched_at = 1.0
+        return True
+
+    def perform(t, p):
+        with p["borrow"]():
+            did.append(1)
+
+    g.checks.bring_forward = bring
+    with pytest.raises(E.PersonActive):
+        g.run(token, lease_id, "click", perform, target=Target("point", x=5, y=5))
+    first, again = ((7, 8), PERSON_WINDOW), (None, PERSON_WINDOW)  # the cursor is back already
+    assert arrived[0][0] == [first] and not did
+    assert seen["restored"] == ([first, again] if then == "comes in front" else [first])
+
+
+def test_a_key_pressed_during_the_last_checks_stops_the_agent_before_it_sends_anything(tmp_path, monkeypatch):
+    g, token, lease_id, seen = _borrow_gateway(tmp_path, [6.0])
+    key, arrived, joined = _came_back(g, monkeypatch)
+    sent = []
+
+    def window_at_point(scope, x, y):
+        if g.checks.foreground() == 0x10:
+            key(seen)
+            time.sleep(0.3)
+        return 0x10
+
+    def perform(t, p):
+        with p["borrow"]() as b:
+            g.checks.foreground = lambda: 0x10
+            try:
+                b.check()
+            finally:
+                g.checks.foreground = lambda: PERSON_WINDOW
+            sent.append(1)
+
+    g.checks.window_at_point = window_at_point
+    with pytest.raises(E.PersonActive):
+        g.run(token, lease_id, "click", perform, target=Target("point", x=5, y=5))
+    joined()
+    assert not sent and arrived[0][0] == [((7, 8), PERSON_WINDOW)] and len(seen["restored"]) == 1
+
+
+def test_a_key_waits_when_the_input_may_have_begun(tmp_path, monkeypatch):
+    """Giving the window back in the middle of a drag would drop what is dragged into it."""
+    g, token, lease_id, seen = _borrow_gateway(tmp_path, [6.0])
+    key, arrived, joined = _came_back(g, monkeypatch, moved=True)
+    order = []
+    restore = g.checks.restore_desk
+    g.checks.restore_desk = lambda s: order.append("back") or restore(s)
+
+    def perform(t, p):
+        with p["borrow"]() as b:
+            b.check()
+            key(seen)
+            time.sleep(0.1)
+            order.append("let go")
+            b.abort()
+
+    with pytest.raises(E.PersonActive):
+        g.run(token, lease_id, "drag", perform, target=Target("point", x=5, y=5))
+    joined()
+    assert order == ["let go", "back"] and arrived[0][0] == [(None, PERSON_WINDOW)]
 
 
 def test_borrow_gives_up_while_the_person_keeps_working(tmp_path):
@@ -981,6 +1114,60 @@ def test_a_step_waits_for_a_kept_window_that_is_on_its_way_back(tmp_path):
     kept.ok = False  # it goes back for a reason of its own
     assert going.wait(5) and seen["go on"]()["ok"]
     assert order[:2] == ["back", "saved"]
+
+
+class Unhooked(person.PersonWatch):
+    """The real watch, shown only the events a test makes up."""
+
+    def __enter__(self):
+        self.ok = True
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def sees(self, message):  # from a remote-control app: injected, and its moves are not theirs for certain
+        m = person.MSLLHOOKSTRUCT(person.wt.POINT(-5000, -5000), 0, person.LLMHF_INJECTED, 0, 0)
+        self._mouse(message, ctypes.addressof(m))
+
+
+def test_a_press_on_a_kept_window_lands_where_they_aimed(tmp_path):
+    """Their own window, raised now, would get it."""
+    g, token, lease_id, seen = _borrow_gateway(tmp_path, [999.0])
+    g.checks.left_open = lambda s, front: True
+    watches = []
+    g.checks.person_watch = lambda *a: watches.append(Unhooked(*a)) or watches[-1]
+    g.run(token, lease_id, "click", lambda t, p: real(p), target=Target("point", x=5, y=5))
+    watches[-1].sees(person.WM_MOUSEMOVE)
+    watches[-1].sees(person.BUTTON_DOWN[0])
+    time.sleep(0.1)
+    assert seen["restored"] == [] and not g._kept
+    k = person.KBDLLHOOKSTRUCT(0x41, 0, 0, 0, 0)
+    watches[-1]._key(person.KEY_DOWN[0], ctypes.addressof(k))
+    assert seen["restored"] == []  # they went there, and type there
+    g.release(token, lease_id)
+    assert seen["restored"] == []
+
+
+def test_a_press_does_not_wait_for_a_kept_window_that_is_on_its_way_back(tmp_path):
+    g, seen, watch, _ = _keep_a_window(tmp_path)
+    restore, going, done = g.checks.restore_desk, threading.Event(), threading.Event()
+
+    def slowly(state):
+        going.set()
+        time.sleep(0.5)
+        restore(state)
+        done.set()
+        return {}
+
+    g.checks.restore_desk = slowly
+    watch.moved = watch.seen = True
+    assert going.wait(5)
+    watch.pressed = (0x10, 1, "app.exe", 1.0)
+    t0 = time.monotonic()
+    watch.on_press()
+    assert time.monotonic() - t0 < 0.15 and not done.is_set()
+    assert done.wait(5) and seen["restored"] == [(None, PERSON_WINDOW)]
 
 
 @pytest.mark.parametrize("event", ["mouse moved", "panic", "too long", "no hook"])

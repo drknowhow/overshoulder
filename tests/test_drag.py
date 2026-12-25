@@ -82,6 +82,19 @@ def test_an_aborted_drag_lets_go_back_at_the_start(monkeypatch):
     assert abs(ups[0][0] - 100) <= 1 and abs(ups[0][1] - 100) <= 1  # put back, not dropped midway
 
 
+def test_a_drag_asks_often_whether_to_go_on(monkeypatch):
+    log = []
+    monkeypatch.setattr(inp.time, "sleep", log.append)
+    inp.drag(100, 100, 300, 200, abort=lambda: log.append("asked"), steps=4, virtual=VIRTUAL,
+             sender=lambda b: log.append("sent") or len(b))
+    waits = [x for x in log if not isinstance(x, str)]
+    assert max(waits) <= 0.02 and sum(waits) == pytest.approx(5 * 0.02 + 0.2)
+    after_the_press = log[2:]
+    for i, x in enumerate(after_the_press[1:], 1):  # after each wait, and so right before each move and the release
+        assert x == "asked" or after_the_press[i - 1] in ("asked", "sent")
+        assert x != "sent" or after_the_press[i - 1] == "asked"
+
+
 # -- policy ----------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("name", ["Recycle Bin", "Trash", "Delete", "Deleted Items"])

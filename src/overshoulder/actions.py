@@ -326,8 +326,8 @@ class Ladder:
             except _NotSent as e:
                 self._no_background_left(str(e))
         with self.p["borrow"]() as b:
-            b.check()
             self._gate()
+            b.check()
             inp.click(x, y, button=button, count=count)
         self._borrowed(b, "real_click")
         return self._done("real_click", background=False)
@@ -379,8 +379,8 @@ class Ladder:
                 except _NotSent as e:
                     self._no_background_left(str(e))
         with self.p["borrow"]() as b:
-            b.check()
             self._gate()
+            b.check()
             inp.drag(x0, y0, x1, y1, abort=b.abort)
         self._borrowed(b, "real_drag")
         return self._done("real_drag", background=False)
@@ -476,12 +476,13 @@ class Ladder:
                 except Exception as e:
                     raise PatternUnsupported(f"this control did not take the focus ({type(e).__name__}), so the text "
                                              "would go to another one; use the ref of the field itself") from e
-                time.sleep(0.15)
+                b.abort()  # the focus can take a while, and they may be back
+                inp.pause(0.15, b.abort)
+            self._gate()
             fg = b.check()
             if el is not None and self._window(el) not in (0, bg.root_of(fg) or fg):
                 raise TargetStale("another window of the app is in front of the target's, and the text would go "
                                   "there; observe again")
-            self._gate()
             inp.type_text(fg, text, abort=b.abort)
         self._borrowed(b, "real_typing")
         return self._done("real_typing", background=False)
@@ -526,8 +527,8 @@ class Ladder:
             except _NotSent as e:
                 self._no_background_left(str(e))
         with self.p["borrow"]() as b:
-            fg = b.check()
             self._gate()
+            fg = b.check()
             inp.hotkey(fg, combo)
         self._borrowed(b, "real_keys")
         return self._done("real_keys", background=False)

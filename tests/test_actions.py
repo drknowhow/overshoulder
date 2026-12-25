@@ -543,6 +543,43 @@ def test_real_clicks_and_keys_happen_inside_a_borrow(env):
                      "borrow", "real_input", "real_keys", "borrow_end"]
 
 
+def test_nothing_slow_comes_between_the_last_check_and_real_input(env, monkeypatch):
+    calls, p = env
+    p["gate"] = calls.hook("gate")
+    monkeypatch.setattr(A.inp, "drag", calls.hook("real_drag"))
+    ladder = A.Ladder(FakeScope(), p, "input")
+    ladder.press(None, POINT)
+    ladder.drag(POINT, POINT)
+    ladder.type_text(None, "abc")
+    ladder.hotkey("ctrl+s")
+    for did in ("real_click", "real_drag", "real_typing", "real_keys"):
+        i = calls.index(did)
+        assert calls[i - 2:i] == ["gate", "real_input"]
+
+
+def test_a_person_who_is_back_while_a_field_gets_the_focus_is_noticed_at_once(env, monkeypatch):
+    calls, p = env
+    waits = []
+    monkeypatch.setattr(A.time, "sleep", waits.append)
+    monkeypatch.setattr(A.uia, "focus", calls.hook("uia_focus"))
+    back = {"after": 0}
+
+    class Borrow(FakeBorrow):
+        def abort(self):
+            if len(waits) >= back["after"]:
+                raise A.NeedsRealInput("they are back")
+
+    p["borrow"] = lambda: Borrow(calls)
+    for back["after"] in (0, 1, 3):
+        waits.clear()
+        with pytest.raises(A.NeedsRealInput):
+            A.Ladder(FakeScope(), p, "input").type_text(object(), "abc")
+        assert len(waits) == back["after"] and all(s <= 0.02 for s in waits)
+    back["after"] = 100
+    A.Ladder(FakeScope(), p, "input").type_text(object(), "abc")
+    assert sum(waits[3:]) == pytest.approx(0.15) and "real_typing" in calls
+
+
 def test_edit_controls_get_the_whole_text_in_one_message(env, monkeypatch):
     calls, p = env
     monkeypatch.setattr(A.bg, "is_edit_class", lambda h: True)

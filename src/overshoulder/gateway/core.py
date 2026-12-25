@@ -239,13 +239,15 @@ def _foreground_checked(scope, not_elevated: Callable[[int], None]) -> int:
 
 
 def _desk_state():
-    bg.ForegroundGuard.end()  # the last action's app may have come in front; this is about the person's window
-    return bg.cursor_pos(), w.foreground()
+    # The last action's app may have come in front; this is about the person's window, also while it is on its way back.
+    theirs = bg.ForegroundGuard.end()
+    return bg.cursor_pos(), theirs or w.foreground()
 
 
 def _restore_desk(state) -> dict:
     """Put the person's cursor and foreground window back; says which of the two are back. A cursor of None
     is one they have moved themselves."""
+    bg.ForegroundGuard.end()  # it may know only the agent's window, and would take theirs for one that jumps in front
     cursor, fg = state
     back = {"cursor": False, "foreground": False}
     if cursor is not None:
@@ -261,9 +263,10 @@ def _bring_forward(hwnd: int) -> bool:
     return bg.set_foreground(hwnd) or bg.comes_front(hwnd, 0.5)
 
 
-def _hold_front(scope, hwnd: int) -> None:
-    """For a moment after a borrow, keep the app it was for from coming in front of the person's window."""
-    with bg.ForegroundGuard(hwnd, scope):
+def _hold_front(scope, hwnd: int, theirs: int) -> None:
+    """For a moment after a borrow, keep the app it was for from coming in front of the person's window. That one may
+    still be on its way: a busy app takes a while to notice."""
+    with bg.ForegroundGuard(hwnd, scope, theirs):
         pass
 
 
@@ -325,7 +328,7 @@ class Checks:
     bring_forward: Callable[[int], bool] = _bring_forward
     desk_state: Callable[[], Any] = _desk_state
     restore_desk: Callable[[Any], dict] = _restore_desk
-    hold_front: Callable[[Any, int], None] = _hold_front
+    hold_front: Callable[[Any, int, int], None] = _hold_front
     person_watch: Callable[..., Any] = _person_watch
     left_open: Callable[[Any, int], bool] = _left_open
     # Narrowing: the program names a window belongs to, a pid's program, and the window under a point.
@@ -354,10 +357,10 @@ class Borrow:
 
     By the time it exists the input mode has been checked, the gateway has waited for the person as
     that mode asks, and the scope's window is in front. Inside it, call check() right before SendInput
-    and abort() between keys: abort() stops on any pause, or on the person touching the mouse or
-    keyboard. Leaving it in "borrow" mode puts the person's cursor and foreground window back. If they used
-    the PC meanwhile, the cursor stays where they moved it, and so does the window if they went to one
-    themselves. `report` says what happened.
+    with nothing slow in between, and abort() between keys: abort() stops on any pause, or on the person
+    touching the mouse or keyboard. Leaving it in "borrow" mode puts the person's cursor and foreground
+    window back. If they used the PC meanwhile, the cursor stays where they moved it, and so does the window
+    if they went to one themselves. `report` says what happened.
     """
 
     def __init__(self, gw: Gateway, scope, action: str, target: Target | None, lease_id: str, client: str,
@@ -366,9 +369,12 @@ class Borrow:
         self.gw, self.scope, self.action, self.target = gw, scope, action, target
         self.to_target, self.keys = to_target, keys
         self.lease_id, self.client, self.saved = lease_id, client, saved
-        self.front = 0  # the scope window in front while borrowing
+        self.front = getattr(getattr(scope, "binding", None), "hwnd", 0)  # the scope window in front while borrowing
         self.report: dict = {"mode": mode, "waited_s": round(waited_s, 2)}
         self._over = threading.Event()
+        self._turn = threading.Lock()  # held to say that the input begins, and to give the window back
+        self._begun = False  # the agent's input may have begun: from here on only its own thread knows when it is done
+        self._gave: dict | None = None  # what came of giving the window back before that
         self.watch = gw.checks.person_watch(self._hold)
         self.watch.__enter__()
 
@@ -376,15 +382,30 @@ class Borrow:
         return self
 
     def _hold(self) -> None:
-        """A key they press. The agent stops for it, and it waits here until their own window is back to get it."""
-        if self.saved is not None and not self.watch.moved and not wait_answering(self._over.is_set):
+        """A key they press. The agent stops for it, and it waits here until their own window is back to get it. While
+        the agent has sent nothing, that happens right here: what it does before that can take longer than a key may
+        wait. After a press they are where they want to be."""
+        if self.saved is None or self.watch.pressed is not None or self._over.is_set():
+            return
+        mine = wait_answering(lambda: self._turn.acquire(blocking=False))
+        try:
+            if mine and not self._begun and not self._over.is_set():
+                self._gave = self.give_back(self.watch.moved)
+                self._over.set()
+        finally:
+            if mine:
+                self._turn.release()
+        if not mine or not wait_answering(self._over.is_set):
             self._over.set()  # that takes too long, so this one goes on, and so do the next
 
     def __exit__(self, *exc) -> bool:
         try:
-            self._end()
+            with self._turn:
+                try:
+                    self._end()
+                finally:
+                    self._over.set()
         finally:
-            self._over.set()
             self.watch.__exit__(None, None, None)
         return False
 
@@ -395,7 +416,12 @@ class Borrow:
             return
         if acted:  # what they type is for their own window, unless they pressed on one or switched
             went = self.watch.pressed is not None or bool(self.watch.switched_at)
-            self.report["restored"] = False if went else self.give_back(moved=self.watch.moved)
+            if not went and self._gave is None:
+                self._gave = self.give_back(self.watch.moved)
+            elif not went and (not self._gave.get("foreground") or self.gw._scope_in_front(self.scope)):
+                # A key had it back, but the agent was just bringing its own window forward.
+                self._gave = self.give_back(moved=True)
+            self.report["restored"] = self._gave or False
         elif opened:
             # A menu or dialog the agent opened: it goes when the agent's next step is done.
             self.gw._keep(self)
@@ -418,7 +444,7 @@ class Borrow:
         cursor, window = self.saved
         try:
             back = self.gw.checks.restore_desk((None if moved else cursor, window))
-            self.gw.checks.hold_front(self.scope, self.front)
+            self.gw.checks.hold_front(self.scope, self.front, window)
             return back
         except Exception as e:  # report it; the action itself already happened
             return {"error": str(e)}
@@ -435,7 +461,11 @@ class Borrow:
     def check(self) -> int | None:
         """The real-input checks, right before SendInput. Returns the in-scope foreground for keys."""
         self.abort()
-        return self.gw._allow_real_input(self.scope, self.action, self.target, self.to_target, self.keys)
+        fg = self.gw._allow_real_input(self.scope, self.action, self.target, self.to_target, self.keys)
+        with self._turn:  # a key of theirs is seen before it takes its turn in _hold, so one of the two stops
+            self.abort()
+            self._begun = True
+        return fg
 
 
 class Gateway:
@@ -1131,6 +1161,7 @@ class Gateway:
                     "the watch for the person's own mouse and keyboard could not start, so their input is not "
                     "borrowed. Use a ref with invoke, select or set_value, or method='background'")
             b.report["brought_forward"] = self._bring_scope_forward(scope, target)
+            b.abort()  # that can take a while, and they may be back
             fg = self.checks.foreground()
             b.front = (self.checks.root_of(fg) or fg) if fg else 0
         except BaseException:
@@ -1148,10 +1179,18 @@ class Gateway:
         kept = self._kept[b.lease_id] = (b, time.monotonic())
         # A key they press is delivered when this has returned, so it reaches their own window. The watch opens
         # here, before that of the borrow ends, so that none slips in between.
-        watch = self.checks.person_watch(lambda: self._give_back(b.lease_id, watch.moved))
+        watch = self.checks.person_watch(lambda: self._they_are_back(b.lease_id, kept, watch))
         watch.__enter__()
         threading.Thread(target=self._watch_kept, args=(b.lease_id, kept, watch), name="kept-window",
                          daemon=True).start()
+
+    def _they_are_back(self, lease_id: str, kept: tuple[Borrow, float], watch) -> None:
+        """Give the kept window back, but not when they pressed a mouse button: raising another window now would put
+        that one under a press that was aimed at what they see."""
+        if watch.pressed is None:
+            self._give_back(lease_id, watch.moved)
+        elif self._kept.get(lease_id) is kept:
+            self._kept.pop(lease_id, None)
 
     def _watch_kept(self, lease_id: str, kept: tuple[Borrow, float], watch) -> None:
         try:
@@ -1159,7 +1198,7 @@ class Gateway:
                 held = self.leases.active()
                 if (watch.seen or not watch.ok or held is None or held.id != lease_id
                         or time.monotonic() - kept[1] > KEEP_MAX_S):
-                    self._give_back(lease_id, watch.moved)
+                    self._they_are_back(lease_id, kept, watch)
                 time.sleep(0.02)
         finally:
             watch.__exit__(None, None, None)

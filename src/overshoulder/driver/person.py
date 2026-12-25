@@ -37,7 +37,16 @@ BUTTON_DOWN = (0x0201, 0x0204, 0x0207, 0x020B)  # left, right, middle, side
 BUTTONS = (0x01, 0x02, 0x04, 0x05, 0x06)  # their virtual keys
 WM_MOUSEMOVE = 0x0200
 VK_TAB, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_RWIN = 0x09, 0x11, 0x1B, 0x5B, 0x5C
+VK_RETURN, VK_MENU, VK_LMENU, VK_RMENU = 0x0D, 0x12, 0xA4, 0xA5
+MODIFIER_KEYS = frozenset({0x10, VK_CONTROL, VK_MENU, *range(0xA0, 0xA6), VK_LWIN, VK_RWIN})
+# Backspace, space, digits, letters, the number pad, punctuation (VK_OEM_*), and VK_PACKET, which carries a character.
+TEXT_KEYS = frozenset({0x08, 0x20, *range(0x30, 0x3A), *range(0x41, 0x5B), *range(0x60, 0x70),
+                       *range(0xBA, 0xC3), *range(0xDB, 0xE0), 0xE2, 0xE7})
+# Enter, Esc, Print Screen, Help, the menu key, F1 to F24, and the keys that start a browser, mail or a player.
+OPENING_KEYS = frozenset({VK_RETURN, VK_ESCAPE, 0x2C, 0x2F, 0x5D, *range(0x70, 0x88), *range(0xA6, 0xB8)})
 HOLD_S = 0.2  # how long a key they press may wait for us; after 0.3 s Windows delivers it without the hook
+# Which key came first decides here, and before Python 3.13 time.monotonic() stands still for 16 ms at a time.
+clock = time.perf_counter
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
@@ -73,9 +82,9 @@ def physical_mouse(lparam) -> bool:
 def wait_answering(done: Callable[[], object], timeout_s: float = HOLD_S) -> bool:
     """Wait until done(), on a thread that may have a hook. What is waited for may press a key of ours, which
     Windows shows to that hook first; a thread that only waited would keep both waiting for each other."""
-    end, msg = time.monotonic() + timeout_s, wt.MSG()
+    end, msg = clock() + timeout_s, wt.MSG()
     while not done():
-        if time.monotonic() >= end:
+        if clock() >= end:
             return False
         user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)  # lets in the calls of this thread's hook
         time.sleep(0.001)
@@ -83,7 +92,7 @@ def wait_answering(done: Callable[[], object], timeout_s: float = HOLD_S) -> boo
 
 
 class Press(NamedTuple):
-    """A mouse press: the top-level window under it, and when (time.monotonic())."""
+    """A mouse press: the top-level window under it, and when (clock())."""
     hwnd: int
     pid: int
     program: str  # described at once: a menu is gone when it has been clicked
@@ -93,7 +102,7 @@ class Press(NamedTuple):
 def press_at(x: int, y: int) -> Press:
     hwnd = w.window_at(x, y)
     pid = w.pid_of(hwnd)
-    return Press(hwnd, pid, w.program_of(pid), time.monotonic())
+    return Press(hwnd, pid, w.program_of(pid), clock())
 
 
 def switches_window(vk: int, alt: bool, ctrl: bool) -> bool:
@@ -101,12 +110,25 @@ def switches_window(vk: int, alt: bool, ctrl: bool) -> bool:
     return vk in (VK_LWIN, VK_RWIN) or (vk == VK_TAB and alt) or (vk == VK_ESCAPE and (alt or ctrl))
 
 
+def kind_of_key(vk: int, ctrl: bool, alt: bool, win: bool, right_alt: bool) -> str:
+    """What a key does with these held down: "text" if it writes or deletes some, "opens" if it may open a window or
+    close one, as Enter and shortcuts do, else ""."""
+    if vk in MODIFIER_KEYS:
+        return ""
+    altgr = ctrl and alt and right_alt  # Windows shows AltGr as these two, and it writes characters
+    if win or (ctrl or alt) and not altgr:
+        return "opens"
+    return "text" if vk in TEXT_KEYS else "opens" if vk in OPENING_KEYS else ""
+
+
 class PersonWatch:
     """While open, `seen` turns true on any mouse or keyboard event of the person, and `moved` on one of the mouse.
 
-    `pressed` is their last mouse press, and `switched_at` when they last pressed a key that changes windows
-    (time.monotonic(), 0 for never). on_press runs on every key and button they press, before Windows hands
-    it to a window. With mouse=False only the keys do all that, and look_for_press() finds the presses.
+    `pressed` is their last mouse press. The times of their last keys are clock(), 0 for never:
+    `switched_at` for one that changes windows, `typed_at` for one that writes text, `opened_at` for one that may
+    open a window, and `entered_at` for Enter alone. `key_tick` is the time Windows gave their last key, up or down.
+    on_press runs on every key and button they press, before Windows hands it to a window. With mouse=False only the
+    keys do all that, and look_for_press() finds the presses.
 
     The hooks live on their own thread with a message loop, for as long as the watch is open. `ok` is
     false if they could not be installed; then only the watchdog's pause can tell.
@@ -116,11 +138,15 @@ class PersonWatch:
         self.mouse = mouse
         self.seen = self.moved = False
         self.pressed: Press | None = None
-        self.switched_at = 0.0
+        self.switched_at = self.typed_at = self.opened_at = self.entered_at = 0.0
+        self.key_tick: int | None = None
         self.ok = False
         self._on_press = on_press
         self._down = False
+        self._earlier: Press | None = None  # a press since anyone looked before this watch opened
+        self._choosing = False  # Alt or Windows is still held after a key that changes windows
         self._tid = 0
+        self._over = False
         self._ready = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -131,23 +157,50 @@ class PersonWatch:
         return self
 
     def __exit__(self, *exc) -> bool:
+        self._over = True
         if self._tid:
             user32.PostThreadMessageW(self._tid, WM_QUIT, 0, 0)
         if self._thread is not None:
             self._thread.join(2.0)
         return False
 
+    def go_on_from(self, last: PersonWatch) -> None:
+        """Take over what a watch saw that looked until this one opened: they may be on the way to a window."""
+        for name in ("switched_at", "typed_at", "opened_at", "entered_at"):
+            setattr(self, name, max(getattr(self, name), getattr(last, name)))
+        # A button that is still held is no new press.
+        self.pressed = last.pressed if last._down else self._earlier or last.pressed
+        self.key_tick = last.key_tick if self.key_tick is None else self.key_tick
+        self._choosing = self._choosing or last._choosing
+
     def _key(self, message: int, lparam) -> None:
         k = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
         if k.dwExtraInfo == OURS:
             return
+        self.key_tick = k.time
         self.seen = True
-        if message in KEY_DOWN:
-            if self._on_press:
-                self._on_press()
-            if switches_window(k.vkCode, bool(k.flags & LLKHF_ALTDOWN),
-                               bool(user32.GetAsyncKeyState(VK_CONTROL) & 0x8000)):
-                self.switched_at = time.monotonic()
+        vk = k.vkCode
+        if message not in KEY_DOWN:
+            if self._choosing and vk in (VK_MENU, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN):
+                self._choosing = False
+                if self.switched_at:  # the window they chose comes only now, however long they looked
+                    self.switched_at = clock()
+            return
+        ctrl, right_alt, lwin, rwin = (bool(user32.GetAsyncKeyState(x) & 0x8000)
+                                       for x in (VK_CONTROL, VK_RMENU, VK_LWIN, VK_RWIN))
+        alt = bool(k.flags & LLKHF_ALTDOWN)
+        kind = kind_of_key(vk, ctrl, alt, lwin or rwin, right_alt)
+        if kind == "text":
+            self.typed_at = clock()
+        if self._on_press:
+            self._on_press()
+        # Only after that: what is in front by now came before this key, so the key is not the reason.
+        if switches_window(vk, alt, ctrl):
+            self.switched_at, self._choosing = clock(), vk != VK_ESCAPE
+        if kind == "opens":
+            self.opened_at = clock()
+            if vk == VK_RETURN and not (ctrl or alt):
+                self.entered_at = self.opened_at
 
     def _mouse(self, message: int, lparam) -> None:
         m = ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
@@ -189,13 +242,15 @@ class PersonWatch:
         msg = wt.MSG()
         user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)  # the queue must exist before WM_QUIT is posted
         self._tid = kernel32.GetCurrentThreadId()
+        if self._over:  # it took so long to start that nobody waits for it any more, or tells it to stop
+            return
         hmod = kernel32.GetModuleHandleW(None)
         hooks = [user32.SetWindowsHookExW(WH_KEYBOARD_LL, keys, hmod, 0)]
         if self.mouse:
             hooks.append(user32.SetWindowsHookExW(WH_MOUSE_LL, mouse, hmod, 0))
         else:
             self.look_for_press()
-            self.pressed = None  # one from before
+            self._earlier, self.pressed = self.pressed, None
         self.ok = all(hooks)
         self._ready.set()
         try:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
+import math
 import time
 from collections.abc import Callable, Iterable
 
@@ -150,10 +151,15 @@ def _ms_after(a: int, b: int) -> int:
     return ((a - b + 2**31) % 2**32) - 2**31
 
 
+def _ms_since(tick: int) -> int:
+    """The same from a tick count until now, for as long as the clock can tell: 49 days."""
+    return (_tick_now() - tick + 60_000) % 2**32 - 60_000
+
+
 def _note_person_input() -> None:
     last = last_input_tick()
     injected = _ticks["injected"]
-    if injected is None or _ms_after(last, injected) > _INJECT_SLACK_MS:
+    if injected is None or _ms_since(injected) > 3_600_000 or _ms_after(last, injected) > _INJECT_SLACK_MS:
         _ticks["person"] = last
 
 
@@ -161,16 +167,24 @@ def _mark_injected() -> None:
     _ticks["injected"] = _tick_now()
 
 
+def person_input_after(tick: int) -> bool:
+    """Whether the person used the mouse, the keyboard or anything else more than a moment after this tick count."""
+    _note_person_input()
+    person = _ticks["person"]
+    return person is not None and _ms_after(person, tick) > _INJECT_SLACK_MS
+
+
 def person_idle_s() -> float:
     """Seconds since the person last used the mouse or keyboard; this process's own input not counted."""
     _note_person_input()
     person = _ticks["person"]
-    return max(0, _ms_after(_tick_now(), person)) / 1000 if person is not None else 0.0
+    return max(0, _ms_since(person)) / 1000 if person is not None else 0.0
 
 
 def move_cursor(x: int, y: int) -> None:
     """Put the real cursor at (x, y) physical pixels; counted as our input, not the person's."""
     _note_person_input()
+    _mark_injected()  # before it too: another thread may ask for the person's last input in between
     ctypes.windll.user32.SetCursorPos(int(x), int(y))
     _mark_injected()
 
@@ -183,11 +197,21 @@ def send(events: Iterable[INPUT]) -> int:
     arr = (INPUT * len(events))(*events)
     for e in arr:
         (e.ki if e.type == INPUT_KEYBOARD else e.mi).dwExtraInfo = OURS
+    _mark_injected()  # before it too, as in move_cursor
     sent = ctypes.windll.user32.SendInput(len(events), arr, ctypes.sizeof(INPUT))
     _mark_injected()
     if sent != len(events):
         raise InputError(f"SendInput injected {sent} of {len(events)} events")
     return sent
+
+
+def pause(seconds: float, abort: Callable[[], object] | None = None) -> None:
+    """Wait this long, asking abort (if given) at least every 20 ms whether to go on."""
+    steps = max(1, math.ceil(seconds / 0.02 - 1e-9))
+    for _ in range(steps):
+        time.sleep(seconds / steps)
+        if abort:
+            abort()
 
 
 def say_part_typed(e: Exception) -> None:
@@ -336,15 +360,11 @@ def drag(x0: int, y0: int, x1: int, y1: int, abort: Callable[[], object] | None 
     sender([at(x0, y0, MOUSEEVENTF_LEFTDOWN)])
     released = False
     try:
-        time.sleep(step_s)
+        pause(step_s, abort)
         for x, y in drag_path(x0, y0, x1, y1, steps):
-            if abort:
-                abort()
             sender([at(x, y)])
-            time.sleep(step_s)
-        time.sleep(hold_s)
-        if abort:
-            abort()
+            pause(step_s, abort)
+        pause(hold_s, abort)
         sender([at(x1, y1, MOUSEEVENTF_LEFTUP)])
         released = True
     finally:
