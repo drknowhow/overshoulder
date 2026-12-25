@@ -72,6 +72,9 @@ SPOT_PX = 40  # a mark at a place depends on at least so many pixels around it
 PIXELS_S = 1.0  # between two looks at them
 
 
+OF_SCREEN = "of the screen"  # in the info of a picture that was to be of a window
+
+
 class Refs:
     """What the refs of one lease stand for, and the profile its hints are read from. numbers: where the next ref of
     each kind gets its number. All leases count on together, so that a ref of one never names a control of another."""
@@ -772,6 +775,8 @@ class Service:
 
         if picture is None:
             picture = self._snap(scope)
+        if picture and picture.info.get(OF_SCREEN):
+            picture = None
         return changes.look(_roots(scope), read, w.title, picture or None, scope.bounds(), was)
 
     def _remember(self, lease_id: str, picture=None) -> None:
@@ -1173,8 +1178,9 @@ class Service:
 
     @staticmethod
     def _snap(scope):
-        """Pixels of the scope: the window's own (works when covered) or the screen rect. None when
-        there is nothing to capture, such as a window closing as it is read."""
+        """Pixels of the scope, for comparing: the window's own (works when covered) or the screen rect. None when
+        there is nothing to capture, such as a window closing as it is read. A picture of the screen in place of the
+        window's own shows whatever covers it, and is marked: _look, whose pictures an agent may get, leaves it out."""
         bounds = scope.bounds()
         if bounds.empty:
             return None
@@ -1185,7 +1191,10 @@ class Service:
                 if img is not None:
                     return img
                 capture_rects(scope)  # refuses if it is just closing
-            return masked(scope, bounds, capture.grab)
+            img = masked(scope, bounds, capture.grab)
+            if img is not None and binding is not None:
+                img.info[OF_SCREEN] = True
+            return img
         except GatewayError:  # password fields can't be checked: no picture, so the comparison is skipped
             return None
 

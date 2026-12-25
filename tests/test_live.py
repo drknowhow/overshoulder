@@ -540,6 +540,21 @@ def test_a_watch_ends_with_the_lease(app):
     assert e.value.code in ("lease_revoked", "paused")
 
 
+def test_a_picture_of_the_screen_never_stands_in_for_the_windows_own(app, monkeypatch):
+    """What covers the window is the person's."""
+    app.look()
+    del app.s._snap
+    screen = Image.new("RGB", (100, 100), "red")
+    monkeypatch.setattr(service, "masked", lambda scope, bounds, take: take(bounds))
+    monkeypatch.setattr(service, "capture_rects", lambda scope: [])
+    monkeypatch.setattr(service.capture, "window_image", lambda hwnd, rect: None)
+    monkeypatch.setattr(service.capture, "grab", lambda rect: screen)
+    assert app.s._snap(app.scope) is screen  # for comparing
+    app.show(control(3, "Done", "Text"))
+    out = app.do("watch", 0.05, picture=True)
+    assert names(out) == ["Done"] and "picture" not in out and "areas" not in out["changes"]
+
+
 # -- the setting, and the tools ---------------------------------------------------------------------------
 
 def test_it_can_be_switched_off(app):
