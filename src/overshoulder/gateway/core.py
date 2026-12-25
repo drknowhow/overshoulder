@@ -46,6 +46,7 @@ from overshoulder.gateway.errors import (
     LookFirst,
     NeedsRealInput,
     NoAnswer,
+    NotYourTurn,
     Paused,
     PersonActive,
     TakenOver,
@@ -63,6 +64,8 @@ from overshoulder.gateway.onscreen import (
     TAKEN_FILE,
     Taken,
     View,
+    both_windows,
+    by_window,
     doing,
     in_the_way,
     same_scope,
@@ -644,7 +647,7 @@ class Gateway:
             raise Denied("refusing to run elevated; start Overshoulder from a normal (non-admin) process")
         self.registry = registry or ClientRegistry()
         self.leases = leases or LeaseManager(places=lambda: getattr(self.settings_source(), "max_agents", 1),
-                                             clash=in_the_way)
+                                             clash=in_the_way, shares=both_windows)
         self.log = log or ActionLog(default_home() / "logs" / f"actions-{time.strftime('%Y%m%d')}.jsonl")
         self.approver = approver or policy.DenyAll()
         self.checks = checks or Checks()
@@ -691,10 +694,12 @@ class Gateway:
 
     def acquire(self, token: str, scope_spec: str, ttl_s: float = DEFAULT_TTL_S,
                 log_text: bool = False, limits: dict | Limits | None = None,
-                *, request: Request | None = None) -> dict:
+                *, request: Request | None = None, watch: bool = False) -> dict:
         """log_text=True records typed text in the action log (for tutorial captions); off by default.
         limits: the caller's own narrowing (gateway.limits). Re-scoping on the lease it already holds keeps
-        the limits it had and adds these; the person's standing limits for the client always apply."""
+        the limits it had and adds these; the person's standing limits for the client always apply.
+        watch: only look at a window, in which another agent may act meanwhile. The one that acts there hands it over
+        by asking for this."""
         client = None
         agent = request.session if request else None
         try:
@@ -729,26 +734,30 @@ class Gateway:
             def still() -> None:
                 if self.taken.refuses(inner):  # another agent had it meanwhile, and they took it from that one
                     raise TakenOver
-                self.leases.check_turn(client.name, request, scope)
+                self.leases.check_turn(client.name, request, scope, watch)
 
             grant, lim = allowed()
+            if watch and binding is None:
+                raise GatewayError("only a window can be watched while another agent works in it")
             still()
             approved_by = None
-            if grant == "approve":
+            same = held is not None and same_scope(held.scope, scope) and held.meta.get("session_limits") == session
+            hands_over = same and watch and not held.watches and not held.held  # it gets less than it had
+            if grant == "approve" and not hands_over:
                 eff = lim.chosen
                 req = {"kind": "lease", "client": label, "scope": scope.describe(),
-                       "reason": f"{label} wants {scope.kind} scope {scope.describe()}"
+                       "reason": f"{label} wants {'only to look at ' if watch else ''}{scope.kind} scope "
+                                 f"{scope.describe()}"
                                  + (f" (limits: {eff.describe()})" if eff else ""),
                        **self._asked_about(scope, None)}
                 self.ask(req, agent if agent and not request.new else client.name, still)
                 approved_by = req.get("answered_by")
             self.checks.follow_focus()
             _, lim = allowed()  # the person may have changed that while they were asked
-            renew = held is not None and same_scope(held.scope, scope) and held.meta.get("session_limits") == session
             presence = Presence(scope, self.checks.persons_window, self.checks.person_idle_s)
             end = self._watch_for(presence)  # before the last lease ends, so that nothing falls in between
             try:
-                lease = self.leases.acquire(client.name, scope, ttl_s, request=request, renew=renew)
+                lease = self.leases.acquire(client.name, scope, ttl_s, request=request, renew=same, watch=watch)
             except BaseException:
                 end and end()
                 raise
@@ -760,8 +769,9 @@ class Gateway:
                 self._follow(lease, presence, end)
             lease.meta["log_text"] = bool(log_text)
             lease.meta["session_limits"] = session
-            if lease is not held and self.taken.had(scope):
-                lease.meta["unseen"] = True
+            if lease is not held and (self.taken.had(scope) or held is not None and held.watches
+                                      and in_the_way(held.scope, scope)):
+                lease.meta["unseen"] = True  # what they or another agent did there, this one may not have seen
         except GatewayError as e:
             self.log.write("lease_refused", client=agent.label if agent else getattr(client, "name", None),
                            scope=scope_spec,
@@ -769,8 +779,9 @@ class Gateway:
             raise
         self.log.write("lease_acquired", client=lease.label, lease=lease.id, scope=scope.describe(),
                        ttl_s=lease.ttl_s, log_text=bool(log_text), limits=lim.to_dict(),
-                       **({"approved_by": approved_by} if approved_by else {}))
-        return {"lease_id": lease.id, "scope": scope.describe(), "ttl_s": lease.ttl_s, "limits": lim.to_dict()}
+                       **({"watch": True} if watch else {}), **({"approved_by": approved_by} if approved_by else {}))
+        return {"lease_id": lease.id, "scope": scope.describe(), "ttl_s": lease.ttl_s, "limits": lim.to_dict(),
+                **({"watch": True} if watch else {})}
 
     def hidden_for(self, client_name: str, request: Request | None = None) -> Limits:
         """Every limit on what this client may see now: the person's, plus its lease's own if it holds one.
@@ -817,13 +828,16 @@ class Gateway:
         """What the badges on the person's screen say now."""
         taken = self.taken.all()
         self._let_held_go_on()
+        paused, stopped = self.leases.paused_reason(human_ok=True), self.leases.stopped()
+        for a in self.leases.all():
+            if state_of(a, stopped, paused)[0] in ("waits", "stopped"):
+                self.leases.touch(a.id)  # to wait for the person is not to be idle
         if not getattr(self.settings_source(), "show_badge", True):
             return views((), taken, [], None, (), "")
         at, ended = self._just_stopped
         pauses = self.leases.pauses()
         just = ended if "panic" in pauses and time.monotonic() - at < STOPPED_S else ()
-        return views(self.leases.all(), taken, self.leases.stopped(), self.leases.paused_reason(human_ok=True), just,
-                     self.leases.hotkey)
+        return views(self.leases.all(), taken, stopped, paused, just, self.leases.hotkey)
 
     def badge_pressed(self, view: View, by_program: bool = False) -> None:
         """The person has pressed the button on a badge."""
@@ -833,17 +847,22 @@ class Gateway:
                           window=view.key, **({"by_program": True} if by_program else {}))
 
     def take_over(self, key: str) -> bool:
-        """The person has this window for themselves from now on. What its agent is just doing stops."""
-        lease = next((a for a in self.leases.all() if not a.held and Taken.key(a.scope) == key), None)
-        if lease is None:
+        """The person has this window for themselves from now on. What its agents are just doing stops."""
+        working = [a for a in self.leases.all() if not a.held]
+        first = next((a for a in working if Taken.key(a.scope) == key), None)
+        if first is None:
             return False
-        self.taken.add(lease.scope.inner)
-        self._kept.pop(lease.id, None)  # what it had open in front stays there: the person is there now
-        new = self.leases.hold(lease.id)  # this stops it; all that takes a while comes after
+        self.taken.add(first.scope.inner)
+        held = []
+        for a in working:
+            if in_the_way(a.scope, first.scope):
+                self._kept.pop(a.id, None)  # what it had open in front stays there: the person is there now
+                held.append(self.leases.hold(a.id))  # this stops it; all that takes a while comes after
         self.taken.keep()
-        if new is not None:  # or it has just ended by itself
-            presence = Presence(new.scope, self.checks.persons_window, self.checks.person_idle_s)
-            self._follow(new, presence, self._watch_for(presence))
+        for new in held:
+            if new is not None:  # or it has just ended by itself
+                presence = Presence(new.scope, self.checks.persons_window, self.checks.person_idle_s)
+                self._follow(new, presence, self._watch_for(presence))
         return True
 
     def hand_back(self, key: str) -> bool:
@@ -872,7 +891,7 @@ class Gateway:
         """An agent's window is the person's as long as they are in it. Wait until they have left. If they used it since
         the agent last looked, it has to look again."""
         if lease.meta.get("unseen"):
-            raise LookFirst("the person had this window for themselves until now, so nothing was sent. Look first "
+            raise LookFirst("the person or another agent had this window until now, so nothing was sent. Look first "
                             "(observe, find, read or screenshot), then decide what is still to do")
         presence = lease.meta.get("presence")
         if presence is None or not self._yields():
@@ -958,11 +977,12 @@ class Gateway:
 
     def status(self) -> dict:
         paused, stopped = self.leases.paused_reason(human_ok=True), self.leases.stopped()
+        outlined = {first.id for first, _ in by_window(self.leases.all())}
 
         def more(lease) -> dict:
             session = lease.meta.get("session_limits", Limits())
             return {"limits": self.lease_limits(lease.client, session).to_dict(), "pointer": lease.meta.get("pointer"),
-                    "state": state_of(lease, stopped, paused)[0]}
+                    "state": state_of(lease, stopped, paused)[0], "outlined": lease.id in outlined}
 
         out = {**self.leases.status(more), "input_mode": self.settings_source().input_mode}
         from overshoulder import settings as st  # imported late: settings imports this package's clients module
@@ -977,7 +997,7 @@ class Gateway:
         def still() -> bool:
             try:
                 check()
-            except TakenOver:
+            except (TakenOver, NotYourTurn):
                 return False
             except GatewayError:  # that is for when they have answered
                 pass
@@ -1157,9 +1177,12 @@ class Gateway:
             with self.turn.given():
                 time.sleep(0.05)
         try:
+            if not inner:
+                self.leases.touch(lease_id, busy=True)
             yield
         finally:
             if not inner:
+                self.leases.touch(lease_id, busy=False)
                 del self._stepping[lease_id]
 
     def _run(self, token: str, lease_id: str, action: str, perform: Callable[[Target | None, dict], Any],
@@ -1182,6 +1205,8 @@ class Gateway:
             client_name = client.name
             lease = self.leases.check(lease_id, client.name, human_ok=True)
             client_name = lease.label
+            if lease.watches and not read_only:
+                raise NotYourTurn
             what = to_target or target
             words = doing(action, what.name if what else "", str(params.get("combo", "")))
             lease.meta["doing"] = words, float("inf")  # until it is done
@@ -1350,6 +1375,8 @@ class Gateway:
             self._keep_row(lease, row)
             raise
         out = {"ok": True, "result": result, "verify": verdict}
+        if not read_only and (waiting := self.leases.who_waits(lease_id)):
+            out["waiting_for_your_turn"] = waiting
         try:
             row = self.log.write("action", client=client_name, lease=lease_id, action=action,
                                  params=logged_params, target=target.describe() if target else None, ok=True,

@@ -56,6 +56,16 @@ class TakenOver(GatewayError):
                          + (". Your last step was sent just before that and may have worked" if sent else ""))
 
 
+class NotYourTurn(GatewayError):
+    """Several agents share a window, and only one of them acts."""
+    code = "not_your_turn"
+
+    def __init__(self, message: str = "you only watch this window. To act in it, call take_scope for it without watch: "
+                                      "you get the turn when the agent that has it hands over or is done. Then look "
+                                      "at the window afresh"):
+        super().__init__(message)
+
+
 class Denied(GatewayError):
     """A hard deny: secure desktop, elevated window, password field. No grant unlocks these."""
     code = "denied"

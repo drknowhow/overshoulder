@@ -20,6 +20,7 @@ from overshoulder.driver import windows as w
 from overshoulder.driver.windows import Rect
 
 TAKEN_FILE = "taken.json"
+HAS_IT = "has this window"
 IDLE_S = 10.0  # an agent that has done nothing for this long only has the window
 STOPPED_S = 20.0  # how long a window says after a panic that its agent was stopped
 NAME_LEN = 26
@@ -49,6 +50,11 @@ def in_the_way(one, other) -> bool:
     return a is None or b is None or (w.root_owner(a.hwnd) or a.hwnd) == (w.root_owner(b.hwnd) or b.hwnd)
 
 
+def both_windows(one, other) -> bool:
+    """Whether both scopes are for a window. Of agents that share one, only one acts."""
+    return getattr(one, "binding", None) is not None and getattr(other, "binding", None) is not None
+
+
 def plain(text: str, most: int = NAME_LEN) -> str:
     """A name from an app on one line, without what turns the writing round, and not too long for the badge."""
     text = " ".join("".join(c if c.isprintable() else " " for c in text).split())
@@ -72,19 +78,21 @@ def doing(action: str, name: str = "", combo: str = "") -> str:
 
 @dataclass(frozen=True)
 class View:
-    """One badge. key names it from one look to the next; hwnd is the window it sits on, 0 for a whole screen."""
+    """One badge. key names it from one look to the next; hwnd is the window it sits on, 0 for a whole screen. others:
+    the names and places of the agents that only watch the window."""
     key: str
     hwnd: int
     bounds: Rect
-    kind: str  # "works", "waits", "yours" or "stopped"
+    kind: str  # "works", "watches", "waits", "yours" or "stopped"
     name: str
     say: str
     place: int = 0
     button: str = ""
+    others: tuple[tuple[str, int], ...] = ()
 
     @property
     def look(self) -> tuple:
-        return self.kind, self.name, self.say, self.place, self.button
+        return self.kind, self.name, self.say, self.place, self.button, self.others
 
 
 def same_scope(one, other) -> bool:
@@ -234,10 +242,25 @@ def state_of(a, stopped: list[str], paused: str | None, now: float | None = None
         return "stopped", "you said No twice"
     if a.asking_since is not None:
         return "waits", "waits for your answer"
+    if a.watches:
+        return "watches", "only looks at it"
     presence, (say, at) = a.meta.get("presence"), a.meta.get("doing", ("", 0.0))
     if presence is not None and presence.here():
         return "waits", "waits while you work here"
-    return "works", say if say and now - at < IDLE_S else "has this window"
+    return "works", say if say and now - at < IDLE_S else HAS_IT
+
+
+def by_window(leases: Iterable) -> list[tuple]:
+    """The agents at work, window by window: the one that acts there, or the first if they all only watch it, and the
+    others."""
+    left = sorted((a for a in leases if not a.held), key=lambda a: (a.watches, a.place))
+    out = []
+    while left:
+        first, *rest = left
+        others = [b for b in rest if both_windows(first.scope, b.scope) and in_the_way(first.scope, b.scope)]
+        left = [b for b in rest if b not in others]
+        out.append((first, others))
+    return out
 
 
 def views(leases: Iterable, taken: dict[str, object], stopped: list[str], paused: str | None,
@@ -247,7 +270,7 @@ def views(leases: Iterable, taken: dict[str, object], stopped: list[str], paused
     now = time.monotonic() if now is None else now
     out = []
 
-    def add(scope, kind: str, name: str, say: str, place: int = 0, button: str = "") -> None:
+    def add(scope, kind: str, name: str, say: str, place: int = 0, button: str = "", others=()) -> None:
         binding = getattr(scope, "binding", None)
         try:
             bounds = scope.bounds()
@@ -255,18 +278,20 @@ def views(leases: Iterable, taken: dict[str, object], stopped: list[str], paused
             if kind != "yours" or binding:  # it is just closing
                 return
             bounds = sc.ScreenScope(None).bounds()  # that screen is switched off, and they must be able to hand it back
-        out.append(View(Taken.key(scope), binding.hwnd if binding else 0, bounds, kind, name, say, place, button))
+        out.append(View(Taken.key(scope), binding.hwnd if binding else 0, bounds, kind, name, say, place, button,
+                        others))
 
     for scope in taken.values():
         add(scope, "yours", "Yours", "no agent acts or looks here", button="Hand back")
-    for a in leases:
-        if a.held:
-            continue
+    for a, others in by_window(leases):
         kind, words = state_of(a, stopped, paused, now)
-        add(a.scope, kind, plain(a.label), words, a.place, "Take over")
+        if others and words == HAS_IT:
+            words = f"{plain(others[0].label)} watches" if len(others) == 1 else f"{len(others)} agents watch"
+        add(a.scope, kind, plain(a.label), words, a.place, "Take over",
+            tuple((plain(b.label), b.place) for b in others))
     shown = {v.key for v in out}
     for scope, place in panicked:
         if Taken.key(scope) not in shown:
-            add(scope, "stopped", "Stopped", f"you pressed {_keys(hotkey)}" if hotkey else "you stopped all agents",
-                place)
+            why = f"you pressed {_keys(hotkey)}" if hotkey else "you stopped all agents"
+            add(scope, "stopped", "Stopped", why, place)
     return out

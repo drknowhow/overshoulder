@@ -76,6 +76,7 @@ INSTRUCTIONS = """Overshoulder lets you see and operate desktop apps on this Win
    they changed it since you last looked: observe, and decide again what is still to do.
    taken_over means that the person has the window for themselves now. You keep your place: try again later, or
    ask them, and look at the window before you go on.
+   not_your_turn means that another agent acts in the window now, and you watch it.
    approval_denied means No. Don't ask for the same thing in another way: after two No's in a row you
    are stopped until the person lets you go on.
    Three are about the app: no_answer means your action was sent once and may have worked, so look first
@@ -293,7 +294,8 @@ class Daemon:
         @mcp.tool()
         async def take_scope(ctx: Context, scope: str, ttl_s: float = 120, log_text: bool = False,
                              read_only: bool = False, no_typing: bool = False,
-                             deny_processes: list[str] | None = None, session: str | None = None) -> dict:
+                             deny_processes: list[str] | None = None, session: str | None = None,
+                             watch: bool = False) -> dict:
             """Lease a scope: "window:<hwnd>", "screen:<n>" or "screen:all". Save session, including on lease_busy.
             Pass it to retry, change scope, or use any scoped tool. Omit only to start a new session.
             Your label identifies you in the queue and on busy windows. Changing scope stops a recording.
@@ -304,13 +306,19 @@ class Daemon:
             programs' windows out of the scope and blacks them out of screen screenshots and recordings.
             Taking a scope again while you hold one keeps the limits you had. The result's limits are
             all that apply, including any the person set for you. For a window, "profile" briefs you on
-            what earlier sessions learned about its app."""
+            what earlier sessions learned about its app.
+            To share a window: watch=true looks at one in which another agent works. It acts, you observe, find,
+            read, take screenshots and record. Call take_scope for it again without watch to get the turn: you have
+            it when the other hands over, is done, or has been idle for two minutes while you wait. To hand over
+            your window, call take_scope for it with watch=true. act names those that wait for your turn. Whoever
+            gets it has to look first."""
             limits = {"read_only": read_only, "no_typing": no_typing, "deny_processes": deny_processes or []}
 
             def go(token, request):
                 identity = {"session": request.session.key, "label": request.session.label}
                 try:
-                    out = d.svc.acquire(token, scope, ttl_s, log_text=log_text, limits=limits, request=request)
+                    out = d.svc.acquire(token, scope, ttl_s, log_text=log_text, limits=limits, request=request,
+                                        watch=watch)
                 except LeaseBusy as e:
                     return {"ok": False, "error": e.to_dict(), **identity}
                 return {"ok": True, **identity, **{k: v for k, v in out.items() if k != "lease_id"}}
@@ -522,6 +530,8 @@ class Daemon:
                     except Paused as e:
                         raise WaitError(str(e)) from e
                     d.gw.leases.validate(request, waiting=True)
+                    if request.lease_id:  # to wait for the person is not to be idle
+                        d.gw.leases.touch(request.lease_id)
                     if d.gw.registry.authenticate(token).token_sha256 != client.token_sha256:
                         raise WaitError("the client's token changed during the wait")
                     pauses = d.gw.leases.pauses()

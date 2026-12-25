@@ -97,13 +97,18 @@ def draw(view: View, scale: float = 1.0, hot: bool = False, pressed: bool = Fals
     def px(n: float) -> int:
         return round(n * scale)
 
-    colour, ink = {"works": (brand.agent_colour(view.place), "white"), "waits": (brand.PAUSED_AMBER, brand.INK),
+    own = (brand.agent_colour(view.place), "white")
+    colour, ink = {"works": own, "watches": own, "waits": (brand.PAUSED_AMBER, brand.INK),
                    "yours": ("white", brand.INK), "stopped": (brand.STOP_RED, brand.INK)}[view.kind]
     bold, plain = _font(px(FONT_PX), True), _font(px(FONT_PX), False)
     pointer = px(21) if view.kind == "works" else 0
-    who_w = px(12) + pointer + round(bold.getlength(view.name)) + px(13)
+    who_w = end = px(12) + pointer + round(bold.getlength(view.name)) + px(13)
+    fields = []  # of those that watch: name, colour, left and right
+    for name, at in view.others:
+        left, end = end + px(2), end + px(2) + 2 * px(12) + round(bold.getlength(name))
+        fields.append((name, brand.agent_colour(at), left, end))
     button_w = round(plain.getlength(view.button)) + 2 * px(13) if view.button else 0
-    rest = who_w + (button_w and button_w + px(6))
+    rest = end + (button_w and button_w + px(6))
     say = _fit(plain, view.say, wide - rest - 2 * px(PAD)) if wide else view.say
     say_w = wide - rest if wide else px(PAD) + round(plain.getlength(say)) + px(PAD)
     width, height = rest + say_w, px(HEIGHT)
@@ -115,10 +120,13 @@ def draw(view: View, scale: float = 1.0, hot: bool = False, pressed: bool = Fals
         _smooth(img, "white", (px(11), (height - px(17)) // 2), (px(13), px(18)), lambda m: m.polygon(shape, fill=255))
     middle = height // 2
     d.text((px(12) + pointer, middle), view.name, font=bold, fill=ink, anchor="lm")
-    d.text((who_w + px(PAD), middle), say, font=plain, fill="white", anchor="lm")
+    for name, theirs, left, right in fields:
+        d.rectangle((left, 0, right - 1, height), fill=theirs)
+        d.text((left + px(12), middle), name, font=bold, fill="white", anchor="lm")
+    d.text((end + px(PAD), middle), say, font=plain, fill="white", anchor="lm")
     if not view.button:
         return img, None
-    left, top = who_w + say_w, (height - px(BUTTON_H)) // 2
+    left, top = end + say_w, (height - px(BUTTON_H)) // 2
     button = Rect(left, top, left + button_w, top + px(BUTTON_H))
     face = "#cbd5e1" if pressed and hot else "#e2e8f0" if hot else "white"
     size, edge = (button.right - button.left, button.bottom - button.top), max(1, px(1))
@@ -195,8 +203,9 @@ class Badge:
             return
         work, scale = _monitor(view.bounds)
         # Under the mouse it keeps its width, whatever the agent does next, so that the button stays where it is.
-        width = self.size[0] if self.drawn and self.drawn[-1] == (*_which(view), scale) and self._has_mouse() else 0
-        look = (*view.look, self.hot, self.pressed, width, (*_which(view), scale))
+        same = (*_which(view), view.others, scale)
+        width = self.size[0] if self.drawn and self.drawn[-1] == same and self._has_mouse() else 0
+        look = (*view.look, self.hot, self.pressed, width, same)
         if look != self.drawn:
             img, self.button = draw(view, scale, self.hot, self.pressed, width)
             self.size, self.rows, self.drawn = img.size, img.convert("RGB").tobytes("raw", "BGRX"), look

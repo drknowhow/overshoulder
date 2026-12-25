@@ -511,7 +511,7 @@ def test_the_colour_tells_the_agents_apart():
     assert outline_colour({"state": "waits", "place": 1}, {}) == brand.PAUSED_AMBER
     assert outline_colour({"state": "stopped"}, {}) == brand.STOP_RED
     assert outline_colour({"place": 0}, {"paused": "panic"}) == brand.STOP_RED  # from a gateway of 0.1
-    assert not is_shown({"state": "yours"}) and is_shown({"state": "works"})
+    assert not is_shown({"outlined": False}) and is_shown({"state": "works"})
 
 
 def contrast(a, b):
@@ -663,6 +663,13 @@ def test_the_button_stays_where_it_is_under_the_mouse(one, monkeypatch):
     assert one.size[0] > was[0]
     click(one)  # and it has moved now
     assert len(one.presses) == 1
+
+
+def test_another_agent_there_gets_its_room_also_under_the_mouse(one, monkeypatch):
+    was = one.size
+    monkeypatch.setattr(one, "_has_mouse", lambda: True)
+    one.show(with_(WORKS, others=(("agent 2", 1),)))
+    assert one.size[0] > was[0] + 50
 
 
 def test_words_that_do_not_fit_are_cut():

@@ -115,9 +115,10 @@ def outline_colour(agent: dict, status: dict) -> str:
 
 
 def is_shown(agent: dict) -> bool:
-    """Whether to draw an agent now: not on a window that is the person's, nor on one that can't be seen."""
+    """Whether to draw an agent now: not on a window that is the person's, nor on one that can't be seen, and of the
+    agents that share one only the one that acts."""
     hwnd = (agent.get("scope") or {}).get("hwnd")
-    return agent.get("state") != "yours" and (not hwnd or overlay.on_screen(hwnd))
+    return agent.get("outlined", True) and (not hwnd or overlay.on_screen(hwnd))
 
 
 # -- daemon client -------------------------------------------------------------------------------

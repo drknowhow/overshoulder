@@ -241,6 +241,11 @@ refusal is logged.
   with a whole screen works alone. A question to you holds up only the agent it is about, and while it is open no
   agent borrows your mouse or keyboard. The panic key stops all of them. How many may work at once is on the settings
   page; with 1, they take turns.
+- **Sharing a window.** Agents can work on one window together: one acts, the others watch (`take_scope` with
+  `watch=true`), which you approve like any other scope. The one that acts hands its turn over the same way and goes on
+  watching. The turn also passes when it has done nothing for two minutes and another agent waits for it; time spent
+  waiting for you doesn't count. Whoever gets the turn starts afresh: earlier permissions and refs are gone, and it has
+  to look first. The badge names everyone in the window, and only the one with the pointer acts.
 - **Scope.** A window scope is tied to that window and the process instance that owns it. Background
   actions go only to the scope's own windows. When real input is used, the click target is checked
   against the window actually under the pointer, and keystrokes are refused if focus has left the
