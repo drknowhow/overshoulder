@@ -406,7 +406,8 @@ class Painter:
             try:
                 process.stdin.write(json.dumps({"n": n, "windows": windows}).encode() + b"\n")
                 process.stdin.flush()
-            except OSError:  # it has ended, which _listen finds out too
+            except OSError:  # it has ended
+                self._over(process)
                 time.sleep(0.05)
                 sent = 0
         if process is not None:
@@ -423,7 +424,7 @@ class Painter:
         threading.Thread(target=self._listen, args=(process,), name="overshoulder-marks-listen", daemon=True).start()
         with self._news:  # it makes no window before it has something to show, and that waits until its number is known
             self._news.wait_for(lambda: process in (self._known, self._ended), START_S)
-            if self._known is not process:
+            if self._known is not process or self._ended is process:
                 process.kill()
                 return
             self._process, self._has, self._seen, self._asked = process, 0, frozenset(), 0.0
@@ -445,6 +446,9 @@ class Painter:
                         self._has, self._seen, self._asked = said["n"], frozenset(said["seen"]), 0.0
                         self.fault = ""
                         self._news.notify_all()
+        self._over(process)
+
+    def _over(self, process: subprocess.Popen) -> None:
         with self._news:
             self._ended = process
             if self._process is process:
