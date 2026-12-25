@@ -46,6 +46,8 @@ class Settings:
     borrow_idle_s: int = MIN_BORROW_IDLE_S
     # Agents stop while the person is in the window they work in, and look at it again before they go on.
     yield_window: bool = True
+    # A badge on each agent's window says who works there and has the button to take the window over.
+    show_badge: bool = True
     # How many agents may work at the same time, each in a window of its own.
     max_agents: int = MAX_AGENTS
     # Agents may read text on screen with Windows OCR to find controls UI Automation can't see.

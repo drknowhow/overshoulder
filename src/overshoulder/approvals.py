@@ -112,17 +112,18 @@ class ApproverChain:
                 self._open.set()
 
     def approve(self, request: dict) -> bool:
-        """request["panics"]: how many there had been when the one who asks was last known to be allowed to."""
-        panics = request.pop("panics", self.panics)
+        """request["panics"]: how many there had been when the one who asks was last known to be allowed to.
+        request["still"]: whether they still are. The question closes when they are not."""
+        panics, still = request.pop("panics", self.panics), request.pop("still", lambda: True)
         with self._lock:
-            return self._ask(request, panics)
+            return self._ask(request, panics, still)
 
-    def _ask(self, request: dict, panics: int) -> bool:
+    def _ask(self, request: dict, panics: int, still: Callable[[], bool]) -> bool:
         channels = list(self._channels())
         q = self._question(request, float(self._timeout()))
         stop, got = threading.Event(), queue.Queue()
         with self._state:
-            if self.panics != panics:
+            if self.panics != panics or not still():
                 request.update(answered_by=None, cancelled=True)
                 return False
             self._open = stop
@@ -143,7 +144,8 @@ class ApproverChain:
         for t in threads:
             t.start()
         answer, by, errors, pending = None, None, {}, len(threads)
-        while pending and answer is None and not stop.is_set() and (left := q.expires_at - time.time()) > 0:
+        while pending and answer is None and not stop.is_set() and still() \
+                and (left := q.expires_at - time.time()) > 0:
             try:
                 name, a, err = got.get(timeout=min(left, 0.05))
             except queue.Empty:
@@ -155,7 +157,7 @@ class ApproverChain:
                 answer, by = a, name
         with self._state:
             self._open = None
-            if self.panics != panics:  # an answer that came with the panic counts no more
+            if self.panics != panics or not still():  # an answer that came with the panic counts no more
                 answer, by, request["cancelled"] = None, None, True
         stop.set()
         for t in threads:
@@ -207,13 +209,13 @@ class SettingsApprover(ApproverChain):
                          lambda req, t: phone.make_question(req, self._settings, t))
 
     def approve(self, request: dict) -> bool:
-        panics = request.pop("panics", self.panics)
+        panics, still = request.pop("panics", self.panics), request.pop("still", lambda: True)
         with self._lock:
             self._settings = phone.PhoneSettings() if request.get("kind") == "resume" else self._load()
             if self._settings.channels and not self._settings.ask_final and policy.cannot_be_undone(request):
                 self._settings = replace(self._settings, ntfy_enabled=False, webhook_enabled=False)
                 request["only_here"] = True
-            return self._ask(request, panics)
+            return self._ask(request, panics, still)
 
     def _make_channels(self) -> list:
         extra = phone.channels_for(self._settings)

@@ -23,7 +23,8 @@ from overshoulder.driver.windows import Rect
 from overshoulder.gateway.clients import default_home
 from overshoulder.gateway.core import Gateway, Target
 from overshoulder.gateway.errors import GatewayError, TargetStale
-from overshoulder.gateway.limits import black_out, capture_rects
+from overshoulder.gateway.limits import capture_rects, masked
+from overshoulder.gateway.onscreen import same_window
 from overshoulder.osp import OspError, dec
 
 ACTIONS = ("click", "double_click", "right_click", "drag", "invoke", "toggle", "select", "set_value", "type",
@@ -86,17 +87,11 @@ class Service:
     # -- discovery and lease -------------------------------------------------------------------
 
     def busy_windows(self, request):
-        """A wait must not walk a peer's window, including an owned dialog reached from its parent."""
+        """A wait must not walk a peer's window, including an owned dialog reached from its parent, nor one that the
+        person has taken over."""
         held = [a.scope.inner for a in self.gw.leases.all() if not (request and request.lease_id == a.id)]
-        if not held:
-            return None
-
-        def within(scope, hwnd) -> bool:
-            binding = getattr(scope, "binding", None)
-            return scope.owns_window(hwnd) or \
-                binding is not None and (w.root_owner(hwnd) or hwnd) == (w.root_owner(binding.hwnd) or binding.hwnd)
-
-        return lambda hwnd: any(within(scope, hwnd) for scope in held)
+        held += self.gw.taken.all().values()
+        return (lambda hwnd: any(same_window(scope, hwnd) for scope in held)) if held else None
 
     def windows(self, token: str, title_re: str | None = None, process: str | None = None, *,
                 request=None) -> list[dict]:
@@ -107,7 +102,8 @@ class Service:
                  "rect": [x.bounds.left, x.bounds.top, x.bounds.right, x.bounds.bottom],
                  "in_use": next((a.label for a in held if a.scope.inner.owns_window(x.hwnd)), None),
                  "scope": f"window:{x.hwnd}"}
-                for x in sc.find_windows(title_re=title_re, process=process) if not hidden.denies(x.process)]
+                for x in sc.find_windows(title_re=title_re, process=process)
+                if not hidden.denies(x.process) and not self.gw.taken.holds(x.hwnd)]
 
     def acquire(self, token: str, scope: str, ttl_s: float = 60, log_text: bool = False,
                 limits: dict | None = None, *, request=None) -> dict:
@@ -769,7 +765,7 @@ class Service:
         at its centre, or text read inside it. "" when nothing does."""
         cx, cy = box.center()
         try:
-            under = self.gw.checks.element_in_scope_at(scope, origin.left + cx, origin.top + cy)
+            under = self.gw.element_at(scope, origin.left + cx, origin.top + cy)
         except Exception:  # unreadable counts as unconfirmed, which asks
             under = None
         name = (under or {}).get("name", "")
@@ -793,14 +789,14 @@ class Service:
             return None
         binding = getattr(scope, "binding", None)
         try:
-            hide = capture_rects(scope)
+            if binding is not None:
+                img = masked(scope, bounds, lambda b: capture.window_image(binding.hwnd, b))
+                if img is not None:
+                    return img
+                capture_rects(scope)  # refuses if it is just closing
+            return masked(scope, bounds, capture.grab)
         except GatewayError:  # password fields can't be checked: no picture, so the comparison is skipped
             return None
-        if binding is not None:
-            img = capture.window_image(binding.hwnd, bounds)
-            if img is not None:
-                return black_out(img, bounds, hide)
-        return black_out(capture.grab(bounds), bounds, hide)
 
     def _check_expect(self, expect: dict, ref: str | None, lease_id: str, verdict: dict, shots=()) -> dict:
         """shots: (pixels before, pixels after, where they are on screen) of each window looked at."""
@@ -861,15 +857,10 @@ class Service:
         """A screenshot for the agent. A window scope gives the window's own pixels only, never the
         screen area it occupies, so whatever covers it (the person's other windows) is not captured."""
         binding = getattr(scope, "binding", None)
-        if binding is not None:
-            bounds = scope.bounds()
-            img = capture.window_image(binding.hwnd, bounds)
-            if img is None:
-                raise GatewayError("could not capture the window's own pixels; try again")
-            img = black_out(img, bounds, capture_rects(scope))
-        else:
-            bounds = scope.bounds()
-            img = black_out(capture.grab(bounds), bounds, capture_rects(scope))
+        img = masked(scope, scope.bounds(), capture.grab if binding is None
+                     else lambda b: capture.window_image(binding.hwnd, b))
+        if img is None:
+            raise GatewayError("could not capture the window's own pixels; try again")
         ms = int(time.time() * 1000) % 1000
         path = self.shots_dir / f"{time.strftime('%Y%m%d-%H%M%S')}-{ms:03d}-{kind}.png"
         return capture.save(img, path)

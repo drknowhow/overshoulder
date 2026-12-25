@@ -30,7 +30,7 @@ from pathlib import Path
 from overshoulder.driver import display
 from overshoulder.driver import windows as w
 from overshoulder.driver.windows import Rect
-from overshoulder.gateway.limits import black_out, capture_rects
+from overshoulder.gateway.limits import black_out, capture_rects, hidden_rects
 
 # How often a recording looks again for password fields and denied windows to black out. A look takes too
 # long to run for every frame, so each frame is held until a look that began after it was grabbed has
@@ -254,18 +254,23 @@ class Recording:
             if grabber is None:
                 self._write_window_frame(b, row)
             else:
-                self._write_screen_frame(grabber, row)
+                try:
+                    self._write_screen_frame(grabber, row)
+                except Exception as e:  # can't tell what must not be shown
+                    self.error = f"stopped: {e}"
+                    break
             i += 1
             if not self._flush():
                 break
 
     def _hold(self, began: float, kind: str, data: bytes, size: tuple[int, int], area: Rect,
-              row: dict | None) -> bool:
+              row: dict | None, hidden: list[Rect] = ()) -> bool:
+        """hidden: what a look right at the frame found to black out in it."""
         with self._lock:
             # The last look that had finished before the grab began.
             before = next((r for _, ended, r in reversed(self._looks) if ended < began), self._looks[0][2])
         self._held.append({"ended": time.perf_counter(), "before": before, "kind": kind, "data": data,
-                           "size": size, "area": area, "row": row})
+                           "size": size, "area": area, "row": row, "hidden": list(hidden)})
         return True
 
     def _write_window_frame(self, inner: Rect, row: dict | None = None) -> bool:
@@ -283,8 +288,12 @@ class Recording:
         """Grab the monitor rect and hold the frame until it can be blacked out (_flush)."""
         began = time.perf_counter()
         o = self._origin
+        # A dialog of a window that must not be shown may come and go between two looks. Where such windows are takes
+        # little time to tell, so that is looked at for each frame.
+        before = hidden_rects(self.scope)
         shot = grabber.grab({"left": o.left, "top": o.top, "width": o.width, "height": o.height})
-        return self._hold(began, "screen", shot.rgb, tuple(shot.size), o, row)
+        hidden = held_rects(before, hidden_rects(self.scope), o)
+        return self._hold(began, "screen", shot.rgb, tuple(shot.size), o, row, hidden)
 
     def _flush(self) -> bool:
         """Black out and send every held frame that a look began after; False once the recording must stop."""
@@ -303,7 +312,7 @@ class Recording:
                     return False
                 return True
             self._held.pop(0)
-            if not self._send(f, held_rects(f["before"], after, f["area"])):
+            if not self._send(f, held_rects(f["before"], after, f["area"]) + f["hidden"]):
                 return False
         return True
 

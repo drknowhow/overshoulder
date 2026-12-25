@@ -20,12 +20,14 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from typing import Any
 
 from overshoulder.driver import windows as w
 from overshoulder.driver.windows import Rect
-from overshoulder.gateway.errors import GatewayError, Narrowed
+from overshoulder.gateway.errors import GatewayError, Narrowed, TakenOver
 
 TYPING_ACTIONS = frozenset({"type", "set_value", "hotkey"})
+PICTURE_TRIES = 4  # of the screen, while a window on it moves that must not be shown
 LIMIT_KEYS = ("read_only", "no_typing", "deny_processes")
 
 # Programs that run commands, change the system or hold passwords. A scope on one would let an agent do
@@ -177,9 +179,11 @@ class NarrowedScope:
                  window_processes: Callable[[int], list[str]] | None = None,
                  visible_windows: Callable[[], list[tuple[int, Rect]]] | None = None,
                  password_fields: Callable[[int], list[Rect] | None] | None = None,
-                 window_roots: Callable[[int], list[int]] | None = None):
+                 window_roots: Callable[[int], list[int]] | None = None, taken=None):
+        """taken: the windows that the person has taken over (onscreen.Taken)."""
         self.inner = inner
         self.source = source
+        self._taken = taken
         self._window_processes = window_processes or PROCESS_NAMES.of_window
         self._visible_windows = visible_windows or w.visible_windows
         self._password_fields = password_fields or _uia_password_rects
@@ -203,7 +207,10 @@ class NarrowedScope:
         return ""
 
     def owns_window(self, hwnd: int) -> bool:
-        return self.inner.owns_window(hwnd) and not self.denied_window(hwnd)
+        return self.inner.owns_window(hwnd) and not self.denied_window(hwnd) and not self._is_theirs(hwnd)
+
+    def _is_theirs(self, hwnd: int) -> bool:
+        return bool(self._taken) and self._taken.holds(hwnd)
 
     def for_window(self, hwnd: int | None) -> NarrowedScope:
         """This window scope seen through one of its dialogs: that window's own pixels and controls, with the
@@ -212,7 +219,7 @@ class NarrowedScope:
         if not hwnd or binding is None or hwnd == binding.hwnd:
             return self
         return NarrowedScope(_Dialog(hwnd), self.source, self._window_processes, self._visible_windows,
-                             self._password_fields, self._window_roots)
+                             self._password_fields, self._window_roots, self._taken)
 
     def describe(self) -> dict:
         d = self.inner.describe()
@@ -220,13 +227,14 @@ class NarrowedScope:
         return {**d, "hidden": sorted(hidden)} if hidden else d
 
     def hidden_rects(self) -> list[Rect]:
-        """Screen rects of every visible window of a denied program (menus and dialogs too). Each is
-        blacked out whole, even where another window covers part of it: hiding a little too much is the
-        safe way to be wrong."""
+        """Screen rects of every visible window of a denied program (menus and dialogs too), and of those that the
+        person has taken over. Each is blacked out whole, even where another window covers part of it: hiding a
+        little too much is the safe way to be wrong."""
         deny = self.limits.effective
-        if not deny.deny_processes:
+        if not deny.deny_processes and not self._taken:
             return []
-        return [r for h, r in self._visible_windows() if not r.empty and self.denied_window(h, deny)]
+        return [r for h, r in self._visible_windows()
+                if not r.empty and (self.denied_window(h, deny) or self._is_theirs(h))]
 
     def secret_rects(self) -> list[Rect]:
         """Screen rects of every password field a capture of this scope could show: the fields in the
@@ -235,6 +243,8 @@ class NarrowedScope:
         the capture is refused instead."""
         binding = getattr(self.inner, "binding", None)
         if binding is not None:
+            if self._is_theirs(binding.hwnd):
+                raise TakenOver
             roots = [(h, None) for h in self._window_roots(binding.hwnd)]
         else:
             area = self.inner.bounds()
@@ -301,6 +311,22 @@ def capture_rects(scope) -> list[Rect]:
     if getattr(scope, "binding", None) is not None:
         return secrets
     return hidden_rects(scope) + secrets
+
+
+def masked(scope, bounds: Rect, grab: Callable[[Rect], Any]):
+    """What grab(bounds) shows of a scope, black where it must show nothing; None if grab() gives nothing. Raises
+    CaptureRefused if that can't be told: a window of the person's that moves would show in its old place."""
+    hidden = [] if getattr(scope, "binding", None) is not None else hidden_rects(scope)
+    for _ in range(PICTURE_TRIES):
+        img = grab(bounds)
+        if img is None:
+            return None
+        if getattr(scope, "binding", None) is not None:
+            return black_out(img, bounds, capture_rects(scope))
+        before, hidden = hidden, hidden_rects(scope)
+        if set(before) == set(hidden):
+            return black_out(img, bounds, hidden + capture_rects(scope))
+    raise CaptureRefused("a window that must not be shown is moving, so the screen is not captured; try again")
 
 
 def black_out(img, origin: Rect, rects: list[Rect]):

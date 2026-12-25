@@ -290,6 +290,16 @@ refusal is logged.
   ```bash
   overshoulder client limit claude-code --allow-process powershell.exe
   ```
+- **Each agent has a badge.** It sits on top of the agent's window, in the agent's colour, and says who works
+  there and what they do right now, such as "typing in Address". It turns amber while the agent waits for you, and red
+  when agents are stopped. **Take over** gives you the window for yourself: what the agent is doing stops, its
+  permissions and open question are gone, and until you press **Hand back** no agent can act in that window, list it,
+  wait for it or see it in a picture of the whole screen. Then the agent has to look at it again before it goes on.
+  This also survives a restart of Overshoulder. A click that Overshoulder makes for an agent doesn't press the badge,
+  nor does a message that a program sends it. A click from another program that works the mouse, such as remote control,
+  counts as yours, and the log says so. The badge never takes your keyboard, lies under whatever covers the agent's
+  window, and is in no screenshot or recording. If it covers something, drag it to the side. You can switch badges off
+  on the settings page.
 - **The person always wins.** While you use the mouse or keyboard, agents keep to background work,
   and anything that needs your real input waits until you've been idle for a few seconds. Touching
   them during such an action stops it. If Overshoulder can't watch for your input, it doesn't use
@@ -300,8 +310,8 @@ refusal is logged.
   start the programs yourself; then press the panic key again.
   The watchdog is a separate process, so agents can't stop it. If it ends, hangs or can't get its key,
   the gateway stops every agent within five seconds until the key works again; `overshoulder status`
-  and the settings page say why. It also outlines each agent's window
-  and shows the agent's own blue pointer where it last acted; neither appears in recordings.
+  and the settings page say why. It also outlines each agent's window in the agent's colour
+  and shows the agent's own pointer where it last acted; neither appears in recordings.
 - **Settings that give agents more.** The gateway keeps the settings, phone and client files as you
   last accepted them, in memory and in `accepted-config.json`. A change that gives agents more (a new
   client or token, a looser grant or limit, a higher input mode, a new phone channel or destination,

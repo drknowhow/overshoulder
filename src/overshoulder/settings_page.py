@@ -151,6 +151,9 @@ PAGE = """<!doctype html>
   a whole screen works alone.</p>
   <div class="field"><label for="max_agents">Agents at the same time (1 to {most_agents})</label>
     <input id="max_agents" type="number" name="max_agents" min="1" max="{most_agents}" value="{max_agents}"></div>
+  <label class="row"><input type="checkbox" name="show_badge" {show_badge}>
+    <span>Show a badge on each agent's window. It says what the agent does, and with "Take over" I have the window for
+    myself until I hand it back</span></label>
 </section>
 <section>
   <h2>Finding controls</h2>
@@ -453,7 +456,8 @@ def render_page(s: st.Settings, form_token: str, clients: list[str], logs: str, 
         borrow_idle_s=s.borrow_idle_s,
         min_idle_s=st.MIN_BORROW_IDLE_S,
         ocr_enabled="checked" if s.ocr_enabled else "",
-        yield_window="checked" if s.yield_window else "", max_agents=s.max_agents, most_agents=st.MAX_AGENTS,
+        yield_window="checked" if s.yield_window else "", show_badge="checked" if s.show_badge else "",
+        max_agents=s.max_agents, most_agents=st.MAX_AGENTS,
         vision_modes=vision_modes,
         vision_local_model=html.escape(s.vision_local_model),
         vision_local_url=html.escape(s.vision_local_url),
@@ -506,7 +510,8 @@ def settings_from_form(form, current: st.Settings | None = None) -> st.Settings:
         input_mode=str(form.get("input_mode", st.DEFAULT_INPUT_MODE)),
         borrow_idle_s=num("borrow_idle_s", st.MIN_BORROW_IDLE_S),
         ocr_enabled=form.get("ocr_enabled") == "on",
-        yield_window=form.get("yield_window") == "on", max_agents=num("max_agents", current.max_agents),
+        yield_window=form.get("yield_window") == "on", show_badge=form.get("show_badge") == "on",
+        max_agents=num("max_agents", current.max_agents),
         vision_mode=str(form.get("vision_mode", current.vision_mode)),
         vision_local_url=str(form.get("vision_local_url", current.vision_local_url)),
         vision_local_model=str(form.get("vision_local_model", current.vision_local_model)),
