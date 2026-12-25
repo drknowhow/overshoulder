@@ -3,16 +3,18 @@
 It never takes the keyboard. What the person is typing when it opens goes on into their own window, and no
 key answers it. Only a press and release of the mouse on the same button does; a click message that a program
 posts to the window is not one, and neither is a click Overshoulder makes for an agent. The buttons wake up
-WAKE_S after the box opened or moved, because it may open under a click meant for something else. Closing the
-box is No.
+WAKE_S after the box opened or moved, or after the last window that lay over a button went away, because the
+box may appear under a click meant for something else. Closing the box is No.
 """
 
 from __future__ import annotations
 
+import bisect
 import ctypes
 import ctypes.wintypes as wt
 import io
 import logging
+import re
 import threading
 import time
 
@@ -21,7 +23,10 @@ from overshoulder.driver.input import OURS
 log = logging.getLogger(__name__)
 
 WAKE_S = 1.0
+UNSEEN_S = 0.5  # the box looks ten times a second whether its buttons are covered; after a longer gap it can't know
 HINT = "Answer with the mouse. Your keys go to your own window."
+COVERED = "Another window lies over Yes or No. Move this box."  # shown in its place, so no longer than that
+CUT = "(The question is longer than fits here. If in doubt, answer No.)"
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)  # this module's own, so its types stay its own
 gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
@@ -77,6 +82,7 @@ for _name, _result, _args in (
         ("GetClientRect", wt.BOOL, [wt.HWND, ctypes.POINTER(wt.RECT)]),
         ("GetWindowRect", wt.BOOL, [wt.HWND, ctypes.POINTER(wt.RECT)]),
         ("ScreenToClient", wt.BOOL, [wt.HWND, ctypes.POINTER(wt.POINT)]),
+        ("ClientToScreen", wt.BOOL, [wt.HWND, ctypes.POINTER(wt.POINT)]),
         ("WindowFromPoint", wt.HWND, [wt.POINT]),
         ("SetCapture", wt.HWND, [wt.HWND]),
         ("GetDC", wt.HDC, [wt.HWND]),
@@ -150,6 +156,12 @@ def _work_area() -> tuple[wt.RECT, int]:
     return info.work, x.value
 
 
+def _shown(text: str) -> str:
+    """The text without what would hide a part of it: a NUL ends the text of a window, other controls turn the writing
+    round or can't be measured. Joiners stay, because emoji and some scripts are made with them."""
+    return "".join(c if c.isprintable() or c in "\n\u200c\u200d" else " " if c.isspace() else "\ufffd" for c in text)
+
+
 def _place(work: wt.RECT, width: int, height: int) -> tuple[int, int]:
     return (work.left + (work.right - work.left - width) // 2, work.top + (work.bottom - work.top - height) // 2)
 
@@ -164,26 +176,28 @@ def ask(title: str, text: str, picture: bytes | None, stop: threading.Event,
 
 class _Box:
     def __init__(self, title: str, text: str, picture: bytes | None):
-        self.title, self.text = title, text
+        self.title, self.text = title, _shown(text)
         self.hwnd = 0
         self.answer: bool | None = None
         self.injected = False  # whether a program made the click
-        self.over = False
-        self.awake_at = float("inf")
+        self.over = self.covered = False  # answered or given up; whether something lies over a button
+        self.awake_at = self.watched_at = float("inf")
         self.pressed = self.hot = None  # the button held down, and the one under the mouse
         self.drag = None  # while the box is dragged: where the mouse holds it
         self.look = None  # what the buttons were last drawn as
         self.work, self.dpi = _work_area()
-        self.picture = self._picture(picture) if picture else None
+        self.picture = self._picture(picture) if picture else None  # as it came; _open draws it smaller
 
     def px(self, n: float) -> int:
         return round(n * self.dpi / 96)
 
     def _picture(self, png: bytes):
         from PIL import Image
-        img = Image.open(io.BytesIO(png)).convert("RGB")
-        img.thumbnail((900, max(200, (self.work.bottom - self.work.top) * 55 // 100)))
-        return img.width, img.height, img.tobytes("raw", "BGRX")
+        try:
+            return Image.open(io.BytesIO(png)).convert("RGB")
+        except Exception:  # the question is asked in words alone
+            log.warning("the picture for the question can't be shown", exc_info=True)
+            return None
 
     # -- the window -----------------------------------------------------------------------------------
 
@@ -214,34 +228,77 @@ class _Box:
         user32.SystemParametersInfoForDpi(0x29, m.size, ctypes.byref(m), 0, self.dpi)
         return gdi32.CreateFontIndirectW(ctypes.byref(m.message))
 
-    def _open(self, name: str) -> None:
+    def _layout(self) -> tuple[int, int]:
+        """Decide where everything goes and return the window's width and height, which fit in the work area. The
+        question comes before the picture: the picture gets the height that is left, and where that is too little,
+        the box gets wider, then the picture is left out, and only then the question is cut."""
         px, gap = self.px, self.px(16)
+        frame = wt.RECT()
+        user32.AdjustWindowRectExForDpi(ctypes.byref(frame), STYLE, False, EX_STYLE, self.dpi)
+        frame_w, frame_h = frame.right - frame.left, frame.bottom - frame.top
+        most_w = self.work.right - self.work.left - frame_w
+        most_h = self.work.bottom - self.work.top - frame_h
         left = gap + px(32) + gap  # the icon stands beside the text
         bw, bh = px(88), self._size(YES)[1] + px(11)
-        strip = bh + px(24)
-        width = max(left + px(440), gap + self._size(HINT)[0] + px(16) + 2 * bw + px(8),
-                    gap + self.picture[0] if self.picture else 0) + gap
-        text_w = width - left - gap
-        picture_h = self.picture[1] + gap if self.picture else 0
-        room = self.work.bottom - self.work.top - px(40) - 2 * gap - picture_h - strip
-        text_h = min(self._size(self.text, text_w)[1] + px(2), max(room, px(60)))
+        beside_hint = 2 * gap + 2 * bw + px(16)
+        least = max(left + px(440) + gap, beside_hint + self._size(HINT)[0] + px(8))
+
+        def widths(narrow):
+            narrow = min(narrow, most_w)
+            return narrow, (narrow + most_w) // 2, most_w
+
+        tries = [(None, w) for w in widths(least)]
+        if self.picture:
+            full = self._scaled(min(900, most_w - 2 * gap), (self.work.bottom - self.work.top) * 55 // 100)
+            tries = [(full, w) for w in widths(max(least, full[0] + 2 * gap))] + tries
+        self.shown = self.text
+        for picture, width in tries:
+            text_w, hint_w = width - left - gap, width - beside_hint
+            hint_h = self._size(HINT, hint_w)[1]  # on a narrow screen it takes several lines
+            strip = max(bh, hint_h) + px(24)
+            text_h = self._size(self.text, text_w)[1] + px(2)
+            room = most_h - strip - 2 * gap - max(text_h, px(32))
+            if room >= (gap + min(px(120), picture[1]) if picture else 0):
+                break
+        else:
+            text_h = most_h - strip - 2 * gap
+            self.shown = self._cut(text_w, text_h - px(2))
         self.text_box = (left, gap, text_w, text_h)
-        self.picture_at = ((width - self.picture[0]) // 2, gap + max(text_h, px(32)) + gap) if self.picture else None
-        self.strip = gap + max(text_h, px(32)) + gap + picture_h
-        height = self.strip + strip
-        top = self.strip + px(12)
+        self.strip = gap + max(text_h, px(32)) + gap
+        self.picture_size = self.picture_at = None
+        if picture:
+            self.picture_size = self._scaled(picture[0], room - gap)
+            self.picture_at = ((width - self.picture_size[0]) // 2, self.strip)
+            self.strip += self.picture_size[1] + gap
+        top = self.strip + (strip - bh) // 2
         self.buttons = {YES: wt.RECT(width - gap - 2 * bw - px(8), top, width - gap - bw - px(8), top + bh),
                         NO: wt.RECT(width - gap - bw, top, width - gap, top + bh)}
+        top = self.strip + (strip - hint_h) // 2
+        self.hint = wt.RECT(gap, top, gap + hint_w, top + hint_h)
+        return width + frame_w, self.strip + strip + frame_h
 
-        outer = wt.RECT(0, 0, width, height)
-        user32.AdjustWindowRectExForDpi(ctypes.byref(outer), STYLE, False, EX_STYLE, self.dpi)
-        w, h = outer.right - outer.left, outer.bottom - outer.top
+    def _scaled(self, width: int, height: int) -> tuple[int, int]:
+        """The picture's size when it has to fit in this much room. It is never enlarged."""
+        w, h = self.picture.size
+        scale = min(1, width / w, height / h)
+        return max(1, round(w * scale)), max(1, round(h * scale))
+
+    def _cut(self, width: int, height: int) -> str:
+        """As many of the question's words as fit, which fill whole lines, and then the note that there are more."""
+        ends = [0, *(m.end() for m in re.finditer(r"\S{1,40}", self.text))]
+        fit = bisect.bisect_right(ends, height, key=lambda end: self._size(f"{self.text[:end]}\n{CUT}", width)[1])
+        return f"{self.text[:ends[max(fit - 1, 0)]]}\n{CUT}"
+
+    def _open(self, name: str) -> None:
+        w, h = self._layout()
+        if self.picture_size:
+            self.rows = self.picture.resize(self.picture_size, reducing_gap=2.0).tobytes("raw", "BGRX")
         x, y = _place(self.work, w, h)
         self.hwnd = user32.CreateWindowExW(EX_STYLE, name, self.title, STYLE, x, y, w, h, None, None, None, None)
         if not self.hwnd:
             raise ctypes.WinError(ctypes.get_last_error())
         # A text control rather than drawn text, so a screen reader can read the question.
-        static = user32.CreateWindowExW(0, "Static", self.text, 0x50000000 | SS_NOPREFIX | SS_EDITCONTROL,
+        static = user32.CreateWindowExW(0, "Static", self.shown, 0x50000000 | SS_NOPREFIX | SS_EDITCONTROL,
                                         *self.text_box, self.hwnd, None, None, None)
         user32.SendMessageW(static, WM_SETFONT, self.font, 0)
         user32.SetTimer(self.hwnd, 1, 100, None)
@@ -287,7 +344,8 @@ class _Box:
             self._done(False)
             return 0
         if msg == WM_WINDOWPOSCHANGED:  # it opened, or something moved it
-            self.awake_at = time.monotonic() + WAKE_S
+            self.watched_at = time.monotonic()
+            self.awake_at = self.watched_at + WAKE_S
             return None
         if msg == WM_CTLCOLORSTATIC:
             gdi32.SetTextColor(wp, user32.GetSysColor(COLOR_WINDOWTEXT))
@@ -308,11 +366,31 @@ class _Box:
     def _awake(self) -> bool:
         return time.monotonic() >= self.awake_at
 
+    def _covered(self, r: wt.RECT) -> bool:
+        """Whether another window lies over a button, or over an edge or a corner of it."""
+        for x in (r.left, (r.left + r.right) // 2, r.right - 1):
+            for y in (r.top, (r.top + r.bottom) // 2, r.bottom - 1):
+                p = wt.POINT(x, y)
+                user32.ClientToScreen(self.hwnd, ctypes.byref(p))
+                if user32.WindowFromPoint(p) != self.hwnd:
+                    return True
+        return False
+
+    def _watch(self) -> None:
+        """Put the buttons to sleep while a window lies over one of them: the second click of a double-click on
+        that window would otherwise answer this question."""
+        now = time.monotonic()
+        self.covered = any(self._covered(r) for r in self.buttons.values())
+        if self.covered or now - self.watched_at > UNSEEN_S:
+            self.awake_at = now + WAKE_S
+        self.watched_at = now
+
     def _button_at(self, x: int, y: int) -> str | None:
         return next((n for n, r in self.buttons.items() if r.left <= x < r.right and r.top <= y < r.bottom), None)
 
     def _mouse(self, msg: int, x: int, y: int) -> None:
         origin = _click_origin()
+        self._watch()  # a click is handled before a timer message that is due
         if msg == WM_CAPTURECHANGED:
             self.drag = self.pressed = None
         elif msg == WM_LBUTTONDOWN and origin != NO_INPUT:
@@ -342,15 +420,16 @@ class _Box:
         self.drag = (p.x - r.left, p.y - r.top)
 
     def _refresh(self) -> None:
-        """Draw the buttons again when they look different: awake, under the mouse, held down."""
+        """Draw the lower part again when it looks different: buttons awake, under the mouse, held down, covered."""
+        self._watch()
         p = _cursor()
         over = user32.WindowFromPoint(p) == self.hwnd
         user32.ScreenToClient(self.hwnd, ctypes.byref(p))
         self.hot = self._button_at(p.x, p.y) if over else None
-        look = (self._awake(), self.hot, self.pressed)
+        look = (self._awake(), self.hot, self.pressed, self.covered)
         if look != self.look:
             self.look = look
-            for r in self.buttons.values():
+            for r in (*self.buttons.values(), self.hint):
                 user32.InvalidateRect(self.hwnd, ctypes.byref(r), False)
 
     # -- drawing --------------------------------------------------------------------------------------
@@ -371,16 +450,15 @@ class _Box:
                         user32.GetSysColorBrush(COLOR_BTNFACE))
         px = self.px
         user32.DrawIconEx(dc, px(16), px(16), self.icon, px(32), px(32), 0, None, 3)
-        if self.picture:
-            width, height, rows = self.picture
-            x, y = self.picture_at
+        if self.picture_size:
+            (x, y), (width, height) = self.picture_at, self.picture_size
             header = (ctypes.c_uint32 * 10)(40, width, 2**32 - height, 32 << 16 | 1)  # BITMAPINFOHEADER, top row first
-            gdi32.SetDIBitsToDevice(dc, x, y, width, height, 0, 0, 0, height, rows, header, 0)
+            gdi32.SetDIBitsToDevice(dc, x, y, width, height, 0, 0, 0, height, self.rows, header, 0)
         old = gdi32.SelectObject(dc, self.font)
         gdi32.SetBkMode(dc, 1)
         gdi32.SetTextColor(dc, user32.GetSysColor(COLOR_GRAYTEXT))
-        hint = wt.RECT(px(16), self.strip, self.buttons[YES].left - px(8), area.bottom)
-        user32.DrawTextW(dc, HINT, -1, ctypes.byref(hint), DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+        user32.DrawTextW(dc, COVERED if self.covered else HINT, -1, ctypes.byref(self.hint),
+                         DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX)
         theme = uxtheme.OpenThemeData(self.hwnd, "Button")
         awake = self._awake()
         for name, r in self.buttons.items():
