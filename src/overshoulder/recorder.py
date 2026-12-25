@@ -190,6 +190,8 @@ class Recording:
 
     def _refresh_hidden(self) -> None:
         while not self._stop.wait(HIDE_REFRESH_S):
+            if not self.alive():
+                return
             try:
                 self._look()
             except Exception as e:  # can't tell where password fields are: stop rather than show them
@@ -237,8 +239,11 @@ class Recording:
                 break
             due = t0 + i * period
             now = time.time()
-            if now < due:
-                time.sleep(due - now)
+            if now < due and self._stop.wait(due - now):
+                break
+            if not self.alive():
+                self.error = "lease ended"
+                break
             try:
                 b = self.scope.bounds()
             except Exception as e:  # scope went stale: stop recording, keep what we have
@@ -284,6 +289,10 @@ class Recording:
     def _flush(self) -> bool:
         """Black out and send every held frame that a look began after; False once the recording must stop."""
         while self._held:
+            if not self.alive():
+                self.error = "lease ended"
+                self._held.clear()
+                return False
             f = self._held[0]
             with self._lock:
                 after = next((r for began, _, r in self._looks if began > f["ended"]), None)
@@ -333,6 +342,8 @@ class Recording:
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=10)
+        if not self.alive():
+            self._held.clear()
         if self._held:  # the last frames need one more look before they can go out
             try:
                 self._look()

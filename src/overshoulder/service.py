@@ -7,6 +7,7 @@ approvals and the action log apply uniformly. Results are plain JSON-able dicts.
 from __future__ import annotations
 
 import json
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -74,18 +75,38 @@ class Service:
 
     # -- discovery and lease -------------------------------------------------------------------
 
-    def windows(self, token: str, title_re: str | None = None, process: str | None = None) -> list[dict]:
+    def busy_windows(self, request):
+        """A wait must not walk a peer's window, including an owned dialog reached from its parent."""
+        lease = self.gw.leases.active()
+        if lease is None or (request and request.lease_id == lease.id):
+            return None
+        scope = lease.scope.inner
+        binding = getattr(scope, "binding", None)
+
+        def busy(hwnd):
+            if scope.owns_window(hwnd):
+                return True
+            if binding:
+                return (w.root_owner(hwnd) or hwnd) == (w.root_owner(binding.hwnd) or binding.hwnd)
+            return False
+
+        return busy
+
+    def windows(self, token: str, title_re: str | None = None, process: str | None = None, *,
+                request=None) -> list[dict]:
         client = self.gw.registry.authenticate(token)
-        hidden = self.gw.hidden_for(client.name)
+        hidden = self.gw.hidden_for(client.name, request)
+        lease = self.gw.leases.active()
         return [{"hwnd": x.hwnd, "title": x.title, "process": x.process, "class": x.class_name,
                  "rect": [x.bounds.left, x.bounds.top, x.bounds.right, x.bounds.bottom],
+                 "in_use": lease.label if lease and lease.scope.inner.owns_window(x.hwnd) else None,
                  "scope": f"window:{x.hwnd}"}
                 for x in sc.find_windows(title_re=title_re, process=process) if not hidden.denies(x.process)]
 
     def acquire(self, token: str, scope: str, ttl_s: float = 60, log_text: bool = False,
-                limits: dict | None = None) -> dict:
+                limits: dict | None = None, *, request=None) -> dict:
         """limits: {"read_only", "no_typing", "deny_processes"} to narrow this session (gateway.limits)."""
-        out = self.gw.acquire(token, scope, ttl_s, log_text=log_text, limits=limits)
+        out = self.gw.acquire(token, scope, ttl_s, log_text=log_text, limits=limits, request=request)
         if out["lease_id"] != self._cache_lease:
             self.cache.clear()
             self.found.clear()
@@ -239,7 +260,7 @@ class Service:
             if op == "add":
                 return self._add_note(lease_id, app, item)
             if op == "export":
-                return self._export(scope, app)
+                return self._export(scope, app, p["gate"])
             elements = []
             for root in _roots(scope):
                 view = learn.view_id(root == scope.binding.hwnd, w.class_name(root))
@@ -258,7 +279,7 @@ class Service:
         params = {"op": op, **({"kind": item.get("kind")} if op == "add" else {})}  # the note's text is not logged
         return self.gw.run(token, lease_id, f"profile_{op}", perform, read_only=True, params=params)["result"]
 
-    def _export(self, scope, app) -> dict:
+    def _export(self, scope, app, gate) -> dict:
         """A scrubbed copy of the app's profile, saved once the person says yes at the desk (or phone)."""
         prof = self.gw.profiles.load(app.id)
         if prof is None:
@@ -267,12 +288,13 @@ class Service:
         if not shared.items:
             raise ValueError("nothing in this profile has been seen often enough to share yet")
         lease = self.gw.leases.active()
-        req = {"kind": "action", "client": lease.client if lease else "", "action": "profile_export",
+        req = {"kind": "action", "client": lease.label if lease else "", "action": "profile_export",
                "reason": f"save a copy of what agents learned about {app.name} to share: {report['kept']} items "
                          "(its controls, the methods that work, shortcuts and notes). It holds no window titles, "
                          "typed text or file names.",
                "target": None, "scope": scope.describe()}
         policy.require_approval(self.gw.approver, req)
+        gate()  # the session may have expired or been revoked while the person answered
         path = self.gw.profiles.dir.parent / "exports" / f"{app.id}.osp"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(shared.dumps().encode("utf-8"))
@@ -311,14 +333,19 @@ class Service:
         def perform(_t, p):
             if lease_id in self._recordings:
                 raise ValueError("already recording this scope")
-            lease = self.gw.leases.active()
+            lease = self.gw.leases.check(lease_id, self.gw.registry.authenticate(token).name, human_ok=True)
             stamp = time.strftime("%Y%m%d-%H%M%S")
             safe = "".join(c for c in (name or lease.client) if c.isalnum() or c in "-_")[:40]
-            rec = Recording(lease.scope, self.recordings_dir / f"{stamp}-{safe}", fps=max(1, min(int(fps), 30)),
-                            lease_id=lease_id, client=lease.client,
-                            alive=lambda: (self.gw.leases.active() or _NoLease).id == lease_id)
+            self.recordings_dir.mkdir(parents=True, exist_ok=True)
+            folder = tempfile.mkdtemp(prefix=f"{stamp}-{safe}-", dir=self.recordings_dir)
+            rec = Recording(lease.scope, Path(folder), fps=max(1, min(int(fps), 30)),
+                            lease_id=lease_id, client=lease.client, alive=lambda: self.gw.leases.active() is lease)
             rec.start()
             self._recordings[lease_id] = rec
+            lease.meta["finish_recording"] = lambda: self.stop_recordings_for(lease_id)
+            if not rec.alive():  # revocation during startup, before the end callback was registered
+                self.stop_recordings_for(lease_id)
+                raise GatewayError("the session ended while the recording started")
             return {"recording": str(rec.dir), "fps": rec.fps, "size": rec.size}
 
         return self.gw.run(token, lease_id, "record_start", perform, read_only=True, params={"fps": fps})["result"]
@@ -327,27 +354,25 @@ class Service:
         """Stop recording and save the action timeline. Rendering is separate (render_recording),
         so it can run without holding up the desktop."""
         def perform(_t, p):
-            return self._finish_recording(lease_id)
+            finished = self.stop_recordings_for(lease_id)
+            if finished is None:
+                raise ValueError("not recording")
+            return finished
 
         return self.gw.run(token, lease_id, "record_stop", perform, read_only=True)["result"]
 
-    def _finish_recording(self, lease_id: str) -> dict:
+    def stop_recordings_for(self, lease_id: str) -> dict | None:
+        """Only one of stop, release or an asynchronous lease end can claim the recording."""
         from overshoulder.recorder import collect_actions
 
         rec = self._recordings.pop(lease_id, None)
         if rec is None:
-            raise ValueError("not recording")
+            return None
         meta = rec.stop()
         actions = collect_actions(self.gw.log.path, lease_id, meta["start"], meta["end"])
         (rec.dir / "actions.json").write_text(json.dumps(actions, indent=1), encoding="utf-8")
         return {"recording": str(rec.dir), "frames": meta["frames"], "actions": len(actions),
                 "error": meta.get("error")}
-
-    def stop_recordings_for(self, lease_id: str) -> dict | None:
-        """Called on release: stop a recording the agent forgot to stop. The caller renders it."""
-        if lease_id in self._recordings:
-            return self._finish_recording(lease_id)
-        return None
 
     def redact(self, token: str, lease_id: str, ref: str, style: str = "blur") -> dict:
         """While recording, hide an element in every frame of the tutorial: its rect, in the recorded
@@ -371,14 +396,20 @@ class Service:
 
     # -- tutorials (no desktop: callers run these without the desktop lock) ---------------------
 
-    def own_recording(self, token: str, recording: str) -> Path:
+    def own_recording(self, token: str, recording: str, session: str | None = None, *,
+                      rendering: bool = False) -> Path:
         """One of the caller's recordings, by the name or path record_stop returned. Only its name is
         used, so nothing outside the recordings directory can be reached."""
         client = self.gw.registry.authenticate(token)
         name = Path(str(recording or "")).name
         rec = self.recordings_dir / name
-        live = next((r for r in self._recordings.values() if r.dir.name == name), None)
+        live = next((r for r in self._recordings.copy().values() if r.dir.name == name), None)
         if live is not None:
+            if rendering:
+                raise ValueError("still recording. Call record_stop first")
+            request = self.gw.leases.request(client, session, pin_queue=False)
+            if not request.lease_id or live.meta["lease"] != request.lease_id:
+                raise GatewayError("only the recording session may edit a live recording. Pass its session key")
             owner = live.meta.get("client")
         elif name and (rec / "meta.json").is_file():
             owner = json.loads((rec / "meta.json").read_text(encoding="utf-8")).get("client")
@@ -389,14 +420,14 @@ class Service:
         return rec
 
     def annotate(self, token: str, recording: str, op: str = "list", item: dict | None = None,
-                 item_id: str | None = None, changes: dict | None = None) -> dict:
+                 item_id: str | None = None, changes: dict | None = None, *, session: str | None = None) -> dict:
         """Read or edit a recording's annotation layer. list also returns the steps of its last render
         (ids, captions, targets in frame pixels) and the frame size, which is what items are placed by."""
         from overshoulder.layer import Layer
 
         if op not in LAYER_OPS:
             raise ValueError(f"op must be one of {LAYER_OPS}")
-        rec = self.own_recording(token, recording)
+        rec = self.own_recording(token, recording, session)
         layer = Layer.for_recording(rec)
         if op == "list":
             steps = rec / "tutorial" / "steps.json"
@@ -419,9 +450,8 @@ class Service:
         bad = set(options) - set(RENDER_OPTIONS)
         if bad:
             raise ValueError(f"unknown render options {sorted(bad)}; allowed: {RENDER_OPTIONS}")
-        rec = self.own_recording(token, recording)
-        if any(r.dir.name == rec.name for r in self._recordings.values()):
-            raise ValueError("still recording; call record_stop first")
+        rec = self.own_recording(token, recording, rendering=True)
+
         with self._rendering_lock:
             if rec.name in self._rendering:
                 raise ValueError("this recording is already being rendered")
@@ -840,10 +870,6 @@ class Service:
         ms = int(time.time() * 1000) % 1000
         path = self.shots_dir / f"{time.strftime('%Y%m%d-%H%M%S')}-{ms:03d}-{kind}.png"
         return capture.save(img, path)
-
-
-class _NoLease:
-    id = None
 
 
 def _roots(scope) -> list[int]:

@@ -97,8 +97,8 @@ Then ask the agent something like "take the Notepad window as your scope and typ
 
 | Tool | Does |
 |---|---|
-| `windows` | List windows it could take as a scope |
-| `take_scope` | Lease `window:<hwnd>`, `screen:<n>` or `screen:all` |
+| `windows` | List windows and show who holds each one in `in_use` |
+| `take_scope` | Lease `window:<hwnd>`, `screen:<n>` or `screen:all` and return a private session key |
 | `observe`, `find`, `read` | See the scope's controls (with refs like `e12`), filter them, read values; find painted buttons by their text or an icon by a description ([below](#apps-that-paint-their-own-buttons)) |
 | `act` | `click`, `double_click`, `right_click`, `drag`, `invoke`, `toggle`, `select`, `set_value`, `type`, `hotkey`, `focus`, `activate`, each verified afterwards |
 | `screenshot` | Image of the scope |
@@ -107,6 +107,28 @@ Then ask the agent something like "take the Notepad window as your scope and typ
 | `annotate`, `render` | Edit one of its recordings' annotation layer and render it again |
 | `profile` | What earlier sessions learned about the scope's app; add a note for the next agent ([below](#app-profiles)) |
 | `release_scope`, `status` | Give the desktop back; see who is driving |
+
+### Keep the session key
+
+Call `take_scope(scope="window:123")` to start. Save the returned `session` even if you get
+`lease_busy`. Your `label` identifies you in the queue and on busy windows. One session drives
+at a time. Retry with that key within 30 seconds to keep your
+place. A second call without it starts a separate session, even from the same client.
+
+Pass the key as `session` to `observe`, `find`, `read`, `act`, `screenshot`, `profile`, `record_start`,
+`record_stop`, `redact` and `release_scope`. Reuse it after reconnecting. To change windows, call
+`take_scope` with the key and get fresh refs. Any limits you added stay in force. Changing scope
+stops a recording. You can still call `render(recording)` with the name from `record_start`. Release ends
+the session or leaves the queue. After expiry, panic or a gateway restart, start again.
+
+`windows`, `wait_for` and `status` accept the key but work without one. Without it you are an
+observer. You can see which windows are busy, but waits cannot inspect another session's controls.
+A wait continues as an observer when your lease or queue entry expires. Releasing the session,
+changing scope or a panic stops it.
+Keep the key private. Another caller with both the same client credential and the key could use it.
+The person sees a label such as `editor 2` on questions and in the log.
+
+### Acting on controls
 
 Agents should prefer element refs and `invoke`/`set_value`. Coordinates work as well, for canvas
 apps and other apps whose controls Windows can't see. `act` takes `method`. `auto` (the default) works
@@ -480,8 +502,8 @@ seconds unless you change it) is No. Set it up in `overshoulder settings` under 
 phone", then press "Send a test question" to check it. Two questions are asked at the PC alone:
 whether a panic is over, and changed settings.
 
-Your PC only makes outgoing requests; nothing on it listens for your phone. The phone is told what
-the agent wants to do, the program's name and when the question expires. The window's title and a
+Your PC only makes outgoing requests. The phone receives the agent's label, what it wants to do,
+the program's name and when the question expires. The window's title and a
 screenshot of the window are sent only if you tick those boxes. The log records which channel
 answered, as `approved_by`.
 
@@ -573,11 +595,11 @@ or throughout. Items from the [example](https://github.com/drknowhow/overshoulde
 {"id": "a4", "kind": "step", "step": 3, "narration": "Press Control S to save the first note."}
 ```
 
-Agents do the same over MCP. `redact(ref)` while recording hides an element's rectangle in every
+Agents do the same over MCP. `redact(session, ref)` while recording hides an element's rectangle in every
 frame. `annotate(recording, op)` lists the steps and items, or adds, edits or removes items.
 `render(recording, ...)` renders again (`zoom`, `keys`, `gif`, `narrate`, `voice`, `pointer`, `mlt`). An
-agent can annotate and render only its own recordings, and these two still work after it releases
-the scope. From the command line:
+agent can annotate a running recording with its session key. After it stops, the same client can
+annotate and render it in a later session without the key. From the command line:
 
 ```powershell
 overshoulder annotate <dir> list

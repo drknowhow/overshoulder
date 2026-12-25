@@ -20,8 +20,10 @@ from pathlib import Path
 from urllib.parse import quote
 
 from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.utilities.types import Image
 from mcp.server.transport_security import TransportSecuritySettings
+from pydantic import ValidationError
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -30,7 +32,7 @@ from overshoulder.approvals import SettingsApprover
 from overshoulder.driver import input as inp
 from overshoulder.gateway.clients import default_home
 from overshoulder.gateway.core import Gateway
-from overshoulder.gateway.errors import GatewayError, Paused, Unauthorized
+from overshoulder.gateway.errors import GatewayError, LeaseBusy, LeaseInvalid, Paused, Unauthorized
 from overshoulder.gateway.lease import BEAT_S
 from overshoulder.narrate import NarrationError
 from overshoulder.scope import ScopeError
@@ -45,7 +47,10 @@ DEFAULT_PORT = 47621
 INSTRUCTIONS = """Overshoulder lets you see and operate desktop apps on this Windows PC, one scope at a time.
 1. windows() lists candidate windows; take_scope("window:<hwnd>") leases one (or "screen:1"/"screen:all",
    which a person must approve). Only one agent drives at a time; if busy you get your queue position.
-2. observe() returns the scope's UI elements with refs (e1, e2...), an open dialog's first. find()
+   Keep the private session returned by take_scope, even on lease_busy. Pass it as session on EVERY
+   scoped tool, retry and re-scope, including release_scope. Omitting it on take_scope starts a new
+   session. Never share it. After expiry or panic start over and get fresh refs.
+2. observe(session) returns the scope's UI elements with refs (e1, e2...), an open dialog's first. find()
    filters them. Apps that draw their own buttons (games, canvases, some older apps) show no elements
    for them: find(text="Save") reads the screen with OCR and returns t-refs (t1, t2...) with source
    "ocr", and observe(text=true) lists all the text it reads. For an icon with no text,
@@ -83,13 +88,13 @@ INSTRUCTIONS = """Overshoulder lets you see and operate desktop apps on this Win
    that step and wait_for() it. person_active means they are using the PC right now: do something else
    first, or ask them.
    Pass method="background" to make sure an action never touches their input.
-7. release_scope() when done.
+7. release_scope(session) when done. Pass session on windows, wait_for and status when you have one.
    To do less than your scope allows, take it with read_only, no_typing or deny_processes; the person
-   may also have set such limits for you (take_scope and status() show them). A narrowed refusal names
+   may also have set such limits for you (take_scope shows them). A narrowed refusal names
    the limit and who set it.
 8. If you need the person to do something (sign in, approve, finish a form), don't ask them to tell you
    when they're done: wait_for() the window/control/file change that shows it is done.
-9. Tutorials: record_start, do the task, record_stop (renders it). While recording, redact(ref) hides a
+9. Tutorials: record_start, do the task, record_stop (renders it). While recording, redact(session, ref) hides a
    secret in every frame. Afterwards annotate(recording) to add arrows, boxes, labels, redactions,
    captions or narration text, then render(recording) again; both work after release_scope too.
 10. Each app has a profile that grows with every session. take_scope brings a brief of it (the most
@@ -121,13 +126,28 @@ def _sendable(x):
     return [_sendable(v) for v in x] if isinstance(x, (list, tuple)) else x
 
 
+class _Tools(MCPServer):
+    async def call_tool(self, name, arguments, context=None):
+        """The SDK normally echoes tool arguments on validation errors, including the private session."""
+        try:
+            return await super().call_tool(name, arguments, context)
+        except ToolError as e:
+            if isinstance(e.__cause__, ValidationError):
+                errors = e.__cause__.errors(include_input=False)
+                if any(err["loc"] == ("session",) for err in errors):
+                    raise ToolError("Pass the session returned by take_scope. Start with take_scope if needed.") from e
+                if "session" in arguments:
+                    fields = ", ".join(".".join(map(str, err["loc"])) for err in errors)
+                    raise ToolError(f"Check the arguments for {name}: {fields}") from e
+            raise
+
+
 class Daemon:
     def __init__(self, service: Service | None = None, port: int = DEFAULT_PORT):
         self.svc = service or Service(Gateway(approver=SettingsApprover()))
         self.port_ref = {"port": port}
         self.settings_sessions = Sessions()
         self.gw = self.svc.gw
-        self._leases: dict[str, str] = {}  # client name -> lease id
         # pywinauto/COM and SendInput are not safe to drive from many threads at once; serialize.
         self._desk = threading.Lock()
         self.operator_key = ensure_operator_key()
@@ -190,16 +210,14 @@ class Daemon:
             raise Unauthorized("send Authorization: Bearer <client token>")
         return auth[7:].strip()
 
-    def lease_for(self, token: str) -> str:
-        client = self.gw.registry.authenticate(token)
-        lease_id = self._leases.get(client.name)
-        if not lease_id:
-            raise GatewayError("no scope held; call take_scope first")
+    def lease_for(self, token: str, request) -> str:
+        if not request.lease_id:
+            raise LeaseInvalid("use the session from a successful take_scope. If queued, retry with that session")
         try:
-            self.gw.heartbeat(token, lease_id)
+            self.gw.heartbeat(token, request.lease_id)
         except Paused:
-            pass  # the action itself waits out a human-input pause, or reports the pause
-        return lease_id
+            pass  # Gateway.run checks the pause itself and logs the refused step.
+        return request.lease_id
 
     def call(self, fn, *args, **kwargs):
         """Run fn holding the desktop: everything that reads or drives it goes one at a time."""
@@ -224,13 +242,31 @@ class Daemon:
     # -- MCP app -------------------------------------------------------------------------------
 
     def build(self) -> MCPServer:
-        mcp = MCPServer("overshoulder", version=__version__, instructions=INSTRUCTIONS)
+        mcp = _Tools("overshoulder", version=__version__, instructions=INSTRUCTIONS)
         d = self
 
-        async def authed(ctx: Context, fn):
-            """Run fn(token) with the caller's token; auth failures come back as {"ok": false}."""
+        async def authed(ctx: Context, session: str | None, fn, *, start=False, waiting=False):
+            """Pin the request before it waits for the desktop. A later scope must not inherit it."""
             headers = ctx.headers
-            return _sendable(await asyncio.to_thread(d.call, lambda: fn(d.token_from_headers(headers))))
+
+            def run():
+                token = d.token_from_headers(headers)
+                client = d.gw.registry.authenticate(token)
+                request = d.gw.leases.request(client, session, start=start, pin_queue=not waiting)
+                if waiting:
+                    return fn(token, request)  # waits take the lock and validate on every poll
+                try:
+                    with d._desk:
+                        d.gw.registry.authenticate(token)
+                        d.gw.leases.validate(request)
+                        return fn(token, request)
+                finally:
+                    d.gw.leases.finish(request)
+
+            return _sendable(await asyncio.to_thread(d.guard, run))
+
+        async def scoped(ctx: Context, session: str, fn):
+            return await authed(ctx, session, lambda token, req: fn(token, d.lease_for(token, req)))
 
         async def offline(ctx: Context, fn):
             """authed without the desktop lock, for work that never touches the desktop."""
@@ -241,16 +277,21 @@ class Daemon:
             return isinstance(out, dict) and out.get("ok") is False
 
         @mcp.tool()
-        async def windows(ctx: Context, title_re: str | None = None, process: str | None = None) -> dict:
-            """List visible top-level windows you could take as a scope."""
-            return await authed(ctx, lambda token: {"windows": d.svc.windows(token, title_re, process)})
+        async def windows(ctx: Context, title_re: str | None = None, process: str | None = None,
+                          session: str | None = None) -> dict:
+            """List candidate windows. in_use names the session holding one."""
+            return await authed(ctx, session, lambda token, req: {
+                "windows": d.svc.windows(token, title_re, process, request=req)})
 
         @mcp.tool()
         async def take_scope(ctx: Context, scope: str, ttl_s: float = 120, log_text: bool = False,
                              read_only: bool = False, no_typing: bool = False,
-                             deny_processes: list[str] | None = None) -> dict:
-            """Lease a scope: "window:<hwnd>", "screen:<n>" or "screen:all". log_text records typed
-            text in the action log (needed for tutorial captions; off by default). To narrow the
+                             deny_processes: list[str] | None = None, session: str | None = None) -> dict:
+            """Lease a scope: "window:<hwnd>", "screen:<n>" or "screen:all". Save session, including on lease_busy.
+            Pass it to retry, change scope, or use any scoped tool. Omit only to start a new session.
+            Your label identifies you in the queue and on busy windows. Changing scope stops a recording.
+            You can still call render(recording) with the name from record_start.
+            log_text records typed text in the action log (needed for tutorial captions; off by default). To narrow the
             session: read_only refuses every act (observe, find, screenshot and recording still work),
             no_typing refuses type/set_value/hotkey, deny_processes (e.g. ["chrome.exe"]) takes those
             programs' windows out of the scope and blacks them out of screen screenshots and recordings.
@@ -259,41 +300,44 @@ class Daemon:
             what earlier sessions learned about its app."""
             limits = {"read_only": read_only, "no_typing": no_typing, "deny_processes": deny_processes or []}
 
-            def go(token):
-                out = d.svc.acquire(token, scope, ttl_s, log_text=log_text, limits=limits)
-                d._leases[d.gw.registry.authenticate(token).name] = out["lease_id"]
-                return {"ok": True, **{k: v for k, v in out.items() if k != "lease_id"}}
+            def go(token, request):
+                identity = {"session": request.session.key, "label": request.session.label}
+                try:
+                    out = d.svc.acquire(token, scope, ttl_s, log_text=log_text, limits=limits, request=request)
+                except LeaseBusy as e:
+                    return {"ok": False, "error": e.to_dict(), **identity}
+                return {"ok": True, **identity, **{k: v for k, v in out.items() if k != "lease_id"}}
 
-            return await authed(ctx, go)
+            return await authed(ctx, session, go, start=session is None)
 
         @mcp.tool()
-        async def release_scope(ctx: Context) -> dict:
-            """Give the desktop back."""
-            def go(token):
-                name = d.gw.registry.authenticate(token).name
-                lease_id = d._leases.pop(name, None)
-                out = d.svc.release(token, lease_id) if lease_id else {}
-                return {"ok": True, "released": bool(lease_id), **{k: v for k, v in out.items() if k != "released"}}
+        async def release_scope(ctx: Context, session: str) -> dict:
+            """Give the desktop back or leave the queue. Use the session from take_scope."""
+            def go(token, request):
+                if request.lease_id is None:
+                    d.gw.leases.leave_queue(request.session)
+                    return {"ok": True, "released": False}
+                return {"ok": True, **d.svc.release(token, request.lease_id)}
 
-            out = await authed(ctx, go)
+            out = await authed(ctx, session, go)
             rec = out.get("recording") if not failed(out) else None
             if rec and rec.get("frames"):  # a recording left running: render it now the desktop is free
                 rec["tutorial"] = await offline(ctx, lambda token: d.svc.render_recording(token, rec["recording"]))
             return out
 
         @mcp.tool()
-        async def observe(ctx: Context, max_nodes: int = 300, only_named: bool = True,
+        async def observe(ctx: Context, session: str, max_nodes: int = 300, only_named: bool = True,
                           screenshot: bool = False, text: bool = False) -> list:
             """Describe the scope: bounds and UI elements with refs. screenshot=true also returns an image.
             text=true also reads the text on screen with OCR and lists it under "texts" as t-refs."""
-            out = await authed(ctx, lambda token: d.svc.observe(token, d.lease_for(token), max_nodes,
+            out = await scoped(ctx, session, lambda token, lease: d.svc.observe(token, lease, max_nodes,
                                                                 only_named, screenshot, text))
             if isinstance(out, dict) and out.get("screenshot"):
                 return [json.dumps(out), Image(path=out["screenshot"])]
             return [json.dumps(out)]
 
         @mcp.tool()
-        async def find(ctx: Context, name: str | None = None, name_re: str | None = None,
+        async def find(ctx: Context, session: str, name: str | None = None, name_re: str | None = None,
                        control_type: str | None = None, auto_id: str | None = None,
                        text: str | None = None, describe: str | None = None) -> dict:
             """Find elements in scope by exact name, name regex, control type and/or automation id.
@@ -306,16 +350,16 @@ class Daemon:
             description; acting on an unconfirmed one asks the person, who sees the box. The app's profile
             is tried first: a control it knows by that name or id, or a box a model found for the same
             words before and the screen confirms again, comes back at once with "via": "profile"."""
-            return await authed(ctx, lambda token: {"elements": d.svc.find(
-                token, d.lease_for(token), name, name_re, control_type, auto_id, text=text, describe=describe)})
+            return await scoped(ctx, session, lambda token, lease: {"elements": d.svc.find(
+                token, lease, name, name_re, control_type, auto_id, text=text, describe=describe)})
 
         @mcp.tool()
-        async def read(ctx: Context, ref: str) -> dict:
+        async def read(ctx: Context, session: str, ref: str) -> dict:
             """Read an element's name, value or text."""
-            return await authed(ctx, lambda token: d.svc.read(token, d.lease_for(token), ref))
+            return await scoped(ctx, session, lambda token, lease: d.svc.read(token, lease, ref))
 
         @mcp.tool()
-        async def profile(ctx: Context, op: str = "get", item: dict | None = None) -> dict:
+        async def profile(ctx: Context, session: str, op: str = "get", item: dict | None = None) -> dict:
             """Your scope's app profile: what earlier sessions learned about this app (its windows, the
             controls used and their ids, which methods worked for each kind of action, shortcut keys), as
             .osp lines, one item per line, most used first. An item with ver= was last seen on an older
@@ -336,10 +380,10 @@ class Daemon:
             op="export" saves a copy to share with other PCs, once the person approves at the desk. It
             leaves out what was seen only once and anything that only matters on this PC. Importing a
             profile is the person's to do, on the settings page."""
-            return await authed(ctx, lambda token: d.svc.profile(token, d.lease_for(token), op, item))
+            return await scoped(ctx, session, lambda token, lease: d.svc.profile(token, lease, op, item))
 
         @mcp.tool()
-        async def act(ctx: Context, action: str, ref: str | None = None, x: int | None = None,
+        async def act(ctx: Context, session: str, action: str, ref: str | None = None, x: int | None = None,
                       y: int | None = None, text: str | None = None, combo: str | None = None,
                       value: str | None = None, expect: dict | None = None, method: str = "auto",
                       to_ref: str | None = None, to_x: int | None = None, to_y: int | None = None) -> dict:
@@ -360,19 +404,20 @@ class Daemon:
             keyboard only where there is no such way), "background" (never), "input" (theirs, for a step that
             you have done without them and that a look since showed to have done nothing; any other is done
             without them first). The result's method says what ran."""
-            return await authed(ctx, lambda token: d.svc.act(
-                token, d.lease_for(token), action, ref=ref, x=x, y=y, text=text, combo=combo, value=value,
+            return await scoped(ctx, session, lambda token, lease: d.svc.act(
+                token, lease, action, ref=ref, x=x, y=y, text=text, combo=combo, value=value,
                 expect=expect, method=method, to_ref=to_ref, to_x=to_x, to_y=to_y))
 
         @mcp.tool()
-        async def record_start(ctx: Context, fps: int = 10, name: str = "") -> dict:
+        async def record_start(ctx: Context, session: str, fps: int = 10, name: str = "") -> dict:
             """Start a clean recording of your scope (no overlays; the cursor and step callouts are drawn
             later). For readable captions, take the scope with log_text=true. Stops on record_stop or
-            when the scope is released or revoked."""
-            return await authed(ctx, lambda token: d.svc.record_start(token, d.lease_for(token), fps, name))
+            when the scope changes, expires, is released or is revoked. Save the recording name from
+            record_start so you can still call render(recording) afterwards."""
+            return await scoped(ctx, session, lambda token, lease: d.svc.record_start(token, lease, fps, name))
 
         @mcp.tool()
-        async def record_stop(ctx: Context, render: bool = True, zoom: str = "auto", keys: bool = True,
+        async def record_stop(ctx: Context, session: str, render: bool = True, zoom: str = "auto", keys: bool = True,
                               gif: bool = True, narrate: bool = False, voice: str | None = None,
                               mlt: bool = False, speed: str = "auto") -> dict:
             """Stop recording. With render=true, also returns a tutorial: an MP4 with a pointer, click
@@ -384,7 +429,7 @@ class Daemon:
             voice's name, e.g. "Zira"); the video waits for each line. mlt=true also writes
             tutorial.mlt, a Shotcut project of the same edit a person can open and finish. Rendering runs
             after the desktop is free, so other agents are not held up."""
-            out = await authed(ctx, lambda token: d.svc.record_stop(token, d.lease_for(token)))
+            out = await scoped(ctx, session, lambda token, lease: d.svc.record_stop(token, lease))
             if render and not failed(out) and out.get("frames"):
                 out["tutorial"] = await offline(ctx, lambda token: d.svc.render_recording(
                     token, out["recording"], zoom=zoom, keys=keys, gif=gif, narrate=narrate, voice=voice,
@@ -392,17 +437,19 @@ class Daemon:
             return out
 
         @mcp.tool()
-        async def redact(ctx: Context, ref: str, style: str = "blur") -> dict:
+        async def redact(ctx: Context, session: str, ref: str, style: str = "blur") -> dict:
             """While recording, hide an element (ref from observe/find) in every frame of the tutorial and
             its stills and GIF: a password, an email address, an account number, anything viewers should
             not see. style: blur, pixelate or solid. It becomes a redact item in the recording's layer."""
-            return await authed(ctx, lambda token: d.svc.redact(token, d.lease_for(token), ref, style))
+            return await scoped(ctx, session, lambda token, lease: d.svc.redact(token, lease, ref, style))
 
         @mcp.tool()
         async def annotate(ctx: Context, recording: str, op: str = "list", item: dict | None = None,
-                           id: str | None = None, changes: dict | None = None) -> dict:
+                           id: str | None = None, changes: dict | None = None,
+                           session: str | None = None) -> dict:
             """Read or edit the annotation layer of one of your recordings (the name or path record_stop
-            returned); render() then applies it. op: "list" (the items, the steps of the last render with
+            returned). While recording, pass the owning session. After record_stop no key is needed.
+            render() then applies it. op: "list" (the items, the steps of the last render with
             their ids, captions and targets, and the frame size), "add" (item=), "edit" (id=, changes=;
             a null value removes a field) or "remove" (id=).
             Item kinds: box {rect, text?, color?}, arrow {tail, head}, text {at, text, size?},
@@ -416,7 +463,8 @@ class Daemon:
             silence), or audio: a sound file inside the recording directory. A speed item plays that
             part of the recording, or that step, factor times faster (a whole number, default 4); factor
             1 keeps it at normal speed where render's automatic speed-up would play it faster."""
-            return await offline(ctx, lambda token: d.svc.annotate(token, recording, op, item, id, changes))
+            return await offline(ctx, lambda token: d.svc.annotate(
+                token, recording, op, item, id, changes, session=session))
 
         @mcp.tool()
         async def render(ctx: Context, recording: str, zoom: str = "auto", keys: bool = True, gif: bool = True,
@@ -432,16 +480,19 @@ class Daemon:
                 mlt=mlt, speed=speed))
 
         @mcp.tool()
-        async def screenshot(ctx: Context) -> list:
+        async def screenshot(ctx: Context, session: str) -> list:
             """Screenshot of the scope."""
-            out = await authed(ctx, lambda token: d.svc.screenshot(token, d.lease_for(token)))
+            out = await scoped(ctx, session, lambda token, lease: d.svc.screenshot(token, lease))
             if isinstance(out, dict) and out.get("path"):
                 return [json.dumps(out), Image(path=out["path"])]
             return [json.dumps(out)]
 
         @mcp.tool()
-        async def wait_for(ctx: Context, conditions: list[dict], timeout_s: float = 300) -> dict:
-            """Wait until the person finishes something, then return. No scope needed; this only reads.
+        async def wait_for(ctx: Context, conditions: list[dict], timeout_s: float = 300,
+                           session: str | None = None) -> dict:
+            """Wait until the person finishes something, then return. Pass session to watch your own
+            window. Without it or after your session expires you can watch only free windows.
+            Releasing or changing scope stops the wait.
             Returns as soon as ANY condition holds, or {"fired": false} at the timeout (capped by the
             person's settings). Condition kinds: window_appears {title_re|process}, window_closes
             {title_re|hwnd}, title_changes {title_re, to_re?}, element_appears / element_gone
@@ -451,7 +502,7 @@ class Daemon:
             from overshoulder import settings as st
             from overshoulder.waits import NotNow, WaitError, wait
 
-            def go(token):
+            def go(token, request):
                 client = d.gw.registry.authenticate(token)
                 silent_since = None  # when this wait first saw no working panic key
 
@@ -463,7 +514,8 @@ class Daemon:
                         d.gw.check_config()
                     except Paused as e:
                         raise WaitError(str(e)) from e
-                    if d.gw.registry.authenticate(token).name != client.name:
+                    d.gw.leases.validate(request, waiting=True)
+                    if d.gw.registry.authenticate(token).token_sha256 != client.token_sha256:
                         raise WaitError("the client's token changed during the wait")
                     pauses = d.gw.leases.pauses()
                     pauses.pop("human", None)
@@ -478,8 +530,9 @@ class Daemon:
                         silent_since = None
                     if pauses:
                         raise WaitError(f"agents are paused ({next(iter(pauses.values()))}), so the wait stopped")
-                    return (st.load_or_default(), d.gw.hidden_for(client.name).deny_processes,
-                            d.gw.registry.wait_roots_for(d.gw.registry.get(client.name)))
+                    return (st.load_or_default(), d.gw.hidden_for(client.name, request).deny_processes,
+                            d.gw.registry.wait_roots_for(d.gw.registry.get(client.name)),
+                            d.svc.busy_windows(request))
 
                 try:
                     # locked per look, not per wait
@@ -488,20 +541,24 @@ class Daemon:
                     return {"ok": False, "error": {"code": e.code, "message": str(e)}}
                 except Unauthorized as e:
                     return {"ok": False, "error": {"code": e.code, "message": str(e)}}
-                d.gw.log.write("wait", client=client.name, conditions=len(conditions), **out)
+                d.gw.leases.validate(request, waiting=True)
+                label = request.session.label if request.session else client.name
+                d.gw.log.write("wait", client=label, conditions=len(conditions), **out)
                 return {"ok": True, **out}
 
-            return await offline(ctx, go)
+            return await authed(ctx, session, go, waiting=True)
 
         @mcp.tool()
-        async def status(ctx: Context) -> dict:
-            """Who holds the desktop, the queue, whether driving is paused, and the person's input mode
-            (never, borrow or full: how much you may use their real mouse and keyboard)."""
-            def go(token):
-                d.gw.registry.authenticate(token)
-                return d.gw.status()
+        async def status(ctx: Context, session: str | None = None) -> dict:
+            """Who holds the desktop, the queue, pauses and input mode. Session keys are private."""
+            def go(token, request):
+                status = d.gw.status()
+                if active := status["active"]:
+                    status["active"] = {"client": active["client"]}
+                status.pop("pointer", None)
+                return status
 
-            return await authed(ctx, go)
+            return await authed(ctx, session, go)
 
         def operator_ok(request: Request) -> bool:
             return hmac.compare_digest(request.headers.get("x-overshoulder-operator", ""), d.operator_key)
