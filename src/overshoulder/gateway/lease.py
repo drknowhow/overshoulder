@@ -44,6 +44,23 @@ FREE_KEY = (". It may be an Overshoulder watchdog from before an update: end tha
 REVOKED_MEMORY = 1000
 
 
+@dataclass(frozen=True, eq=False)
+class Session:
+    client: str
+    label: str
+    credential: str = field(repr=False)
+    key: str = field(default_factory=lambda: secrets.token_urlsafe(24), repr=False)
+
+
+@dataclass(frozen=True)
+class Request:
+    """What the caller held before waiting for the desktop. A queued session has no lease yet."""
+    panic: int
+    session: Session | None
+    lease_id: str | None = None
+    new: bool = False
+
+
 @dataclass
 class Lease:
     id: str
@@ -55,6 +72,11 @@ class Lease:
     revoked: str | None = None
     actions: int = 0
     meta: dict = field(default_factory=dict)
+    session: Session | None = None
+
+    @property
+    def label(self) -> str:
+        return self.session.label if self.session else self.client
 
 
 class LeaseManager:
@@ -63,8 +85,9 @@ class LeaseManager:
         self._lock = threading.RLock()
         self._active: Lease | None = None
         self._revoked: OrderedDict[str, str] = OrderedDict()
-        self._queue: deque[str] = deque()
-        self._queue_seen: dict[str, float] = {}
+        self._queue: deque[str | Session] = deque()
+        self._queue_seen: dict[str | Session, float] = {}
+        self._numbers: dict[str, int] = {}
         self._pauses: dict[str, str] = {}  # kind -> reason
         self._panics = 0  # numbers the panics, so that a Yes lifts only the one it was asked about
         self._needs_watchdog = False
@@ -106,7 +129,7 @@ class LeaseManager:
             a = self._active
             active = None
             if a is not None:
-                active = {"client": a.client, "scope": a.scope.describe(),
+                active = {"client": a.label, "scope": a.scope.describe(),
                           "expires_in_s": round(a.expires_at - self._clock(), 1), "actions": a.actions}
                 try:
                     b = a.scope.bounds()
@@ -114,38 +137,82 @@ class LeaseManager:
                 except Exception:
                     active["bounds"] = None  # scope went stale; the next action will say so
             return {"paused": self.paused_reason(), "pauses": self.pauses(), "active": active,
-                    "queue": list(self._queue)}
+                    "queue": [s.label if isinstance(s, Session) else s for s in self._queue]}
 
     # -- holder operations ---------------------------------------------------------------------
 
-    def acquire(self, client: str, scope, ttl_s: float = DEFAULT_TTL_S) -> Lease:
-        """Take the lease, or raise LeaseBusy with the caller's queue position.
+    def request(self, client, key: str | None, *, start: bool = False) -> Request:
+        """Resolve the secret only against live owners. Nothing in status or the action log is a key."""
+        with self._lock:
+            self._expire()
+            if key is None:
+                if not start:
+                    return Request(self._panics, None)
+                number = self._numbers.get(client.name, 0) + 1
+                self._numbers[client.name] = number
+                agent = Session(client.name, f"{client.name} {number}", client.token_sha256)
+                return Request(self._panics, agent, new=True)
+            a = self._active
+            for s in ([a.session] if a else []) + list(self._queue):
+                if isinstance(s, Session) and s.credential == client.token_sha256 and s.client == client.name \
+                        and key.isascii() and secrets.compare_digest(s.key, key):
+                    return Request(self._panics, s, a.id if a and a.session is s else None)
+            raise LeaseInvalid("unknown or expired session. Use the session returned by take_scope or start a new one")
 
-        A client already holding the lease gets it back with the new scope (re-scoping is allowed
-        without releasing, so an agent can move from one window to its dialog's parent, etc.).
-        """
-        ttl_s = max(1.0, min(float(ttl_s), MAX_TTL_S))
+    def validate(self, request: Request) -> None:
+        with self._lock:
+            self._expire()
+            if request.panic != self._panics:
+                raise LeaseRevoked("panic paused agents and cancelled this request. Start again after resume")
+            if request.new or request.session is None:
+                return
+            a = self._active
+            if request.lease_id is None:
+                if request.session in self._queue:
+                    return
+            elif a and a.session is request.session and a.id == request.lease_id:
+                return
+            raise LeaseInvalid("session or scope changed. Call take_scope again and look afresh")
+
+    def check_turn(self, client: str, request: Request | None) -> None:
+        """Queue before asking for approval, and check again when granting the lease."""
         with self._lock:
             self._expire()
             self._check_paused(human_ok=True)
+            if request is not None:
+                self.validate(request)
+                if not request.session or request.session.client != client:
+                    raise LeaseInvalid("take_scope needs a session for this client")
+            owner = request.session if request else client
             a = self._active
-            if a and a.client != client:
-                raise LeaseBusy(f"lease held by {a.client}", holder=a.client,
-                                position=self._position(client))
-            if a is None and self._queue and self._queue[0] != client:
-                raise LeaseBusy("another client is first in the queue", holder=self._queue[0],
-                                position=self._position(client))
-            if client in self._queue:
-                self._queue.remove(client)
-                self._queue_seen.pop(client, None)
+            if a and (a.session or a.client) != owner:
+                hint = (". Another session of this client holds the desktop. If it is yours, use its session key"
+                        if a.client == client else "")
+                raise LeaseBusy(f"lease held by {a.label}{hint}", holder=a.label, position=self._position(owner))
+            if a is None and self._queue and self._queue[0] != owner:
+                head = self._queue[0]
+                raise LeaseBusy("another session is first in the queue",
+                                holder=head.label if isinstance(head, Session) else head,
+                                position=self._position(owner))
+
+    def acquire(self, client: str, scope, ttl_s: float = DEFAULT_TTL_S, *,
+                request: Request | None = None, renew: bool = False) -> Lease:
+        ttl_s = max(1.0, min(float(ttl_s), MAX_TTL_S))
+        with self._lock:
+            self.check_turn(client, request)
+            session = request.session if request else None
+            self.leave_queue(session or client)
             now = self._clock()
-            if a and a.client == client:
+            a = self._active
+            if a and (not request or renew):
                 a.scope, a.ttl_s, a.expires_at = scope, ttl_s, now + ttl_s
                 return a
-            self._active = Lease(secrets.token_urlsafe(12), client, scope, ttl_s, now + ttl_s, now)
+            if a:
+                self._end(a, "scope changed")
+            self._active = Lease(secrets.token_urlsafe(12), client, scope, ttl_s, now + ttl_s, now, session=session)
             return self._active
 
-    def _position(self, client: str) -> int:
+    def _position(self, client: str | Session) -> int:
         if client not in self._queue:
             self._queue.append(client)
         self._queue_seen[client] = self._clock()
@@ -215,7 +282,7 @@ class LeaseManager:
         with self._lock:
             lease.actions += 1
 
-    def leave_queue(self, client: str) -> None:
+    def leave_queue(self, client: str | Session) -> None:
         with self._lock:
             if client in self._queue:
                 self._queue.remove(client)
@@ -260,6 +327,8 @@ class LeaseManager:
         Returns the ended lease, if any."""
         with self._lock:
             self._panics += 1
+            self._queue.clear()
+            self._queue_seen.clear()
             self._pauses["panic"] = f"{reason}{PANIC_SUFFIX}"
             return self.revoke(reason)
 

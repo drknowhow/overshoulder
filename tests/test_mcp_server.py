@@ -72,6 +72,69 @@ def call(port, token, tool, args=None):
         return {"raw": texts, "is_error": res.is_error}
 
 
+def test_second_session_of_one_client_cannot_redirect_the_first(daemon):
+    from tests.test_gateway import FakeScope, ok_checks
+
+    d, port, token = daemon
+    d.gw.checks = ok_checks()
+    d.gw.scope_factory = lambda spec: FakeScope(owned=[int(spec.split(":")[1])])
+    first = call(port, token, "take_scope", {"scope": "window:16", "read_only": True})
+    assert first["ok"]
+    second = call(port, token, "take_scope", {"scope": "window:32"})
+    assert not second["ok"] and second["error"]["code"] == "lease_busy"
+    assert second["session"] != first["session"]
+    assert d.gw.leases.active().scope.owns_window(16)
+    assert call(port, token, "release_scope", {"session": first["session"]})["released"]
+    assert call(port, token, "take_scope", {"scope": "window:32", "session": second["session"]})["ok"]
+
+
+def test_session_schema_and_errors_keep_the_key_private(daemon):
+    from tests.test_gateway import FakeScope, ok_checks
+
+    d, port, token = daemon
+    d.gw.checks = ok_checks()
+    d.gw.scope_factory = lambda spec: FakeScope()
+    tools = call(port, token, None).tools
+    required = {t.name for t in tools if "session" in t.input_schema.get("required", [])}
+    assert required == {"observe", "find", "read", "act", "screenshot", "profile", "record_start", "record_stop",
+                        "redact", "release_scope"}
+    key = call(port, token, "take_scope", {"scope": "window:16"})["session"]
+    assert "take_scope" in str(call(port, token, "release_scope"))
+    assert key not in str(call(port, token, "act", {"session": key}))
+    other = d.gw.registry.add("other", window="allow")
+    for who, wrong in [(other, key), (token, ""), (token, "unknown")]:
+        out = call(port, who, "release_scope", {"session": wrong})
+        assert out["error"]["code"] == "lease_invalid" and "take_scope" in out["error"]["message"]
+    assert d.gw.leases.active()
+    assert key not in d.gw.log.path.read_text(encoding="utf-8")
+    assert key not in json.dumps(d.gw.status())
+    assert call(port, token, "status")["active"] == {"client": "mcp-test 1"}
+
+
+def test_only_the_holder_can_wait_inside_a_busy_window(daemon, monkeypatch):
+    from overshoulder import scope, settings, waits
+    from overshoulder.driver import background, uia
+    from overshoulder.driver.windows import Rect, WindowInfo
+    from tests.test_gateway import FakeScope, ok_checks
+
+    d, port, token = daemon
+    d.gw.checks = ok_checks()
+    d.gw.scope_factory = lambda spec: FakeScope()
+    wins = [WindowInfo(16, "Notes", "Edit", 1, "notes.exe", Rect(0, 0, 100, 100))]
+    monkeypatch.setattr(scope, "find_windows", lambda **kw: wins)
+    monkeypatch.setattr(waits, "_windows", lambda: wins)
+    monkeypatch.setattr(settings, "load_or_default", lambda: settings.Settings(waits_enabled=True))
+    monkeypatch.setattr(background, "answers", lambda *args: True)
+    monkeypatch.setattr(uia, "unreadable", lambda hwnd: False)
+    looked = []
+    monkeypatch.setattr(waits, "_elements", lambda hwnd, cond: looked.append(hwnd) or [])
+    key = call(port, token, "take_scope", {"scope": "window:16"})["session"]
+    assert call(port, token, "windows")["windows"][0]["in_use"] == "mcp-test 1"
+    args = {"conditions": [{"kind": "element_gone", "hwnd": 16, "name": "Save"}], "timeout_s": 0}
+    assert not call(port, token, "wait_for", args)["fired"] and not looked
+    assert call(port, token, "wait_for", {**args, "session": key})["fired"] and looked == [16]
+
+
 def test_lists_the_agent_tools(daemon):
     _, port, token = daemon
     names = {t.name for t in call(port, token, None).tools}
@@ -143,7 +206,12 @@ HALF = "Party \ud83c"  # apps cut names in the middle of an emoji
 def test_the_agent_gets_its_answer_with_half_an_emoji_in_it(daemon, monkeypatch, tool, args):
     """Without one it would take a click that is done for one that failed, and send it again."""
     d, port, token = daemon
-    monkeypatch.setattr(d, "lease_for", lambda token: "lease")
+    if tool == "act":
+        from tests.test_gateway import FakeScope, ok_checks
+
+        d.gw.checks = ok_checks()
+        d.gw.scope_factory = lambda spec: FakeScope()
+        args = {**args, "session": call(port, token, "take_scope", {"scope": "window:16"})["session"]}
     monkeypatch.setattr(d.svc, tool, lambda *a, **k: {"ok": True, HALF: [{"name": HALF, "n": 1, "x": None}]})
     assert call(port, token, tool, args) == {"ok": True, "Party \ufffd": [{"name": "Party \ufffd", "n": 1, "x": None}]}
 
@@ -274,13 +342,13 @@ def test_agent_drives_calculator_over_mcp(daemon):
         time.sleep(0.25)
     assert hwnd
     try:
-        assert call(port, token, "take_scope", {"scope": f"window:{hwnd}"})["ok"]
+        session = call(port, token, "take_scope", {"scope": f"window:{hwnd}"})["session"]
         for aid in ("clearButton", "num6Button", "multiplyButton", "num7Button", "equalButton"):
-            ref = call(port, token, "find", {"auto_id": aid})["elements"][0]["ref"]
-            assert call(port, token, "act", {"action": "invoke", "ref": ref})["ok"]
-        res = call(port, token, "find", {"auto_id": "CalculatorResults"})["elements"][0]
+            ref = call(port, token, "find", {"auto_id": aid, "session": session})["elements"][0]["ref"]
+            assert call(port, token, "act", {"action": "invoke", "ref": ref, "session": session})["ok"]
+        res = call(port, token, "find", {"auto_id": "CalculatorResults", "session": session})["elements"][0]
         assert res["name"].strip().endswith("42")
-        assert call(port, token, "release_scope")["released"]
+        assert call(port, token, "release_scope", {"session": session})["released"]
     finally:
         from pywinauto import Desktop
         try:

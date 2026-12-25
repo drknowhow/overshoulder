@@ -81,10 +81,12 @@ def _windows():
     return w.top_windows()
 
 
-def _match_windows(cond: dict, allowed: list[str], hidden=frozenset()):
+def _match_windows(cond: dict, allowed: list[str], hidden=frozenset(), busy=None):
     rx = re.compile(cond["title_re"], re.IGNORECASE) if cond.get("title_re") else None
     out = []
     for info in _windows():
+        if busy and busy(info.hwnd):
+            continue
         if allowed and info.process.lower() not in allowed:
             continue
         if info.process.lower() in hidden:
@@ -112,14 +114,14 @@ def _elements(win_hwnd: int, cond: dict):
 
 class Waiter:
     def __init__(self, conditions: list[dict], settings: Settings, hidden: frozenset[str] = frozenset(),
-                 file_roots: tuple[str, ...] | None = None):
+                 file_roots: tuple[str, ...] | None = None, busy=None):
         """hidden: programs (lower-case image names) the waiting client may not see; their windows
         never match. file_roots: the folders the person allows this client's file waits in (None: any
         local folder but Overshoulder's own)."""
         if not conditions:
             raise WaitError("give at least one condition")
         self.conditions = conditions
-        self.refresh(settings, hidden, file_roots)
+        self.refresh(settings, hidden, file_roots, busy)
         self.state: list[dict] = []
         for c in conditions:
             kind = c.get("kind")
@@ -131,7 +133,7 @@ class Waiter:
             self.state.append(self._baseline(c))
 
     def refresh(self, settings: Settings, hidden: frozenset[str] = frozenset(),
-                file_roots: tuple[str, ...] | None = None) -> None:
+                file_roots: tuple[str, ...] | None = None, busy=None) -> None:
         """Apply the person's settings, the client's hidden programs and its file wait folders as they are
         now; raises WaitError if they no longer allow this wait."""
         if not settings.waits_enabled:
@@ -146,14 +148,15 @@ class Waiter:
                 c["_path"] = checked_file(c.get("path"), file_roots)
         self.settings = settings
         self.hidden = frozenset(hidden)
+        self.busy = busy
 
     def _baseline(self, c: dict) -> dict:
         kind = c["kind"]
         allowed = self.settings.wait_processes
         if kind == "window_appears":
-            return {"seen": {i.hwnd for i in _match_windows(c, allowed, self.hidden)}}
+            return {"seen": {i.hwnd for i in _match_windows(c, allowed, self.hidden, self.busy)}}
         if kind in ("window_closes", "title_changes"):
-            wins = _match_windows(c, allowed, self.hidden)
+            wins = _match_windows(c, allowed, self.hidden, self.busy)
             if not wins:
                 raise WaitError(f"no window matches {c}; it has to exist when the wait starts")
             return {"hwnds": {i.hwnd for i in wins}, "titles": {i.hwnd: i.title for i in wins}}
@@ -173,17 +176,17 @@ class Waiter:
         kind = c["kind"]
         allowed = self.settings.wait_processes
         if kind == "window_appears":
-            new = [i for i in _match_windows(c, allowed, self.hidden) if i.hwnd not in st["seen"]]
+            new = [i for i in _match_windows(c, allowed, self.hidden, self.busy) if i.hwnd not in st["seen"]]
             return f"window opened: {new[0].title!r} ({new[0].process})" if new else None
         if kind == "window_closes":
             from overshoulder.driver import windows as w
-            gone = [h for h in st["hwnds"] if not w.is_window(h)]
+            gone = [h for h in st["hwnds"] if not (self.busy and self.busy(h)) and not w.is_window(h)]
             return f"window closed: {st['titles'][gone[0]]!r}" if gone else None
         if kind == "title_changes":
             from overshoulder.driver import windows as w
             to = re.compile(c["to_re"], re.IGNORECASE) if c.get("to_re") else None
             for h, before in st["titles"].items():
-                if not w.is_window(h):
+                if (self.busy and self.busy(h)) or not w.is_window(h):
                     continue
                 now = w.title(h)
                 if (to and to.search(now)) or (not to and now != before):
@@ -202,7 +205,7 @@ class Waiter:
         # element and text kinds look inside matching windows
         from overshoulder.driver import background as bg
         from overshoulder.driver import uia
-        for win in _match_windows(c, allowed, self.hidden):
+        for win in _match_windows(c, allowed, self.hidden, self.busy):
             if uia.unreadable(win.hwnd) or not bg.answers(win.hwnd, BUSY_S):
                 continue  # reading a busy app would hold the desktop until it is back; look again next poll
             try:
@@ -246,11 +249,10 @@ def wait(conditions: list[dict], settings: Settings, timeout_s: float | None = N
         try:
             with lock:
                 if waiter is None:
-                    roots = None
+                    access = ()
                     if authorize is not None:
-                        settings, hidden, *rest = authorize()
-                        roots = rest[0] if rest else None
-                    waiter = Waiter(conditions, settings, hidden, roots)
+                        settings, hidden, *access = authorize()
+                    waiter = Waiter(conditions, settings, hidden, *access)
                     continue
                 if authorize is not None:
                     waiter.refresh(*authorize())

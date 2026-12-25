@@ -74,18 +74,38 @@ class Service:
 
     # -- discovery and lease -------------------------------------------------------------------
 
-    def windows(self, token: str, title_re: str | None = None, process: str | None = None) -> list[dict]:
+    def busy_windows(self, request):
+        """A wait must not walk a peer's window, including an owned dialog reached from its parent."""
+        lease = self.gw.leases.active()
+        if lease is None or (request and request.lease_id == lease.id):
+            return None
+        scope = lease.scope.inner
+        binding = getattr(scope, "binding", None)
+
+        def busy(hwnd):
+            if scope.owns_window(hwnd):
+                return True
+            if binding:
+                return (w.root_owner(hwnd) or hwnd) == (w.root_owner(binding.hwnd) or binding.hwnd)
+            return False
+
+        return busy
+
+    def windows(self, token: str, title_re: str | None = None, process: str | None = None, *,
+                request=None) -> list[dict]:
         client = self.gw.registry.authenticate(token)
-        hidden = self.gw.hidden_for(client.name)
+        hidden = self.gw.hidden_for(client.name, request)
+        lease = self.gw.leases.active()
         return [{"hwnd": x.hwnd, "title": x.title, "process": x.process, "class": x.class_name,
                  "rect": [x.bounds.left, x.bounds.top, x.bounds.right, x.bounds.bottom],
+                 "in_use": lease.label if lease and lease.scope.inner.owns_window(x.hwnd) else None,
                  "scope": f"window:{x.hwnd}"}
                 for x in sc.find_windows(title_re=title_re, process=process) if not hidden.denies(x.process)]
 
     def acquire(self, token: str, scope: str, ttl_s: float = 60, log_text: bool = False,
-                limits: dict | None = None) -> dict:
+                limits: dict | None = None, *, request=None) -> dict:
         """limits: {"read_only", "no_typing", "deny_processes"} to narrow this session (gateway.limits)."""
-        out = self.gw.acquire(token, scope, ttl_s, log_text=log_text, limits=limits)
+        out = self.gw.acquire(token, scope, ttl_s, log_text=log_text, limits=limits, request=request)
         if out["lease_id"] != self._cache_lease:
             self.cache.clear()
             self.found.clear()
@@ -267,7 +287,7 @@ class Service:
         if not shared.items:
             raise ValueError("nothing in this profile has been seen often enough to share yet")
         lease = self.gw.leases.active()
-        req = {"kind": "action", "client": lease.client if lease else "", "action": "profile_export",
+        req = {"kind": "action", "client": lease.label if lease else "", "action": "profile_export",
                "reason": f"save a copy of what agents learned about {app.name} to share: {report['kept']} items "
                          "(its controls, the methods that work, shortcuts and notes). It holds no window titles, "
                          "typed text or file names.",
