@@ -2,6 +2,8 @@
 
 - Panic hotkey (Ctrl+Alt+P by default): revokes the active lease and pauses until an operator resumes. It
   is sent again until the gateway takes it.
+- A sign of life to the gateway four times a second, which says whether that key works. Without it the gateway
+  stops the agents.
 - Physical mouse or keyboard input while an agent holds a scope pauses the agent's use of the
   person's real input (background work in the agent's own window goes on); it resumes by itself after
   a few idle seconds. Low-level hooks tell physical from injected input (LLKHF_INJECTED/LLMHF_INJECTED),
@@ -11,8 +13,8 @@
   in the background without it ever touching their cursor. Both are click-through and excluded from
   screen capture, so they never appear in recordings.
 
-It talks to the daemon over the operator endpoints, and registers its own pid as protected so agents
-can never click or type into its windows.
+It talks to the daemon over the operator endpoints. Its sign of life carries its pid, so that agents can
+never click or type into its windows.
 """
 
 from __future__ import annotations
@@ -101,8 +103,10 @@ class Operator:
         except (urllib.error.URLError, OSError, ValueError):
             return None  # daemon down or restarting; the next poll retries
 
-    def status(self) -> dict | None:
-        return self._req("status", method="GET")
+    def beat(self, state: dict) -> dict | None:
+        """Send the sign of life; returns the gateway's status. One older than this watchdog knows only status."""
+        return (self._req("beat", {**state, "pid": os.getpid()}) or {}).get("status") or self._req("status",
+                                                                                                    method="GET")
 
     def panic(self, reason: str) -> dict | None:
         return self._req("panic", {"reason": reason})
@@ -112,9 +116,6 @@ class Operator:
 
     def resume_human(self) -> dict | None:
         return self._req("resume", {"only_if": HUMAN_REASON})
-
-    def protect(self, pid: int) -> dict | None:
-        return self._req("protect", {"pid": pid})
 
 
 # -- low-level hooks and hotkey (runs on its own thread with a message loop) ----------------------
@@ -129,7 +130,9 @@ from overshoulder.driver.person import (  # noqa: E402,F401  (re-exported for te
     physical_mouse,
 )
 
-WM_HOTKEY = 0x0312
+WM_HOTKEY, WM_TIMER, WM_QUIT = 0x0312, 0x0113, 0x0012
+DEFAULT_HOTKEY = "ctrl+alt+p"
+TICK_MS = 250
 MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT = 0x1, 0x2, 0x4, 0x4000
 
 user32 = ctypes.windll.user32
@@ -154,36 +157,70 @@ def parse_hotkey(spec: str) -> tuple[int, int]:
     return mods | MOD_NOREPEAT, vk
 
 
-def input_thread(on_physical, on_panic, hotkey: str, ready: threading.Event, errors: list) -> None:
-    """Install hooks + hotkey and pump messages. Callbacks must return quickly."""
+class PanicKey:
+    """The panic key, and the hooks that see the person's input, on a thread of their own. While another program
+    holds the key it is tried again every TICK_MS. The callbacks must return quickly."""
 
-    @HOOKPROC
-    def kb_proc(n, w, l_):
-        if n == 0 and physical_key(l_):
-            on_physical()
-        return user32.CallNextHookEx(None, n, w, l_)
+    def __init__(self, hotkey: str, on_panic, on_physical):
+        self.hotkey, self.on_panic, self.on_physical = hotkey, on_panic, on_physical
+        self._mods, self._vk = parse_hotkey(hotkey)
+        self.held = False
+        self._ran = time.monotonic()  # when the thread last came round
+        self._tid = 0
+        self._thread = threading.Thread(target=self._run, name="overshoulder-panic-key", daemon=True)
 
-    @HOOKPROC
-    def ms_proc(n, w, l_):
-        if n == 0 and physical_mouse(l_):
-            on_physical()
-        return user32.CallNextHookEx(None, n, w, l_)
+    def start(self) -> None:
+        self._thread.start()
 
-    hmod = kernel32.GetModuleHandleW(None)
-    hooks = [user32.SetWindowsHookExW(WH_KEYBOARD_LL, kb_proc, hmod, 0),
-             user32.SetWindowsHookExW(WH_MOUSE_LL, ms_proc, hmod, 0)]
-    mods, vk = parse_hotkey(hotkey)
-    if not all(hooks):
-        errors.append("could not install input hooks")
-    if not user32.RegisterHotKey(None, 1, mods, vk):
-        errors.append(f"could not register panic hotkey {hotkey} (in use by another app?)")
-    ready.set()
-    msg = wt.MSG()
-    while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-        if msg.message == WM_HOTKEY:
-            on_panic()
-        user32.TranslateMessage(ctypes.byref(msg))
-        user32.DispatchMessageW(ctypes.byref(msg))
+    def stop(self) -> None:
+        if self._tid:
+            user32.PostThreadMessageW(self._tid, WM_QUIT, 0, 0)
+        self._thread.join(2)
+
+    def state(self) -> dict:
+        """What the gateway is told: the key, whether it is ours, and how long ago the thread last ran."""
+        return {"hotkey": self.hotkey, "held": self.held, "age_s": round(time.monotonic() - self._ran, 2)}
+
+    def _take(self) -> None:
+        held = bool(user32.RegisterHotKey(None, 1, self._mods, self._vk))
+        if held != self.held or not self._tid:
+            print(f"watchdog: panic hotkey {self.hotkey} " + ("is ready" if held else
+                  "is held by another program, so agents are stopped; trying again"), flush=True)
+        self.held = held
+
+    def _run(self) -> None:
+        def hook(is_physical):
+            @HOOKPROC
+            def proc(n, w, l_):
+                if n == 0 and is_physical(l_):
+                    self.on_physical()
+                return user32.CallNextHookEx(None, n, w, l_)
+            return proc
+
+        keys, mouse = hook(physical_key), hook(physical_mouse)
+        hmod = kernel32.GetModuleHandleW(None)
+        hooks = [user32.SetWindowsHookExW(WH_KEYBOARD_LL, keys, hmod, 0),
+                 user32.SetWindowsHookExW(WH_MOUSE_LL, mouse, hmod, 0)]
+        if not all(hooks):
+            print("watchdog: could not install input hooks", flush=True)
+        self._take()
+        self._tid = kernel32.GetCurrentThreadId()
+        user32.SetTimer(None, 0, TICK_MS, None)
+        msg = wt.MSG()
+        try:
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                self._ran = time.monotonic()
+                if msg.message == WM_HOTKEY:
+                    self.on_panic()
+                elif msg.message == WM_TIMER and not self.held:
+                    self._take()
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+        finally:
+            self.held = False
+            user32.UnregisterHotKey(None, 1)
+            for h in hooks:
+                user32.UnhookWindowsHookEx(h)
 
 
 # -- outline overlay (tkinter, main thread) -------------------------------------------------------
@@ -207,7 +244,7 @@ def _click_through(tk_window) -> None:
     user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
 
 
-def run(port: int | None = None, hotkey: str = "ctrl+alt+p", idle_resume_s: float = 5.0) -> None:
+def run(port: int | None = None, hotkey: str = DEFAULT_HOTKEY, idle_resume_s: float = 5.0) -> None:
     import tkinter as tk
 
     from overshoulder.server import DEFAULT_PORT, ensure_operator_key
@@ -220,12 +257,8 @@ def run(port: int | None = None, hotkey: str = "ctrl+alt+p", idle_resume_s: floa
         with lock:
             state.on_physical_input(time.monotonic())
 
-    ready, errors = threading.Event(), []
-    threading.Thread(target=input_thread, args=(on_physical, Panic(op.panic, hotkey).press, hotkey, ready, errors),
-                     daemon=True).start()
-    ready.wait(5)
-    for e in errors:
-        print(f"watchdog: {e}", flush=True)
+    key = PanicKey(hotkey, Panic(op.panic, hotkey).press, on_physical)
+    key.start()
 
     root = tk.Tk()
     root.withdraw()
@@ -239,7 +272,7 @@ def run(port: int | None = None, hotkey: str = "ctrl+alt+p", idle_resume_s: floa
     frame.withdraw()
     frame.update_idletasks()
     _click_through(frame)
-    shown = {"geom": None, "protected": False}
+    shown = {"geom": None}
 
     # The agent's pointer: a small window whose top-left pixel is the arrow's tip.
     pointer = tk.Toplevel(root)
@@ -288,11 +321,8 @@ def run(port: int | None = None, hotkey: str = "ctrl+alt+p", idle_resume_s: floa
                 glide()
 
     def poll():
-        status = op.status()
-        if status is not None and not shown["protected"]:
-            shown["protected"] = op.protect(os.getpid()) is not None
-        if status is None:
-            shown["protected"] = False  # daemon restarted or down; re-register when it is back
+        root.after(TICK_MS, poll)  # first, so that a fault below doesn't end the signs of life
+        status = op.beat(key.state())
         with lock:
             decision = state.decide(time.monotonic(), status)
         if decision == "pause":
@@ -301,7 +331,6 @@ def run(port: int | None = None, hotkey: str = "ctrl+alt+p", idle_resume_s: floa
             op.resume_human()
         draw(status)
         draw_pointer(status)
-        root.after(250, poll)
 
     def draw(status):
         active = (status or {}).get("active")
@@ -328,7 +357,6 @@ def run(port: int | None = None, hotkey: str = "ctrl+alt+p", idle_resume_s: floa
         canvas.create_rectangle(BORDER // 2, BORDER // 2, w - BORDER // 2, h - BORDER // 2,
                                 outline=colour, width=BORDER)
 
-    print(f"watchdog: panic hotkey {hotkey}; auto-pause on physical input; daemon port {port or DEFAULT_PORT}",
-          flush=True)
-    root.after(250, poll)
+    print(f"watchdog: auto-pause on physical input; daemon port {port or DEFAULT_PORT}", flush=True)
+    root.after(TICK_MS, poll)
     root.mainloop()

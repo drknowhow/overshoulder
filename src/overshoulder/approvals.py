@@ -142,7 +142,8 @@ class MessageBoxApprover(ApproverChain):
 
 class SettingsApprover(ApproverChain):
     """The box on the desk plus whatever phone channels the person has set up, read at every question
-    so a change on the settings page applies to the next one."""
+    so a change on the settings page applies to the next one. Whether a panic ends is asked on the desk
+    alone: what the phone needs to answer is in a file that a program in the same account can read."""
 
     def __init__(self, load: Callable[[], phone.PhoneSettings] = phone.load):
         self._load = load
@@ -152,7 +153,7 @@ class SettingsApprover(ApproverChain):
 
     def approve(self, request: dict) -> bool:
         with self._lock:
-            self._settings = self._load()
+            self._settings = phone.PhoneSettings() if request.get("kind") == "resume" else self._load()
             return self._ask(request)
 
     def _make_channels(self) -> list:

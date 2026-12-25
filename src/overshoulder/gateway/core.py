@@ -556,6 +556,13 @@ class Gateway:
         except OSError as e:  # it holds all the same, until the gateway stops
             self.log.write("panic_file_error", error=str(e))
 
+    def beat(self, hotkey: str, held: bool = True, age_s: float = 0.0, pid: int = 0) -> None:
+        """A watchdog's sign of life (LeaseManager.beat), with its pid, whose windows agents never drive."""
+        if pid:
+            self.protect_pid(pid)
+        if (was := self.leases.beat(hotkey, held, age_s)) is not None:
+            self.log.write("resumed", kind="watchdog", was=was)
+
     def pause(self, reason: str, kind: str | None = None) -> None:
         self.leases.pause(reason, kind)
         self.log.write("paused", reason=reason)

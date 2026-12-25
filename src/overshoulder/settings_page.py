@@ -20,8 +20,10 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from overshoulder import brand, catalog, phone, publish, share
 from overshoulder import settings as st
+from overshoulder.keys import keycaps
 from overshoulder.osp import MAX_BYTES, OspError
 from overshoulder.vision import VISION_MODES
+from overshoulder.watchdog import DEFAULT_HOTKEY
 
 LINK_TTL_S = 15 * 60
 SESSION_TTL_S = 8 * 3600
@@ -264,7 +266,7 @@ PAGE = """<!doctype html>
 <section>
   <h2>Safety</h2>
   <ul class="plain">
-    <li>Panic key: <b>Ctrl+Alt+P</b> stops the driving agent; resume with <code>overshoulder resume</code>.</li>
+    <li>{panic_key}</li>
     <li>While you use your mouse or keyboard, agents keep to background work, and anything that needs your
       input waits until you have been idle. Touching them during such an action stops it.</li>
     <li>Action log: <code>{logs}</code></li>
@@ -397,10 +399,17 @@ def _agent_box_line(r: dict | None) -> str:
     return f'<b style="color:#b91c1c">{text}</b>' if r and r.get("exists") is not False and not r.get("ok") else text
 
 
+def _panic_key_line(hotkey: str, problem: str | None) -> str:
+    if problem:
+        return f'<b style="color:#b91c1c">Agents are stopped: {html.escape(problem)}.</b>'
+    return (f"Panic key: <b>{html.escape('+'.join(keycaps(hotkey)))}</b> stops the driving agent; resume with "
+            "<code>overshoulder resume</code>.")
+
+
 def render_page(s: st.Settings, form_token: str, clients: list[str], logs: str, saved: bool,
                 ph: phone.PhoneSettings | None = None, phone_test: dict | None = None,
                 profiles: list[dict] | None = None, message: str = "", find: dict | None = None,
-                agent_box: dict | None = None) -> str:
+                agent_box: dict | None = None, panic_key: tuple[str, str | None] = (DEFAULT_HOTKEY, None)) -> str:
     ph = ph or phone.PhoneSettings().ensure_secrets()
     kinds = "\n".join(
         f'<label class="row"><input type="checkbox" name="kind_{k}" {"checked" if k in s.wait_kinds else ""}>'
@@ -446,6 +455,7 @@ def render_page(s: st.Settings, form_token: str, clients: list[str], logs: str, 
         clients="".join(f"<li>{html.escape(c)}</li>" for c in clients) or "<li>none yet</li>",
         logs=html.escape(logs),
         agent_box=_agent_box_line(agent_box),
+        panic_key=_panic_key_line(*panic_key),
         ntfy_enabled="checked" if ph.ntfy_enabled else "",
         ntfy_server=html.escape(ph.ntfy_server),
         ntfy_topic=_hidden_secret(ph.ntfy_topic),
@@ -639,7 +649,7 @@ def render_publish(d: publish.Draft, error: str, form_token: str) -> str:
 
 def routes(mcp, port_ref: dict, sessions: Sessions, registry, logs_dir: str,
            phone_tester=None, profiles=None, cat: catalog.Catalog | None = None, config_guard=None,
-           agent_box=None) -> None:
+           agent_box=None, panic_key=lambda: (DEFAULT_HOTKEY, None)) -> None:
     """Attach /settings handlers to an MCPServer. port_ref["port"] is filled in at serve time. cat is the
     registry's catalog for Find profiles; only its Load and Preview buttons go online. config_guard()
     returns the gateway's ConfigGuard (or None), which asks on screen before a save that widens access."""
@@ -684,7 +694,7 @@ def routes(mcp, port_ref: dict, sessions: Sessions, registry, logs_dir: str,
                                         phone_test=last_test.get("result"),
                                         profiles=profiles.list() if profiles is not None else [], message=msg,
                                         find=find_state(q.get("q", "")),
-                                        agent_box=agent_box() if agent_box else None))
+                                        agent_box=agent_box() if agent_box else None, panic_key=panic_key()))
 
     @mcp.custom_route("/settings", methods=["POST"])
     async def settings_post(request: Request):

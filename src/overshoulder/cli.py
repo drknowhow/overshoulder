@@ -379,6 +379,7 @@ def _agent_box(a) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     from overshoulder.server import DEFAULT_PORT
+    from overshoulder.watchdog import DEFAULT_HOTKEY
 
     ap = argparse.ArgumentParser(prog="overshoulder", description="A desktop hand for AI agents.")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -388,7 +389,7 @@ def main(argv: list[str] | None = None) -> int:
     sv.add_argument("--listen-wsl", action="store_true",
                     help="also serve /mcp on the WSL adapter, for an agent in a locked-down WSL distro")
     wd = sub.add_parser("watchdog", help="run the watchdog: panic hotkey, human-input pause, scope outline")
-    wd.add_argument("--hotkey", default="ctrl+alt+p")
+    wd.add_argument("--hotkey", default=DEFAULT_HOTKEY, help="the panic key (default: %(default)s)")
     wd.add_argument("--idle-resume", type=float, default=5.0, help="seconds of no physical input before resuming")
 
     c = sub.add_parser("client", help="manage agent clients")
@@ -435,7 +436,9 @@ def main(argv: list[str] | None = None) -> int:
     wt.add_argument("--file", metavar="PATH[::exists|modified|gone]")
     wt.add_argument("--timeout", type=float, default=None, help="seconds (capped by settings)")
     au = sub.add_parser("autostart", help="start the gateway and watchdog at login (scheduled tasks)")
-    au.add_argument("action", choices=["install", "uninstall", "status"])
+    au.add_argument("action", choices=["install", "uninstall", "status"],
+                    help="install again after an update: it restarts both")
+    au.add_argument("--hotkey", help="install with this panic key; it stays until you name another")
     ab = sub.add_parser("agent-box", help="a locked-down WSL distro for an agent that has a shell")
     absub = ab.add_subparsers(dest="bcmd", required=True)
     abc = absub.add_parser("create", help="build the box, or repair it (download, lock down, token, firewall)")
@@ -520,6 +523,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Overshoulder MCP on http://127.0.0.1:{a.port}/mcp  (data: {default_home()})", flush=True)
         if a.listen_wsl:
             print("  and for the agent box on the WSL adapter, whatever the setting says", flush=True)
+        print("  agents wait until `overshoulder watchdog` runs too: it has the panic key", flush=True)
         serve(a.port, listen_wsl=a.listen_wsl)
         return 0
     if a.cmd == "watchdog":
@@ -582,7 +586,8 @@ def main(argv: list[str] | None = None) -> int:
         return _wait(a)
     if a.cmd == "autostart":
         from overshoulder import autostart
-        fn = {"install": autostart.install, "uninstall": autostart.uninstall, "status": autostart.status}
+        fn = {"install": lambda: autostart.install(hotkey=a.hotkey), "uninstall": autostart.uninstall,
+              "status": autostart.status}
         print(json.dumps(fn[a.action](), indent=2))
         return 0
     if a.cmd == "agent-box":
@@ -625,8 +630,10 @@ def main(argv: list[str] | None = None) -> int:
         out = _operator("resume", a.port, timeout=660)  # the person may take a while to answer
         print(json.dumps(out, indent=2))
         if not out.get("ok"):
-            print(f"still paused: {out['status']['paused']}. A panic, and settings changed outside Overshoulder, "
-                  "need your Yes in the box on this PC's screen", file=sys.stderr)
+            print(f"still paused: {out['status']['paused']}", file=sys.stderr)
+            if {"panic", "config"} & out["status"]["pauses"].keys():
+                print("a panic, and settings changed outside Overshoulder, need your Yes in the box on this PC's "
+                      "screen", file=sys.stderr)
             return 1
     else:
         print(json.dumps(_operator(a.cmd, a.port), indent=2))

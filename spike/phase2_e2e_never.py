@@ -78,6 +78,22 @@ def wait_window(match, timeout=60):
     raise SystemExit("window did not appear")
 
 
+class Daemon(subprocess.Popen):
+    """The gateway on a data directory and a port of its own, with the watchdog that agents can't act without.
+    The person's own watchdog keeps Ctrl+Alt+P."""
+
+    def __init__(self, home, port):
+        cmd = [str(ROOT / ".venv" / "Scripts" / "overshoulder.exe"), "--port", str(port)]
+        kw = {"env": {**os.environ, "OVERSHOULDER_HOME": str(home)}, "stdout": subprocess.DEVNULL,
+              "stderr": subprocess.DEVNULL}
+        super().__init__([*cmd, "serve"], **kw)
+        self.watchdog = subprocess.Popen([*cmd, "watchdog", "--hotkey", "ctrl+alt+shift+f12"], **kw)
+
+    def terminate(self):
+        self.watchdog.terminate()
+        super().terminate()
+
+
 def wait_port(port, timeout=30):
     end = time.time() + timeout
     while time.time() < end:
@@ -127,9 +143,7 @@ def main():
     note = work / FILE_NAME
     note.write_text("", encoding="utf-8")
 
-    env = {**os.environ, "OVERSHOULDER_HOME": str(home)}
-    daemon = subprocess.Popen([str(ROOT / ".venv" / "Scripts" / "overshoulder.exe"), "--port", str(PORT), "serve"],
-                              env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    daemon = Daemon(home, PORT)
     windows = []
     try:
         wait_port(PORT)

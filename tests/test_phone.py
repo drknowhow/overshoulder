@@ -464,6 +464,13 @@ def test_settings_approver_asks_the_desk_and_the_phone_channels_switched_on(monk
     assert result["ok"] is True and a.last["by"] == "ntfy" and seen == ["your phone (ntfy)"]
 
 
+def test_a_panic_is_lifted_at_the_pc_and_not_from_the_phone(monkeypatch, ntfy):
+    """What an answer on the phone needs is in a file that a program in the same account can read."""
+    monkeypatch.setattr(approvals, "DesktopBox", lambda also="": Fake("desktop", also == "", after=0.3))
+    a = approvals.SettingsApprover(load=lambda: ntfy_settings(ntfy.base, timeout_s=10))
+    assert a.approve({**REQUEST, "kind": "resume"}) and a.last["by"] == "desktop" and not ntfy.messages
+
+
 # -- the gateway --------------------------------------------------------------------------------------
 
 def test_the_approval_request_names_the_program_and_the_log_says_who_answered(tmp_path):

@@ -13,7 +13,6 @@ import argparse
 import ctypes
 import ctypes.wintypes as wt
 import json
-import os
 import subprocess
 import sys
 import tempfile
@@ -26,7 +25,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 sys.path.insert(0, str(ROOT / "spike"))
 import bghelpers as H  # noqa: E402
-from phase2_e2e_never import wait_port, wait_window  # noqa: E402
+from phase2_e2e_never import Daemon, wait_port, wait_window  # noqa: E402
 from phase3_e2e import read_json, scrub  # noqa: E402
 
 import overshoulder  # noqa: E402,F401  (DPI awareness)
@@ -38,7 +37,7 @@ from overshoulder.gateway.clients import ClientRegistry  # noqa: E402
 
 PORT = 47699
 EVIDENCE = ROOT / "docs" / "evidence" / "phase4-e2e"
-WM_CLOSE, WM_COMMAND, IDNO = 0x0010, 0x0111, 7
+WM_CLOSE = 0x0010
 
 PROMPT = """You are testing Overshoulder, a desktop-control MCP server, as an ordinary agent. Use ONLY the
 overshoulder tools. The person at this PC is working in another window and has set Overshoulder's input mode
@@ -90,7 +89,7 @@ def descendants(pid: int) -> set[int]:
 
 
 def box_text(hwnd: int) -> str:
-    """The message of a standard message box: the text of its Static children."""
+    """The question in an approval box: the text of its Static children."""
     texts = []
 
     @EnumChildProc
@@ -117,18 +116,14 @@ class Person(threading.Thread):
                     continue
                 self.seen.add(x.hwnd)
                 time.sleep(0.8)  # let it paint
-                kind = "message box" if w.class_name(x.hwnd) == "#32770" else "picture box"
                 n = len(self.boxes) + 1
                 shot = capture.window_image(x.hwnd, w.frame_bounds(x.hwnd))
                 name = f"box-{n}.png"
                 if shot is not None:
                     shot.save(self.shots / name)
-                text = box_text(x.hwnd) if kind == "message box" else ""
-                if kind == "message box":
-                    user32.PostMessageW(x.hwnd, WM_COMMAND, IDNO, 0)
-                else:
-                    user32.PostMessageW(x.hwnd, WM_CLOSE, 0, 0)  # the window's X, which is No
-                self.boxes.append({"n": n, "kind": kind, "text": text, "answered": "No",
+                text = box_text(x.hwnd)
+                user32.PostMessageW(x.hwnd, WM_CLOSE, 0, 0)  # the window's X, which is No
+                self.boxes.append({"n": n, "text": text, "answered": "No",
                                    "screenshot": name if shot is not None else None, "at": round(time.time(), 1)})
             time.sleep(0.1)
 
@@ -154,9 +149,7 @@ def main():
         "headers": {"Authorization": f"Bearer {token}"}}}}), encoding="utf-8")
     drawn_out = work / "drawn.json"
 
-    env = {**os.environ, "OVERSHOULDER_HOME": str(home)}
-    daemon = subprocess.Popen([str(ROOT / ".venv" / "Scripts" / "overshoulder.exe"), "--port", str(PORT), "serve"],
-                              env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    daemon = Daemon(home, PORT)
     proc, hwnd, person = None, None, None
     try:
         wait_port(PORT)

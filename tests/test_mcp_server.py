@@ -136,7 +136,7 @@ def test_operator_endpoints_need_the_operator_key(daemon):
 
 
 def test_answered_status_polls_stay_out_of_the_access_log(tmp_path, monkeypatch):
-    """The watchdog polls /operator/status every 250 ms; logging each one grew serve.log by ~22 MB a day."""
+    """The watchdog sends its sign of life every 250 ms; logging each one grew serve.log by ~22 MB a day."""
     import logging
 
     import uvicorn
@@ -176,11 +176,15 @@ def test_answered_status_polls_stay_out_of_the_access_log(tmp_path, monkeypatch)
         assert any("/operator/status" in x and x.endswith("200") for x in lines), lines  # the capture works
         quiet_status_polls()
         lines.clear()
+        beat = json.dumps({"hotkey": "ctrl+alt+p", "held": True, "age_s": 0, "pid": 1}).encode()
         get("/operator/status", key)
+        get("/operator/beat", key, beat)
         get("/operator/status")  # refused: still logged
+        get("/operator/beat", None, beat)
         get("/operator/resume", {**key, "content-type": "application/json"}, b"{}")
-        assert not any("/operator/status" in x and x.endswith("200") for x in lines), lines
-        assert any("/operator/status" in x and x.endswith("403") for x in lines), lines
+        assert not any(x.endswith("200") and "/operator/resume" not in x for x in lines), lines
+        for path in ("/operator/status", "/operator/beat"):
+            assert any(path in x and x.endswith("403") for x in lines), lines
         assert any("/operator/resume" in x for x in lines), lines
     finally:
         access.removeHandler(handler)

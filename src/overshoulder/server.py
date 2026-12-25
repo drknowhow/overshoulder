@@ -469,8 +469,8 @@ class Daemon:
         async def op_status(request: Request):
             if not operator_ok(request):
                 return JSONResponse({"error": "forbidden"}, status_code=403)
-            # For the person only: the agent's own status tool doesn't carry it.
-            return JSONResponse({**d.gw.status(), "agent_box": d.box_watch.status()})
+            # For the person only: the agent's own status tool doesn't carry these.
+            return JSONResponse({**d.gw.status(), "panic_key": d.gw.leases.hotkey, "agent_box": d.box_watch.status()})
 
         @mcp.custom_route("/operator/{verb}", methods=["POST"])
         async def op_verb(request: Request):
@@ -503,6 +503,11 @@ class Daemon:
                     d.gw.protect_pid(int(body["pid"]))
                 except (KeyError, TypeError, ValueError):
                     return JSONResponse({"error": "protect needs a whole-number pid"}, status_code=400)
+            elif verb == "beat":
+                try:
+                    d.gw.beat(str(body["hotkey"])[:40], body["held"] is True, float(body["age_s"]), int(body["pid"]))
+                except (KeyError, TypeError, ValueError):
+                    return JSONResponse({"error": "beat needs hotkey, held, age_s and pid"}, status_code=400)
             elif verb == "settings_link":
                 token = d.settings_sessions.new_link()
                 nxt = str(body.get("next") or "")
@@ -514,18 +519,18 @@ class Daemon:
 
         settings_routes(mcp, d.port_ref, d.settings_sessions, d.gw.registry, str(default_home() / "logs"),
                         profiles=d.gw.profiles, cat=d.svc.catalog, config_guard=lambda: d.gw.config_guard,
-                        agent_box=d.box_watch.status)
+                        agent_box=d.box_watch.status, panic_key=d.gw.leases.panic_key)
         return mcp
 
 
 class _QuietStatusPolls(logging.Filter):
-    """Drops uvicorn's access line for each answered /operator/status poll. The watchdog polls every
-    250 ms, which put ~22 MB a day into serve.log; refusals and every other request still log."""
+    """Drops uvicorn's access line for each answered beat of the watchdog. It sends one every 250 ms,
+    which put ~22 MB a day into serve.log; refusals and every other request still log."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         args = record.args  # uvicorn: (client, method, path with query, http version, status code)
-        return not (isinstance(args, tuple) and len(args) == 5 and args[2] == "/operator/status"
-                    and args[4] == 200)
+        return not (isinstance(args, tuple) and len(args) == 5
+                    and args[2] in ("/operator/status", "/operator/beat") and args[4] == 200)
 
 
 def quiet_status_polls() -> None:
@@ -579,6 +584,7 @@ def serve(port: int = DEFAULT_PORT, listen_wsl: bool = False) -> None:
     import uvicorn
     quiet_status_polls()  # on the logger, which uvicorn's own logging setup leaves in place
     daemon = Daemon(port=port)
+    daemon.gw.leases.need_watchdog()
     daemon.start_config_guard()
     daemon.box_watch.start(daemon._stop)  # at start, then daily
     mcp = daemon.build()

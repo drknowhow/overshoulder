@@ -54,7 +54,7 @@ Run Overshoulder from a normal user session. It refuses to start elevated.
 
 ## Quick start
 
-Start the gateway and the watchdog, each in its own terminal:
+Start the gateway and the watchdog, each in its own terminal. Agents can act only while both run:
 
 ```powershell
 overshoulder serve      # MCP at http://127.0.0.1:47621/mcp
@@ -67,6 +67,9 @@ crash; logs in `%LOCALAPPDATA%\Overshoulder\logs`):
 ```powershell
 overshoulder autostart install     # also: status, uninstall
 ```
+
+Install again after an update: that restarts both, and they need to be the same version. If another
+program already uses Ctrl+Alt+P, choose another panic key with `--hotkey ctrl+alt+o`.
 
 Create a client for each agent. The token is printed once; only its hash is stored.
 
@@ -252,8 +255,10 @@ refusal is logged.
   them during such an action stops it. If Overshoulder can't watch for your input, it doesn't use
   your mouse or keyboard at all. **Ctrl+Alt+P** revokes the lease and pauses until you run
   `overshoulder resume` and then answer Yes in the box on screen, so a program that can read the
-  operator key can't lift a panic by itself.
-  The watchdog is a separate process, so agents can't stop it. It outlines the active scope and
+  operator key can't lift a panic by itself. Restarting Overshoulder doesn't lift it either.
+  The watchdog is a separate process, so agents can't stop it. If it ends, hangs or can't get its key,
+  the gateway stops every agent within five seconds until the key works again; `overshoulder status`
+  and the settings page say why. It also outlines the active scope and
   shows the agent's own blue pointer where it last acted; neither appears in recordings.
 - **Settings that give agents more.** The gateway keeps the settings, phone and client files as you
   last accepted them, in memory and in `accepted-config.json`. A change that gives agents more (a new
@@ -289,8 +294,8 @@ refusal is logged.
 
 The gateway guards one path to the desktop: its MCP tools. An agent that also has a shell running as
 you, as Claude Code or Codex do, has others. It can read Overshoulder's files, rewrite the settings
-together with the saved copy of what you accepted, change Overshoulder's own code, end the watchdog, or
-send input without the gateway. The checks above don't stop that. To keep such an agent out, run it in
+together with the saved copy of what you accepted, change Overshoulder's own code, stand in for the
+watchdog, or send input without the gateway. The checks above don't stop that. To keep such an agent out, run it in
 the agent box, a WSL2 distro of its own:
 
 ```powershell
@@ -441,7 +446,8 @@ overshoulder client limit claude-code --any-wait-folder   # lift it
 When an agent needs your Yes, Overshoulder can ask your phone at the same time as the box on your
 desk. The first answer counts and closes the other prompt. No answer before the time runs out (60
 seconds unless you change it) is No. Set it up in `overshoulder settings` under "Approvals on your
-phone", then press "Send a test question" to check it.
+phone", then press "Send a test question" to check it. Two questions are asked at the PC alone:
+whether a panic is over, and changed settings.
 
 Your PC only makes outgoing requests; nothing on it listens for your phone. The phone is told what
 the agent wants to do, the program's name and when the question expires. The window's title and a
@@ -628,8 +634,8 @@ pytest -q                                   # unit tests, CI runs these
 $env:OVERSHOULDER_DESKTOP_TESTS = "1"; pytest -q   # plus live tests that open real apps
 ```
 
-The live tests take the mouse and keyboard. CI runs those of `tests/test_desktop_focus.py` too, on its own
-desktop.
+The live tests take the mouse and keyboard. CI runs `tests/test_desktop_focus.py` and
+`tests/test_desktop_watchdog.py` too, on its own desktop.
 
 Design notes: [docs/PLAN.md](https://github.com/drknowhow/overshoulder/blob/main/docs/PLAN.md), [docs/SPIKE-phase0.md](https://github.com/drknowhow/overshoulder/blob/main/docs/SPIKE-phase0.md),
 [docs/SPIKE-phase2.md](https://github.com/drknowhow/overshoulder/blob/main/docs/SPIKE-phase2.md).
