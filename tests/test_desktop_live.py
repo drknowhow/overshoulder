@@ -64,9 +64,9 @@ def test_a_form_in_a_page_is_filled_in_one_go(page):
 def test_a_change_in_a_page_reaches_an_agent_that_watches(page):
     page.do("observe")
     ref = page.do("find", name="Next")[0]["ref"]
-    page.do("act", "invoke", ref=ref)
+    told = names(page.do("act", "invoke", ref=ref).get("changes", {}))  # on a slow PC it is there by now
     out = page.do("watch", 10)
-    assert "Finish" in names(out["changes"]) and out["after_s"] < 8
+    assert (told + names(out["changes"])).count("Finish") == 1 and out["after_s"] < 8
     assert page.do("watch", 0.5, pixels=False)["changed"] is False
 
 

@@ -830,7 +830,7 @@ class Service:
             now, calm = look(was), True
             while True:
                 if changes.compare(was, now, areas=pixels):
-                    now, calm = self._settled(look, was, now, p, pixels)
+                    now, calm = self._settled(look, now, p, pixels)
                     if changes.compare(was, now, areas=pixels):  # it may be as before, after a flash
                         break
                 if time.monotonic() - begun >= timeout_s or p["next"]():
@@ -850,15 +850,13 @@ class Service:
         refs.last = seen[0]  # not before the agent has the answer
         return out
 
-    def _settled(self, look, was: changes.Look, now: changes.Look, p: dict, pixels: bool) -> tuple[changes.Look, bool]:
-        """The scope once it has stopped changing, or as it is after a while, and whether it has stopped. was: what the
-        agent last saw."""
-        begun = time.monotonic()
-        while (gone := time.monotonic() - begun) < live.SETTLE_S and not p["next"]():
+    def _settled(self, look, now: changes.Look, p: dict, pixels: bool) -> tuple[changes.Look, bool]:
+        """The scope once it has stopped changing, or as it is after a while, and whether it has stopped."""
+        end = time.monotonic() + live.SETTLE_S
+        while time.monotonic() < end and not p["next"]():
             self._wait(p, live.CALM_S)
-            before, now = now, look(now)
-            if not changes.compare(before, now, areas=pixels) \
-                    and (gone >= live.LATE_S or changes.compare(was, now, areas=False)):
+            was, now = now, look(now)
+            if not changes.compare(was, now, areas=pixels):
                 return now, True
         return now, False
 
