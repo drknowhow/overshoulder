@@ -124,6 +124,7 @@ def test_no_picture_of_the_screen_shows_them(shown):
         assert pane.at
 
         def in_a_picture():
+            pane.follow()  # as the process that draws does all the time
             return BLUE in {c for _, c in capture.grab(r).convert("RGB").getcolors(1 << 20)}
 
         time.sleep(0.2)

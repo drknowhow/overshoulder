@@ -461,7 +461,8 @@ class OnScreen:
 def run(port: int | None = None, hotkey: str = DEFAULT_HOTKEY, idle_resume_s: float = 5.0) -> None:
     import tkinter as tk
 
-    from overshoulder.server import DEFAULT_PORT, ensure_operator_key
+    from overshoulder.gateway.lent import LENT_FILE, give_back
+    from overshoulder.server import DEFAULT_PORT, ensure_operator_key, operator_key_path
 
     op = Operator(port or DEFAULT_PORT, ensure_operator_key())
     state = WatchdogState(idle_resume_s=idle_resume_s)
@@ -477,9 +478,19 @@ def run(port: int | None = None, hotkey: str = DEFAULT_HOTKEY, idle_resume_s: fl
     root = tk.Tk()
     root.withdraw()
     shown: dict[int, OnScreen] = {}  # by the agent's place
+    lent = operator_key_path().parent / LENT_FILE
+
+    def tidy_up():
+        """What a gateway that has ended left behind."""
+        if not w.is_running(key.button.gateway):
+            for view in shown.values():
+                view.draw(None, {})
+        if give_back(lent, _put_back):
+            _say("gave the person's window and pointer back, which an agent had when the gateway ended")
 
     def poll():
         root.after(TICK_MS, poll)  # first, so that a fault below doesn't end the signs of life
+        tidy_up()  # before the next call, which takes seconds to find that no gateway answers
         status = op.beat(key.state())
         key.button.gateway = (status or {}).get("pid") or key.button.gateway
         with lock:

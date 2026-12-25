@@ -186,6 +186,11 @@ def person_idle_s() -> float:
     return max(0, _ms_since(person)) / 1000 if person is not None else 0.0
 
 
+def left_is_down() -> bool:
+    """Whether the left mouse button is held down, by anybody."""
+    return bool(ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x8000)
+
+
 def move_cursor(x: int, y: int) -> None:
     """Put the real cursor at (x, y) physical pixels; counted as our input, not the person's."""
     _note_person_input()

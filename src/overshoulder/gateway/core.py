@@ -59,6 +59,7 @@ from overshoulder.gateway.errors import (
     VerifyFailed,
 )
 from overshoulder.gateway.lease import DEFAULT_TTL_S, HUMAN_PAUSE, PANIC_SUFFIX, STOPPED, LeaseManager, Request
+from overshoulder.gateway.lent import LENT_FILE, Lent
 from overshoulder.gateway.limits import PROCESS_NAMES, LeaseLimits, Limits, NarrowedScope
 from overshoulder.gateway.log import ActionLog
 from overshoulder.gateway.marks import Mark, Marks, deciding
@@ -562,6 +563,13 @@ class Borrow:
         return False
 
     def _end(self) -> None:
+        try:
+            self._leave()
+        finally:
+            if "kept_in_front" not in self.report:
+                self.gw.lent.clear()
+
+    def _leave(self) -> None:
         opened = self.saved is not None and self._opened_something()
         acted = self.report["person_active"] = self.person_acted()
         if self.saved is None:
@@ -684,6 +692,7 @@ class Gateway:
         # Borrow mode: a menu or dialog an agent opened stays in front for its next step, and what it borrowed
         # from the person goes back later. lease id -> (the borrow, monotonic time it was kept).
         self._kept: dict[str, tuple[Borrow, float]] = {}
+        self.lent = Lent(self.registry.path.parent / LENT_FILE)
         self._returning = threading.Lock()  # held while one of them is given back
         self._going_back: set[object] = set()  # one for each that is being given back or waits for that
         # The windows that are active behind the person's own, and the lease each is for.
@@ -945,7 +954,8 @@ class Gateway:
         have stopped."""
         held = []
         for a in leases:
-            self._kept.pop(a.id, None)  # what it had open in front stays there: the person is there now
+            if self._kept.pop(a.id, None):  # what it had open in front stays there: the person is there now
+                self.lent.clear()
             held.append(self.leases.hold(a.id))  # this stops it; all that takes a while comes after
         stopped()
         for new in held:
@@ -1017,7 +1027,7 @@ class Gateway:
             return self.checks.own_focus(hwnd, lambda: hwnd in self._own_focus)
 
     def _leave_focus(self, lease_id: str) -> None:
-        with self._focus_lock:
+        with self.turn, self._focus_lock:  # the turn, because it has a guard, which ends that of a step under way
             for hwnd in [h for h, by in self._own_focus.items() if by == lease_id]:
                 del self._own_focus[hwnd]
                 self.checks.leave_focus(hwnd, lambda hwnd=hwnd: hwnd in self._own_focus)
@@ -1952,6 +1962,8 @@ class Gateway:
                     "borrowed. Use a ref with invoke, select or set_value, or method='background'")
             gate()
             self._require_beside(scope)  # they may have moved it while this waited for them
+            if b.saved is not None:
+                self.lent.note(b.saved, b.front, target.point() if action == "drag" and target else None)
             b.report["brought_forward"] = self._bring_scope_forward(scope, target)
             b.abort()  # that can take a while, and they may be back
             stop()
@@ -2005,6 +2017,7 @@ class Gateway:
             self._give_back(lease_id, watch.moved)
         elif self._kept.get(lease_id) is kept:
             self._kept.pop(lease_id, None)
+            self.lent.clear()
 
     def _watch_kept(self, lease_id: str, kept: tuple[Borrow, float], watch) -> None:
         try:
@@ -2026,6 +2039,7 @@ class Gateway:
             kept = self._kept.pop(lease_id, None)
             if kept is not None:
                 kept[0].give_back(moved)
+                self.lent.clear()
         finally:
             if mine:
                 self._returning.release()

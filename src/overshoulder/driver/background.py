@@ -15,6 +15,7 @@ The caller (the gateway) decides whether a target may be touched; this module on
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import ctypes
 import ctypes.wintypes as wt
@@ -681,14 +682,19 @@ def own_focus(hwnd: int, wanted: Callable[[], bool] = lambda: True) -> bool:
 
 def leave_focus(hwnd: int, wanted: Callable[[], bool] = lambda: False) -> None:
     """End own_focus: the app has no active window any more, unless the person is in it by now or, wanted, the next
-    agent needs it."""
-    if user32.IsWindow(hwnd):
-        with contextlib.suppress(BackgroundUnsupported, NoAnswer):
+    agent needs it. Windows may bring the app in front with that, if this process may change what is there."""
+    if user32.IsWindow(hwnd) and _gui(hwnd).hwndActive == hwnd and not wanted():
+        with contextlib.suppress(BackgroundUnsupported, NoAnswer), ForegroundGuard(hwnd, None):
             in_app(hwnd, lambda: _no_focus(hwnd, wanted), 1)
+
+
+# The last windows that _no_focus made active for a moment. A guard may have seen one just before it was gone.
+_nowhere: collections.deque[int] = collections.deque(maxlen=8)
 
 
 def _no_focus(hwnd: int, wanted: Callable[[], bool] = lambda: False) -> None:
     nowhere = user32.CreateWindowExW(WS_EX_TOOLWINDOW, "Static", None, WS_POPUP, 0, 0, 1, 1, None, None, None, None)
+    _nowhere.append(nowhere)
     try:
         with _joined(hwnd):
             if not wanted() and _gui(hwnd).hwndActive == hwnd != (user32.GetForegroundWindow() or 0):
@@ -1088,8 +1094,9 @@ class ForegroundGuard:
 
     def _is_target(self, hwnd: int) -> bool:
         """The scope's own windows, and others of the same app unless the person works in that app too: then
-        nothing tells whose a new one is."""
-        return self._in_scope(hwnd) or bool(self._app) and w.app_pid(hwnd) == self._app != w.app_pid(self.theirs)
+        nothing tells whose a new one is. The one that ends the focus of an app is never the person's."""
+        return (hwnd in _nowhere or self._in_scope(hwnd)
+                or bool(self._app) and w.app_pid(hwnd) == self._app != w.app_pid(self.theirs))
 
     def _typing(self) -> bool:
         """The last thing they did is typing text, and not right after something that may bring another window. The

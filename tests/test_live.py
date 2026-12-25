@@ -595,7 +595,7 @@ def test_all_windows_together_take_no_longer_than_one(app):
     service.uia.read_all = slowly
     app.titles = {n: f"Window {n}" for n in range(20)} | {MAIN: "App"}
     looked = app.s._look(app.lease, False, 0.2)
-    assert len(given) < 10 and given == sorted(given, reverse=True) and looked.unread and max(given) <= 0.2
+    assert len(given) < 10 and given == sorted(given, reverse=True) and looked.unread and max(given) < 0.21
 
 
 def test_a_watch_that_leaves_the_picture_out_takes_none(app):

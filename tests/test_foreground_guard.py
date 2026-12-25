@@ -153,6 +153,17 @@ def test_a_window_that_jumps_in_front_while_they_work_goes_back_at_once(desk, ca
         assert guard.result == bg.GuardResult(stolen=True, restored=True)
 
 
+@pytest.mark.parametrize("idle", [0.0, 60.0])
+def test_the_hidden_window_that_ends_the_focus_of_an_app_is_not_theirs(desk, monkeypatch, idle):
+    """Seen in front for a moment, it was taken for the one they had gone to. Then the app came, and stayed."""
+    hidden, desk.idle = 0x50, idle
+    monkeypatch.setattr(bg, "_nowhere", [hidden])
+    with bg.ForegroundGuard(APP, None) as guard:
+        desk.after(hidden, None if idle else LETTER)
+        desk.after(APP, None if idle else LETTER)
+    assert desk.front == LETTER and guard.theirs == LETTER and guard.result.restored
+
+
 def test_while_nobody_uses_the_pc_the_action_is_finished_first(desk):
     desk.idle = 60.0
     with _guard() as guard:
