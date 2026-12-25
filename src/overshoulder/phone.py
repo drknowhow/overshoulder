@@ -67,6 +67,7 @@ class PhoneSettings:
     answer_key: str = ""  # HMAC key for ntfy answers; never sent anywhere
     share_title: bool = False
     share_screenshot: bool = False
+    ask_final: bool = False  # also ask the phone about what can't be undone, such as Send, Delete or Pay
     timeout_s: int = 60
 
     def ensure_secrets(self, renew_topics: bool = False) -> PhoneSettings:

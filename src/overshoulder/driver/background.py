@@ -914,6 +914,15 @@ def is_shell(hwnd: int) -> bool:
     return w.program_of(w.pid_of(hwnd)).lower() in SHELL and w.class_name(hwnd) not in FOLDER_WINDOWS
 
 
+def persons_window() -> int:
+    """The window the person works in: the one in front, unless an app has just come there by itself and theirs is on
+    its way back."""
+    guard = ForegroundGuard._last
+    if guard is not None and guard.theirs and clock() < guard._until:
+        return guard.theirs
+    return user32.GetForegroundWindow() or 0
+
+
 def in_use(hwnd: int) -> bool:
     """The window is still there to go back to: not closed, hidden, minimized or left on another desktop."""
     return bool(hwnd) and w.is_shown(hwnd) and not user32.IsIconic(hwnd) and not w.is_cloaked(hwnd)

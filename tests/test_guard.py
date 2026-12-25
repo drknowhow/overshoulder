@@ -243,13 +243,14 @@ def test_changes_in_one_file_leave_those_in_another_in_the_question(tmp_path):
     g = ev.guard(tmp_path, settings=off, phone={}, clients={"clients": [_client("a")]})
     (tmp_path / "settings.json").write_text(json.dumps(
         {"input_mode": "full", "vision_mode": "cloud", "catalog_weekly_check": True, "listen_wsl": True,
-         "wait_kinds": ["file", "no such kind"]}), encoding="utf-8")
+         "wait_kinds": ["file", "no such kind"], "yield_window": False}), encoding="utf-8")
     (tmp_path / "phone.json").write_text(json.dumps(
         {"ntfy_enabled": True, "webhook_enabled": True, "webhook_url": "https://b", "share_title": True,
-         "share_screenshot": True}), encoding="utf-8")
+         "share_screenshot": True, "ask_final": True}), encoding="utf-8")
     (tmp_path / "clients.json").write_text(json.dumps({"clients": [_client("a", window="allow")]}), encoding="utf-8")
     said = g.check()
     g.wait(5)
+    assert any("while you are in" in s for s in said) and any("can't be undone" in s for s in said)
     lines = approvals._summary(ev.asked[0]).split("\n")
     assert len(said) > 12 and all(any(s in x for x in lines) for s in said)
     assert "detection kinds added: file" in said  # one that does not exist gives nobody anything

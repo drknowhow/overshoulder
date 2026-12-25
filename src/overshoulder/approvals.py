@@ -4,7 +4,7 @@ The box (askbox.py) is a window of the Overshoulder process, which the gateway n
 type into. It takes a mouse click and leaves the keyboard where it is. A question about a box a vision model
 drew comes with a picture of it (request["picture"]), shown under the text. With phone channels on
 (phone.py), every channel is asked at once: the first answer wins, the other prompts are closed, and no
-answer before the deadline is "No".
+answer before the deadline is "No". A panic closes the question that is open and those that wait.
 """
 
 from __future__ import annotations
@@ -16,13 +16,17 @@ import queue
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import replace
 
 from overshoulder import askbox, phone
 from overshoulder.driver import windows as w
+from overshoulder.gateway import policy
 
 log = logging.getLogger(__name__)
 
 MB_ICONWARNING = 0x30
+
+PHONE_GAP_S = 10.0  # between two questions on the phone: a tap meant for the first must not land on the next
 
 BOX_TITLE = "Overshoulder: approve agent action?"
 
@@ -90,17 +94,34 @@ class ApproverChain:
         self._channels = channels
         self._timeout = timeout_s if callable(timeout_s) else (lambda: timeout_s)
         self._question = question or (lambda req, t: phone.make_question(req, phone.PhoneSettings(), t))
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()  # held while a question is open; the next ones wait here
+        self._state = threading.Lock()
+        self.panics = 0  # how often cancel() was called
+        self._open: threading.Event | None = None  # set to close the question that is open
         self.last: dict = {}
 
-    def approve(self, request: dict) -> bool:
-        with self._lock:
-            return self._ask(request)
+    def cancel(self) -> None:
+        """Close the question that is open and those that wait. Nobody has answered them."""
+        with self._state:
+            self.panics += 1
+            if self._open is not None:
+                self._open.set()
 
-    def _ask(self, request: dict) -> bool:
+    def approve(self, request: dict) -> bool:
+        """request["panics"]: how many there had been when the one who asks was last known to be allowed to."""
+        panics = request.pop("panics", self.panics)
+        with self._lock:
+            return self._ask(request, panics)
+
+    def _ask(self, request: dict, panics: int) -> bool:
         channels = list(self._channels())
         q = self._question(request, float(self._timeout()))
         stop, got = threading.Event(), queue.Queue()
+        with self._state:
+            if self.panics != panics:
+                request.update(answered_by=None, cancelled=True)
+                return False
+            self._open = stop
 
         def run(ch):
             try:
@@ -118,23 +139,44 @@ class ApproverChain:
         for t in threads:
             t.start()
         answer, by, errors, pending = None, None, {}, len(threads)
-        while pending and answer is None:
+        while pending and answer is None and not stop.is_set() and (left := q.expires_at - time.time()) > 0:
             try:
-                name, a, err = got.get(timeout=max(0.0, q.expires_at - time.time()))
+                name, a, err = got.get(timeout=min(left, 0.05))
             except queue.Empty:
-                break
+                continue
             pending -= 1
             if err:
                 errors[name] = err
             if a is not None:
                 answer, by = a, name
+        with self._state:
+            self._open = None
+            if self.panics != panics:  # an answer that came with the panic counts no more
+                answer, by, request["cancelled"] = None, None, True
         stop.set()
         for t in threads:
-            t.join(timeout=5)
+            t.join(timeout=0.2 if request.get("cancelled") else 5)
         self.last = {"id": q.id, "answer": answer, "by": by, "seconds": round(time.time() - t0, 1),
                      "errors": errors}
         request["answered_by"] = by
         return bool(answer)
+
+
+class _Spaced:
+    """A phone channel that leaves PHONE_GAP_S between two questions."""
+
+    def __init__(self, channel, rang: dict[str, float]):
+        self._channel, self._rang = channel, rang
+
+    def __getattr__(self, name: str):
+        return getattr(self._channel, name)
+
+    def ask(self, q: phone.Question, stop: threading.Event) -> bool | None:
+        wait = self._rang.get(self.name, float("-inf")) + PHONE_GAP_S - time.monotonic()
+        if wait > 0 and (stop.wait(wait) or q.expires_at <= time.time()):
+            return None
+        self._rang[self.name] = time.monotonic()
+        return self._channel.ask(q, stop)
 
 
 class MessageBoxApprover(ApproverChain):
@@ -146,24 +188,30 @@ class MessageBoxApprover(ApproverChain):
 
 class SettingsApprover(ApproverChain):
     """The box on the desk plus whatever phone channels the person has set up, read at every question
-    so a change on the settings page applies to the next one. Whether a panic ends is asked on the desk
-    alone: what the phone needs to answer is in a file that a program in the same account can read."""
+    so a change on the settings page applies to the next one. Whether agents that were stopped go on is asked on
+    the desk alone: what the phone needs to answer is in a file that a program in the same account can read. So is
+    what can't be undone, unless the person wants that on the phone too."""
 
     def __init__(self, load: Callable[[], phone.PhoneSettings] = phone.load):
         self._load = load
         self._settings = phone.PhoneSettings()
+        self._rang: dict[str, float] = {}  # when each phone channel got its last question
         super().__init__(self._make_channels, lambda: self._settings.timeout_s,
                          lambda req, t: phone.make_question(req, self._settings, t))
 
     def approve(self, request: dict) -> bool:
+        panics = request.pop("panics", self.panics)
         with self._lock:
             self._settings = phone.PhoneSettings() if request.get("kind") == "resume" else self._load()
-            return self._ask(request)
+            if self._settings.channels and not self._settings.ask_final and policy.cannot_be_undone(request):
+                self._settings = replace(self._settings, ntfy_enabled=False, webhook_enabled=False)
+                request["only_here"] = True
+            return self._ask(request, panics)
 
     def _make_channels(self) -> list:
         extra = phone.channels_for(self._settings)
         also = " and ".join({"ntfy": "your phone (ntfy)", "webhook": "your webhook"}[c.name] for c in extra)
-        return [DesktopBox(also=also), *extra]
+        return [DesktopBox(also=also), *(_Spaced(c, self._rang) for c in extra)]
 
 
 def try_phone(s: phone.PhoneSettings, timeout_s: float = 60) -> dict:

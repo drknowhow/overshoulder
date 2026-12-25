@@ -19,7 +19,6 @@ from overshoulder.driver import capture, ocr, uia
 from overshoulder.driver import windows as w
 from overshoulder.driver.display import enable_dpi_awareness
 from overshoulder.driver.windows import Rect
-from overshoulder.gateway import policy
 from overshoulder.gateway.clients import default_home
 from overshoulder.gateway.core import Gateway, Target
 from overshoulder.gateway.errors import GatewayError, TargetStale
@@ -293,7 +292,7 @@ class Service:
                          "(its controls, the methods that work, shortcuts and notes). It holds no window titles, "
                          "typed text or file names.",
                "target": None, "scope": scope.describe()}
-        policy.require_approval(self.gw.approver, req)
+        self.gw.ask(req, lease and (lease.session or lease.client), gate)
         gate()  # the session may have expired or been revoked while the person answered
         path = self.gw.profiles.dir.parent / "exports" / f"{app.id}.osp"
         path.parent.mkdir(parents=True, exist_ok=True)

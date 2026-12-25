@@ -113,6 +113,12 @@ _CONSEQUENTIAL = re.compile(
     r"format|submit|publish|post|transfer|wipe|reset|sign out|log out|empty trash|overwrite|replace all|save|"
     r"without saving|replace)\b",
     re.IGNORECASE)
+# Those of them that nobody can take back. A question about one is for the PC, where the person sees what it is about.
+_FINAL = re.compile(
+    r"\b(send|delete|remove|erase|discard|purchase|buy|pay|checkout|order|format|submit|publish|post|transfer|wipe|"
+    r"reset|empty trash|overwrite|replace all|without saving|replace)\b",
+    re.IGNORECASE)
+MAY_SUBMIT = "may submit a form"  # what Enter in a text field does is a guess, and often a line break
 # What a dialog says it will do, in the forms no button is named with. A participle counts after "be" and the like
 # only: "will be deleted" is a question, "3 files were deleted" and "Your message has been sent" are news. So is "Your
 # report is published", where "the files are deleted" may well be about what comes next.
@@ -394,12 +400,18 @@ def approval_reason(action: str, target_name: str = "", params: dict | None = No
         if keys in _CONSEQUENTIAL_KEYS or _VK_DEL in keys or _VK_F4 in keys and keys & {_VK_ALT, _VK_CTRL}:
             return f"hotkey {combo}"
         if _is_enter(keys) and focused_type.lower() in TEXT_FIELDS:
-            return "Enter in a text field may submit a form"
+            return f"Enter in a text field {MAY_SUBMIT}"
         if keys in _PASTE_KEYS and focused_type.lower() in TEXT_FIELDS:
             return "a paste into a text field may hold a line break and submit a form"
     if action == "type" and re.search(r"[\r\n]", str(params.get("text", ""))) and focused_type.lower() in TEXT_FIELDS:
-        return "Enter in a text field may submit a form"
+        return f"Enter in a text field {MAY_SUBMIT}"
     return None
+
+
+def cannot_be_undone(request: dict) -> bool:
+    """Whether a question is about an action that says it sends, deletes, pays or the like."""
+    reason = str(request.get("reason", "")).replace(MAY_SUBMIT, "").replace("and submit a form", "")
+    return request.get("kind") == "action" and bool(_FINAL.search(reason) or _ANNOUNCED.search(reason))
 
 
 class Approver(Protocol):
@@ -424,5 +436,6 @@ class CallbackApprover:
 def require_approval(approver: Approver, request: dict) -> None:
     if not approver.approve(request):
         by = request.get("answered_by")
-        why = "" if "answered_by" not in request else f"denied on {by}: " if by else "no answer in time: "
+        only_here = " (asked at the PC only, since it can't be undone)" if request.get("only_here") else ""
+        why = "" if "answered_by" not in request else f"denied on {by}: " if by else f"no answer in time{only_here}: "
         raise ApprovalDenied(f"not approved: {why}{request.get('reason')}", by)

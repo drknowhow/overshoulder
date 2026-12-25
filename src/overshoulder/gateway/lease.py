@@ -44,6 +44,9 @@ FREE_KEY = (". It may be an Overshoulder watchdog from before an update: end tha
             "install` if it starts at login. Otherwise the watchdog takes the key once it is free, or another one "
             "given with --hotkey (`overshoulder watchdog`, `overshoulder autostart install`)")
 REVOKED_MEMORY = 1000
+NOES = 2  # an agent that hears No this often in a row is stopped
+STOPPED = ("the person said No to {} twice in a row, so it is stopped until they let it go on. Only the person can do "
+           "that; tell them")
 
 
 @dataclass(eq=False)
@@ -97,6 +100,8 @@ class LeaseManager:
         self._pauses: dict[str, str] = {}  # kind -> reason
         self._panics = 0  # numbers the panics, so that a Yes lifts only the one it was asked about
         self._needs_watchdog = False
+        self._noes: dict[str | Session, int] = {}  # how many No's in a row each agent has heard
+        self._stopped: list[str | Session] = []  # those that heard NOES of them, until the person lets them go on
         self._well_at = self._taken_at = float("-inf")  # when a watchdog had its panic key, and when one had not
         self.hotkey = ""  # the panic key, as the watchdog named it
         # Called with (lease, reason) whenever a lease ends: released, expired or revoked. It runs under
@@ -150,7 +155,37 @@ class LeaseManager:
                 except Exception:
                     active["bounds"] = None  # scope went stale; the next action will say so
             return {"paused": self.paused_reason(), "pauses": self.pauses(), "active": active,
-                    "queue": [s.label if isinstance(s, Session) else s for s in self._queue]}
+                    "queue": [s.label if isinstance(s, Session) else s for s in self._queue],
+                    "stopped": self.stopped()}
+
+    # -- the person's answers ------------------------------------------------------------------
+
+    def answered(self, agent: str | Session, yes: bool) -> bool:
+        """Note the person's answer to a question of this agent. Returns whether that has stopped it."""
+        with self._lock:
+            if yes:
+                self._noes.pop(agent, None)
+                return False
+            self._noes[agent] = self._noes.get(agent, 0) + 1
+            if self._noes[agent] >= NOES and agent not in self._stopped:
+                self._stopped.append(agent)
+            return agent in self._stopped
+
+    def stopped(self) -> list[str]:
+        with self._lock:
+            return [s.label if isinstance(s, Session) else s for s in self._stopped]
+
+    def let_go_on(self, labels: list[str]) -> None:
+        with self._lock:
+            for s in [s for s in self._stopped if (s.label if isinstance(s, Session) else s) in labels]:
+                self._stopped.remove(s)
+                self._noes.pop(s, None)
+
+    def _check_stopped(self, agent: str | Session, new: bool = False) -> None:
+        """new: a session that begins. While another one of its client is stopped, that may be the same agent."""
+        for s in self._stopped:
+            if s == agent or new and isinstance(s, Session) and isinstance(agent, Session) and s.client == agent.client:
+                raise Paused(STOPPED.format(s.label if isinstance(s, Session) else s))
 
     # -- holder operations ---------------------------------------------------------------------
 
@@ -228,6 +263,7 @@ class LeaseManager:
                 if not request.session or request.session.client != client:
                     raise LeaseInvalid("take_scope needs a session for this client")
             owner = request.session if request else client
+            self._check_stopped(owner, new=bool(request and request.new))
             a = self._active
             if a and (a.session or a.client) != owner:
                 hint = (". Another session of this client holds the desktop. If it is yours, use its session key"
@@ -285,6 +321,7 @@ class LeaseManager:
             if a is None or a.id != lease_id or a.client != client:
                 raise LeaseInvalid("not the active lease for this client")
             self._check_paused(human_ok)
+            self._check_stopped(a.session or a.client)
             return a
 
     def _check_paused(self, human_ok: bool) -> None:
