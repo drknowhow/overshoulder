@@ -160,9 +160,8 @@ def test_two_agents_share_a_window(desk):  # noqa: F811
         svc.act(second, now, "click", x=w.window_rect(app).center()[0], y=w.window_rect(app).center()[1])
     assert e.value.code == "look_first"
     svc.act(second, now, "type", ref=field(second, now), text="three ")
-    with pytest.raises(GatewayError) as e:
+    with pytest.raises(GatewayError, match="unknown ref"):  # those of an earlier turn are gone
         svc.act(desk.token, was, "type", ref="e1", text="no ")
-    assert e.value.code in ("not_your_turn", "target_stale")
     assert "three" in str(svc.read(desk.token, desk.lease, field(desk.token, desk.lease)))
     assert sorted(desk.app.text().split()) == ["one", "three", "two"] and "no" not in desk.app.text()
     svc.release(second, now)
