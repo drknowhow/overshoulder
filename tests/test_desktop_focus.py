@@ -17,10 +17,11 @@ import pytest
 pytestmark = [pytest.mark.desktop,
               pytest.mark.skipif(sys.platform != "win32", reason="Windows-only driver")]
 
-from bghelpers import Hands, Win32App, cursor, live_service  # noqa: E402
+from bghelpers import Hands, NetApp, Win32App, cursor, live_service  # noqa: E402
 
 from overshoulder import approvals, phone  # noqa: E402
 from overshoulder import settings as st  # noqa: E402
+from overshoulder.driver import background as bg  # noqa: E402
 from overshoulder.driver import input as inp  # noqa: E402
 from overshoulder.driver import windows as w  # noqa: E402
 from overshoulder.gateway.errors import GatewayError  # noqa: E402
@@ -89,6 +90,53 @@ def test_their_keys_do_not_go_to_an_app_that_jumps_in_front(desk, button):
     desk.hands.done()
     assert desk.app.pressed == [button]
     desk.assert_all_arrived(text, but_one=True)
+
+
+def test_text_for_a_field_of_a_net_app_arrives_there_while_they_type(desk, tmp_path):
+    """The app needs no place in front for it. In 0.1.0 it took that place and kept it."""
+    desk.svc.release(desk.token, desk.lease)
+    with NetApp(tmp_path) as net:
+        desk.lease = desk.svc.acquire(desk.token, f"window:{net.hwnd['main']}")["lease_id"]
+        [ref] = [f["ref"] for f in desk.svc.find(desk.token, desk.lease, name="Name", control_type="Edit")]
+        desk.hands.start(type=LETTER, gap=0.015)
+        time.sleep(0.4)
+        for _ in range(3):
+            desk.act("type", ref=ref, text="fifty ")  # an "f" that goes to the form presses "Fails"
+        desk.hands.done()
+        [field] = [h for h in w._enum_children(net.hwnd["main"]) if ".edit." in w.class_name(h).lower()]
+        assert (bg.text_in(field), net.pressed) == ("fifty " * 3, [])
+        desk.assert_all_arrived()
+
+
+def test_a_key_they_hold_down_is_no_part_of_an_agents_shortcut(desk):
+    """Home goes to the start of the line. With their Shift it would mark the words, which the next text replaces."""
+    desk.act("type", text="some words")
+    desk.hands.start(keys=["shift"], hold=2.0)
+    time.sleep(0.5)
+    desk.act("hotkey", combo="home")
+    desk.hands.done()
+    desk.act("type", text="now ")
+    assert desk.app.text() == "now some words"
+    desk.assert_all_arrived("")
+
+
+@pytest.mark.parametrize("first", ["focus", "click"])
+def test_the_next_text_goes_to_the_control_that_had_the_focus_in_an_app_that_came_in_front(desk, tmp_path, first):
+    """It comes there with the focus, and has none any more when their window is back. The first field of the form gets
+    it before the one that was clicked."""
+    desk.svc.release(desk.token, desk.lease)
+    with NetApp(tmp_path, "on desk") as net:
+        desk.back()
+        desk.lease = desk.svc.acquire(desk.token, f"window:{net.hwnd['main']}")["lease_id"]
+        for name, letters in (("Fruits", "af"), ("Name", "ff")):
+            [ref] = [f["ref"] for f in desk.svc.find(desk.token, desk.lease, name=name)]
+            desk.act(first, ref=ref)
+            for letter in letters:
+                desk.act("type", text=letter)
+        [field] = [h for h in w._enum_children(net.hwnd["main"]) if ".edit." in w.class_name(h).lower()]
+        assert (bg.text_in(field), net.pressed, net.said[-1]) == ("ff", [], "chose fig")
+        time.sleep(0.3)
+        assert desk.front() == desk.letter.hwnd["main"]
 
 
 def test_no_key_answers_a_question(desk):

@@ -77,6 +77,7 @@ class Target:
     is_password: bool = False
     pid: int | None = None
     hwnd: int | None = None  # top-level window holding the element
+    control: int = field(default=0, compare=False)  # the window that the element is itself, if it is one
     ref: str = ""  # opaque id the driver can resolve again
     unconfirmed: bool = False  # a vision box nothing on screen agrees with: an action on it asks
     revalidate: Callable[[], Target] | None = field(default=None, compare=False, repr=False)
@@ -131,9 +132,9 @@ def _scope_focus(scope) -> dict | None:
 
 
 def _with_focus(hwnd: int) -> int:
-    """The control that has the focus in a top-level window, or the window itself if it draws its controls; hwnd if
-    that is a control."""
-    return (bg.thread_focus(hwnd) or hwnd) if bg.root_of(hwnd) == hwnd else hwnd
+    """The control that has the focus in a top-level window, or the window itself if it draws its controls. For a
+    control, the window that gets its letters."""
+    return (bg.focus_of(hwnd) or hwnd) if bg.root_of(hwnd) == hwnd else bg.letters_to(hwnd)
 
 
 def _takes(hwnd: int, at: tuple[int, int] | None = None) -> policy.Takes:
@@ -351,10 +352,6 @@ def _left_open(scope, front: int) -> bool:
     return bool(front) and bg.in_menu_mode(front)
 
 
-def _person_watch(on_press: Callable[[], None] | None = None):
-    return PersonWatch(on_press)
-
-
 @dataclass
 class Checks:
     """Environment checks, injectable for tests."""
@@ -403,7 +400,9 @@ class Checks:
     desk_state: Callable[[], Any] = _desk_state
     restore_desk: Callable[[Any], dict] = _restore_desk
     hold_front: Callable[[Any, int, int], None] = _hold_front
-    person_watch: Callable[..., Any] = _person_watch
+    person_watch: Callable[..., Any] = PersonWatch
+    # Notes from now on which window gets the focus in any app, so that keys go there while the person's is in front.
+    follow_focus: Callable[[], None] = bg.follow_focus
     left_open: Callable[[Any, int], bool] = _left_open
     # Narrowing: the program names a window belongs to, a pid's program, and the window under a point.
     window_processes: Callable[[int], list[str]] = PROCESS_NAMES.of_window
@@ -620,6 +619,7 @@ class Gateway:
                        **self._asked_about(scope, None)}
                 policy.require_approval(self.approver, req)
                 approved_by = req.get("answered_by")
+            self.checks.follow_focus()
             lease = self.leases.acquire(client.name, scope, ttl_s)
             lease.meta["log_text"] = bool(log_text)
             lease.meta["session_limits"] = session
@@ -913,7 +913,7 @@ class Gateway:
             params["abort"] = lambda: self._check_background(lease_id, client.name, scope)
             params["gate"] = lambda: self._gate(token, lease_id, client.name, scope, action, read_only,
                                                  [t for t in (target, to_target) if t is not None], approved,
-                                                 (target, to_target))
+                                                 (target, to_target), focused=bool(params.get("focused")))
             # perform MUST wrap any use of the person's mouse/keyboard (SendInput) in borrow():
             #   with params["borrow"]() as b: fg = b.check(); <SendInput, calling b.abort() between keys>
             # and call background_target(hwnd) before posting to or messaging any window.
@@ -923,8 +923,8 @@ class Gateway:
                 (lambda: self._judge_again(scope, action, target, to_target, reason or ""))
                 if action in MOUSE_ACTIONS and target is not None else None)
             if target is not None and target.kind == "element":  # it may have moved, as when the app scrolls to it
-                params["judge"] = lambda: self._judge_again(scope, action, replace(target, rect=None), None,
-                                                            reason or "")
+                params["judge"] = lambda to=0: self._judge_again(scope, action, replace(target, rect=None), None,
+                                                                 reason or "", params, to)
             params["to_target"] = to_target
             params["background_target"] = lambda hwnd, typing=False, menu_of=0: self._allow_background_target(
                 scope, hwnd, typing, menu_of)
@@ -1059,18 +1059,21 @@ class Gateway:
             text = None
         return policy.dialog_reason(action, yes, text)
 
-    def _judge_again(self, scope, action: str, target: Target, to_target: Target | None, asked: str) -> None:
-        """A press that waited for the person, or for the app to move the focus: the app may have put another control
-        there meanwhile. asked: what the person was asked about it."""
+    def _judge_again(self, scope, action: str, target: Target, to_target: Target | None, asked: str,
+                     params: dict | None = None, to: int = 0) -> None:
+        """An action that waited for the person, or for the app to move the focus: the app may have put another control
+        there meanwhile. asked: what the person was asked about it. to: the window that gets the letters of params."""
         now = self._bind(scope, target, action)
         if to_target is not None:
             now = self._bind(scope, to_target, action)
-        why = self._press_reason(scope, action, now)
+        why = self._keys_reason(scope, action, params, now, None, to) if to else self._press_reason(scope, action, now)
         if why and why not in asked:
             raise TargetChanged("the control there changed since it was checked, so observe again")
 
-    def _keys_reason(self, scope, action: str, params: dict, target: Target | None, focus: dict | None) -> str | None:
-        """Why keys need approval for a button they press, in the window that gets them."""
+    def _keys_reason(self, scope, action: str, params: dict, target: Target | None, focus: dict | None,
+                     to: int = 0) -> str | None:
+        """Why keys need approval for a button they press, in the window that gets them. to: the window that gets the
+        letters for the target, once that is known."""
         at, unseen, combo = None, False, str(params.get("combo", "")) if action == "hotkey" else ""
         by_ref = action == "type" and target is not None and target.control_type.lower() != "window"
         if by_ref:  # it gets the focus first; a window leaves it where it is
@@ -1119,7 +1122,10 @@ class Gateway:
         def takes() -> policy.Takes:
             if unseen:
                 return policy.Takes.UNSEEN
-            got = self.checks.takes(hwnd, at) if hwnd and (at or not by_ref) else policy.Takes.NOTHING
+            if to or by_ref and target.control:  # wherever it lies in the window
+                got = self.checks.takes(to or target.control)
+            else:
+                got = self.checks.takes(hwnd, at) if hwnd and (at or not by_ref) else policy.Takes.NOTHING
             own_kind = got is policy.Takes.NOTHING and kind.lower() in ("", "pane", "custom", "group")
             return policy.Takes.MAYBE if own_kind else got
 
@@ -1269,11 +1275,12 @@ class Gateway:
 
     def _gate(self, token: str, lease_id: str, client_name: str, scope, action: str, read_only: bool,
               targets: list[Target], approved: dict | None = None,
-              bound: tuple[Target | None, Target | None] = (None, None)) -> None:
+              bound: tuple[Target | None, Target | None] = (None, None), focused: bool = False) -> None:
         """Every check that can change while an action runs, made again right before a driver call that
         changes something (perform calls params["gate"]): a panic, revoke or pause; the client's token;
         the person's limits as they are now; the scope and the desktop; Overshoulder's own windows. A call
-        already handed to Windows cannot be taken back; this narrows the window, it does not close it."""
+        already handed to Windows cannot be taken back; this narrows the window, it does not close it.
+        focused: the target has got the focus since it was approved, and the app may have scrolled to it."""
         self._check_background(lease_id, client_name, scope)
         self.check_config()
         if self.registry.authenticate(token).name != client_name:
@@ -1290,7 +1297,9 @@ class Gateway:
         if approved is not None:
             if time.monotonic() - approved["at"] > APPROVAL_TTL_S:
                 raise TargetChanged(f"the approval is more than {APPROVAL_TTL_S:.0f} s old; act again to ask anew")
-            _same_as_approved(approved["facts"], self._facts(scope, *bound, action))
+            if focused:
+                bound = tuple(t and replace(t, rect=None) for t in bound)
+            _same_as_approved(approved["facts"], self._facts(scope, *bound, action), moved=focused)
 
     def _scope_in_front(self, scope) -> bool:
         fg = self.checks.foreground()
@@ -1522,15 +1531,16 @@ def _without_labels(facts: dict) -> dict:
     return {k: {kk: vv for kk, vv in v.items() if kk != "label"} for k, v in facts.items()}
 
 
-def _same_as_approved(approved: dict, now: dict) -> None:
+def _same_as_approved(approved: dict, now: dict, moved: bool = False) -> None:
     """Refuse when what the action would do now differs from what the person approved. Labels are
-    compared only when both reads have them."""
+    compared only when both reads have them. moved: a control may be in another place."""
     if set(approved) != set(now):
         raise TargetChanged("what the action is aimed at changed since it was approved; observe again")
     for key, was in approved.items():
         is_ = now[key]
         for field_name in set(was) | set(is_):
-            if field_name == "label" and (field_name not in was or field_name not in is_):
+            if field_name == "label" and (field_name not in was or field_name not in is_) \
+                    or field_name == "rect" and moved:
                 continue
             if was.get(field_name) != is_.get(field_name):
                 what = {"target": "the target", "to": "the drop point", "focus": "the focused control"}[key]

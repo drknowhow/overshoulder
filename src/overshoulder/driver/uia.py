@@ -373,15 +373,15 @@ def _wrapper(el: Element):
 # These go through the pattern interfaces, not the control-type wrapper's methods: a wrapper picked for
 # the control type (a ListItem, say) may not have the method, while a missing pattern always raises
 # NoPatternInterfaceError, which the ladder turns into a refusal.
-# What a control answers when it did not do it, so that another method may be tried: not enabled, not supported
-# (UIA's and .NET's), wrong state, bad argument, access denied, not implemented, no such interface, no default
-# action, call rejected, app busy with another call, call not possible from here.
-REFUSALS = frozenset({0x80040200, 0x80040204, 0x80131515, 0x80131509, 0x80070057, 0x80070005, 0x80004001,
+# What a control answers when it did not do it, so that another method may be tried: not supported (UIA's and .NET's),
+# wrong state, bad argument, access denied, not implemented, no such interface, no default action, call rejected, app
+# busy with another call, call not possible from here.
+REFUSALS = frozenset({0x80040204, 0x80131515, 0x80131509, 0x80070057, 0x80070005, 0x80004001,
                       0x80004002, 0x80020003, 0x80010001, 0x8001010A, 0x8001010D})
 # A .NET app answers some of them also when the button's own code ran and failed (measured on WinForms), so a press
 # may have done it: not supported, wrong state, bad argument, access denied, not implemented, bad cast.
 RAN_AND_FAILED = frozenset({0x80131515, 0x80131509, 0x80070057, 0x80070005, 0x80004001, 0x80004002})
-DISP_E_EXCEPTION = 0x80020009
+UIA_E_ELEMENTNOTENABLED, DISP_E_EXCEPTION = 0x80040200, 0x80020009
 CALL_S = 3.0  # UI Automation may need 2 s by itself to reach an app (measured); a longer call is looked into
 _unread: dict[int, threading.Thread] = {}  # by process: lives as long as nothing can be read from it
 
@@ -446,9 +446,20 @@ def _answered(call: Callable[[], object], refusals: frozenset[int]) -> None:
         error = e.hresult & 0xFFFFFFFF
         if error in refusals:
             raise
-        if error == DISP_E_EXCEPTION:
-            raise NoAnswer(f"the control's own code failed (error {e.details[4] & 0xFFFFFFFF:#x})") from e
+        if error == UIA_E_ELEMENTNOTENABLED:
+            raise bg.Unavailable(f"{bg.GREYED_OUT}, or it can only be read") from e
+        if error == DISP_E_EXCEPTION:  # only an accessible object gives the error of that code with it
+            code = e.details[4] if isinstance(e.details[4], int) else e.hresult
+            raise NoAnswer(f"the control's own code failed (error {code & 0xFFFFFFFF:#x})") from e
         raise NoAnswer(f"the control gave no proper answer (error {error:#x})") from e
+
+
+def greyed_out(el) -> bool:
+    """Whether a control says that it takes no input now. For one that the app draws, no window can tell."""
+    try:
+        return not el.info.element.CurrentIsEnabled
+    except Exception:  # it is gone, or does not say
+        return False
 
 
 def _read_after(read: Callable[[], object]):
@@ -532,6 +543,26 @@ def set_range_value(el: Element, value: float) -> float | None:
 
 def focus(el: Element) -> None:
     _call(el, el.info.element.SetFocus)  # the control that loses it may check its text and open a dialog
+
+
+def control_window(el) -> int:
+    """The window that a control is itself, to which its keys go. 0 if the app draws it in another one, if it is in a
+    window of its own, such as an open list, and in a browser, where keys take another way."""
+    own, top = getattr(getattr(el, "info", None), "handle", None) or 0, getattr(el, "root_hwnd", 0)
+    return own if own not in (0, top) and bg.root_of(own) == top and not bg.is_chromium(own) else 0
+
+
+def give_focus(el: Element) -> None:
+    """Give an element the focus for keys that are sent to it. A control that is a window gets it inside its app, which
+    stays where it is, and keeps it. For any other, UI Automation brings the app in front, and the app has lost the
+    focus again as soon as the person's window is back there."""
+    own = control_window(el)
+    try:
+        if own and el.info.element.CurrentIsKeyboardFocusable and bg.give_focus(own, el.info.control_type or ""):
+            return
+    except bg.BackgroundUnsupported:
+        pass  # nobody may join its thread
+    focus(el)
 
 
 def has_focus(el: Element) -> bool:

@@ -389,6 +389,128 @@ def test_a_window_is_brought_forward_until_it_is_there(monkeypatch, busy):
     assert len(calls) == (1 if busy else 2)  # a busy app shows its window as soon as it can
 
 
+BOX, FIELD, IN_DIALOG, OTHER_FIELD = 0x23, 0x24, 0x25, 0x26  # FIELD lies in BOX, as in a combo box
+
+
+@pytest.fixture
+def lost(monkeypatch):
+    """An app that had the focus on FIELD and has none any more, and what changes that: focus is what has it now."""
+    now = SimpleNamespace(focus=0, hidden=set(), closed=set(), tops={BOX: APP, FIELD: APP, IN_DIALOG: DIALOG})
+    monkeypatch.setattr(bg, "_had_focus", {})
+    monkeypatch.setattr(bg, "thread_focus", lambda top: now.focus)
+    monkeypatch.setattr(bg, "thread_of", lambda h: PIDS.get(now.tops.get(h, h), 0))
+    monkeypatch.setattr(bg, "root_of", lambda h: now.tops.get(h, h))
+    monkeypatch.setattr(bg, "user32", SimpleNamespace(IsWindowVisible=lambda h: h not in now.hidden,
+                                                      IsChild=lambda parent, h: (parent, h) == (BOX, FIELD)))
+    monkeypatch.setattr(bg.w, "is_owned_by", lambda h, owner: (h, owner) == (DIALOG, APP))
+    monkeypatch.setattr(bg.w, "closed_to_input", lambda h: h in now.closed)
+    monkeypatch.setattr(bg.w, "class_name", lambda h: "")
+    monkeypatch.setattr(bg, "_visible_edit_children", lambda top: [])
+    bg.note_focus(FIELD)
+    return now
+
+
+def test_windows_that_get_the_focus_are_noted_from_then_on(monkeypatch):
+    """And not an item of a list or menu, or a window that says something else about itself."""
+    got, h = [], ctypes.windll.user32.GetDesktopWindow()
+    monkeypatch.setattr(bg, "note_focus", got.append)
+    bg.follow_focus()
+    watch = bg._follower
+    bg.follow_focus()
+    assert bg._follower is watch  # it goes on
+    for part, child in ((bg.OBJID_CLIENT, 1), (0, 0), (bg.OBJID_CLIENT, 0)):
+        ctypes.windll.user32.NotifyWinEvent(bg.EVENT_OBJECT_FOCUS, h, part, child)
+    until(lambda: h in got)
+    assert got.count(h) == 1
+
+
+def test_a_watch_that_could_not_begin_is_tried_again(monkeypatch):
+    monkeypatch.setattr(bg, "_follower", None)
+    with monkeypatch.context() as m:
+        m.setattr(bg, "user32", SimpleNamespace(SetWinEventHook=lambda *a: 0))
+        bg.follow_focus()
+        bg._follower.join(2)
+    assert not bg._follower.is_alive()
+    bg.follow_focus()
+    assert bg._follower.is_alive()
+    ctypes.windll.user32.PostThreadMessageW(bg._follower.native_id, person.WM_QUIT, 0, 0)
+    bg._follower.join(2)
+
+
+def test_an_error_with_one_window_does_not_end_that(monkeypatch):
+    got, h = [], ctypes.windll.user32.GetDesktopWindow()
+    monkeypatch.setattr(bg, "note_focus", lambda hwnd: got.append(hwnd) or 1 / 0)
+    bg.follow_focus()
+    for n in (1, 2):
+        ctypes.windll.user32.NotifyWinEvent(bg.EVENT_OBJECT_FOCUS, h, bg.OBJID_CLIENT, 0)
+        until(lambda n=n: got.count(h) == n)
+        assert got.count(h) == n
+
+
+def test_the_next_keys_go_where_the_focus_was(lost):
+    assert bg.focus_of(APP) == bg.input_window(APP) == bg.letters_to(BOX) == FIELD
+    assert core._with_focus(APP) == core._with_focus(BOX) == FIELD  # and it is asked what the letters do there
+    assert bg.focus_of(MAIL) == 0 and bg.input_window(MAIL) == MAIL
+    lost.focus = NEW
+    assert bg.focus_of(APP) == NEW and bg.letters_to(BOX) == BOX  # the app says so itself
+
+
+@pytest.mark.parametrize("gone", ["destroyed", "hidden"])
+def test_the_next_keys_go_to_the_dialog_that_had_the_focus(lost, gone):
+    bg.note_focus(IN_DIALOG)
+    assert bg.input_window(APP) == bg.input_window(DIALOG) == IN_DIALOG
+    if gone == "hidden":
+        lost.hidden.add(IN_DIALOG)
+    else:
+        lost.tops[IN_DIALOG] = 0
+    assert bg.focus_of(APP) == FIELD  # where it was before
+
+
+def test_each_window_of_an_app_has_its_own_focus(lost):
+    lost.tops[NEW] = lost.tops[OTHER_FIELD] = NEW
+    bg.note_focus(OTHER_FIELD)
+    assert bg.focus_of(NEW) == OTHER_FIELD and bg.focus_of(APP) == FIELD
+
+
+def test_only_the_last_windows_are_remembered(lost):
+    for h in range(0x100, 0x120):
+        lost.tops[h] = APP
+        bg.note_focus(h)
+        bg.note_focus(h)
+    [had] = bg._had_focus.values()
+    assert had == list(range(0x118, 0x120))
+
+
+@pytest.mark.parametrize("clicked, keys_go_to", [(APP, APP), (BOX, FIELD), (DIALOG, DIALOG)])
+def test_a_click_in_another_window_of_the_app_takes_the_keys_along(lost, monkeypatch, clicked, keys_go_to):
+    """Some toolkits keep it to themselves which of their controls has the focus, so nothing else tells."""
+    monkeypatch.setattr(bg, "deepest_child_at", lambda top, x, y: clicked)
+    monkeypatch.setattr(bg, "_client_lparam", lambda h, x, y: 0)
+    bg.user32.PostMessageW = lambda *a: True
+    if clicked == APP:
+        bg.note_focus(IN_DIALOG)
+    bg.post_click(lost.tops.get(clicked, clicked), 5, 5)
+    assert bg.input_window(APP) == keys_go_to
+    bg.note_focus(IN_DIALOG)  # what the click does comes after it
+    assert bg.input_window(APP) == IN_DIALOG
+
+
+@pytest.mark.parametrize("why", ["hidden", "closed", "moved"])
+def test_the_next_keys_do_not_go_where_nobody_could_type_now(lost, why):
+    if why == "moved":
+        lost.tops[FIELD] = NEW  # another window of the app
+    else:
+        getattr(lost, why).add(FIELD)
+    assert bg.focus_of(APP) == 0 and bg.input_window(APP) == APP
+
+
+def test_a_window_that_only_says_it_has_the_focus_is_not_taken_for_the_one_that_has_it(lost):
+    lost.focus = FIELD
+    bg.note_focus(IN_DIALOG)
+    lost.focus = 0
+    assert bg.focus_of(APP) == FIELD
+
+
 def test_without_its_hook_the_guard_leaves_what_may_be_theirs(desk, monkeypatch):
     ticks = [5]
     monkeypatch.setattr(inp, "last_input_tick", lambda: ticks[0])

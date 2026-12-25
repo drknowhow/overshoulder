@@ -24,7 +24,8 @@ win32app.py press [PASSWORD]
                          text with a link, a read-only field that is hidden, and one that holds a PASSWORD
 
 win32app.py fields
-    main window          a message field that sends ("sent ...") and empties itself on Enter, and a number field
+    main window          a message field that sends ("sent ...") and empties itself on Enter, a number field, and a
+                         combo box to type in
 
 win32app.py letter
     main window          one text field, for the person to write in
@@ -81,7 +82,7 @@ gdi32.GetStockObject.restype = wt.HANDLE
 
 WS_CHILD, WS_VISIBLE, WS_POPUP, WS_CAPTION = 0x40000000, 0x10000000, 0x80000000, 0x00C00000
 WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, GWLP_WNDPROC = 0x08000000, 0x80, -4
-CBS_DROPDOWNLIST, CB_ADDSTRING, CB_SHOWDROPDOWN = 3, 0x143, 0x14F
+CBS_DROPDOWN, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_SHOWDROPDOWN, LB_ADDSTRING = 2, 3, 0x143, 0x14F, 0x180
 WM_COMMAND, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_TIMER, WM_APP, WM_QUIT = 0x111, 0x14, 0x201, 0x113, 0x8000, 0x12
 WM_CHAR, WM_SETTEXT, EM_REPLACESEL, WM_SETFOCUS, WM_GETTEXT = 0x102, 0xC, 0xC2, 7, 0xD
 SW_SHOWNOACTIVATE, PM_REMOVE = 4, 1
@@ -183,6 +184,11 @@ def child(parent, cls, text, x, y, width, height, ident=0, style=0, act=None):
                                   ident, None, None)
 
 
+def add(hwnd, msg, item: str) -> None:
+    text = ctypes.create_unicode_buffer(item)
+    user32.SendMessageW(hwnd, msg, 0, ctypes.cast(text, ctypes.c_void_p).value)
+
+
 def show(*hwnds) -> None:
     for h in hwnds:
         user32.ShowWindow(h, SW_SHOWNOACTIVATE)
@@ -196,8 +202,7 @@ def dialogs() -> dict:
     child(main, "Button", "Send", 100, 36, 120, 24, 103)
     combo = child(main, "ComboBox", "", 100, 10, 120, 200, 0, CBS_DROPDOWNLIST)
     for item in ("one", "two"):
-        text = ctypes.create_unicode_buffer(item)
-        user32.SendMessageW(combo, CB_ADDSTRING, 0, ctypes.cast(text, ctypes.c_void_p).value)
+        add(combo, CB_ADDSTRING, item)
 
     open_ = top("Open", left + 100, 170, 320, 170, main)
     child(open_, "SHELLDLL_DefView", "", 5, 5, 290, 40)
@@ -241,6 +246,8 @@ def press(password: str = "") -> dict:
     child(question, "Static", "Details:", 10, 10, 60, 20)
     child(question, "Edit", "Delete 3 files?", 80, 10, 180, 20, 301, 0x800)  # ES_READONLY
     files = child(question, "ListBox", "", 10, 40, 100, 60, 305, 0x10000)
+    for item in ("a.txt", "c.txt"):
+        add(files, LB_ADDSTRING, item)
     child(question, "Button", "OK", 120, 40, 70, 24, 1, 0x10000)
     child(question, "Button", "&Cancel", 200, 40, 70, 24, 2, 0x10000)
     child(question, "Button", "Delete", 120, 70, 70, 24, 306, 0x8010000)  # WS_DISABLED
@@ -269,6 +276,7 @@ def fields_only() -> dict:
     message = child(main, "Edit", "", 10, 10, 200, 60, 301, 0x4)  # several lines, so Enter reaches it
     subclass(message, chat)
     number = child(main, "Edit", "100", 10, 90, 200, 22, 302)
+    child(main, "ComboBox", "", 10, 130, 200, 120, 303, CBS_DROPDOWN)
     show(main)
     return {"main": main, "edit": message, "number": number}
 

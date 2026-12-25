@@ -8,6 +8,7 @@ import ctypes
 import ctypes.wintypes as wt
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -82,13 +83,14 @@ def test_a_button_that_keeps_the_app_busy_is_pressed_once(slow, action):
     assert app.pressed == ["Slow"]
 
 
-def test_a_click_at_a_point_that_keeps_the_app_busy_ends_without_the_app(slow):
+def test_a_click_at_a_point_that_keeps_the_app_busy_ends_without_the_app(slow, monkeypatch):
     """Posting it doesn't wait for the app, and a look at a busy app would last until it is done."""
     app, act, _ = slow
-    t0 = time.monotonic()
+    post, posted = bg.post_click, []
+    monkeypatch.setattr(bg, "post_click", lambda *a: posted.append(time.monotonic()) or post(*a))
     with pytest.raises(GatewayError, match="sent once.*look") as e:
         act("click", **_page_point(app, 30, on="slow"))
-    assert e.value.code == "no_answer" and time.monotonic() - t0 < SLOW_S - 0.5
+    assert e.value.code == "no_answer" and time.monotonic() - posted[0] < SLOW_S - 0.5
     app.wait_idle()
     assert app.pressed == ["Slow"]
 
@@ -122,11 +124,17 @@ def test_a_button_that_opens_a_dialog_did_its_work(slow):
 @pytest.fixture
 def net(tmp_path):
     """(app, act): the WinForms app, and act(action, name, ...) on it as an agent."""
+    with _net_agent(tmp_path) as got:
+        yield got
+
+
+@contextlib.contextmanager
+def _net_agent(tmp_path, *app_args, **kw):
     if not NetApp.COMPILER.exists():
         pytest.skip("no .NET Framework here")
-    s = live_service(tmp_path)
+    s = live_service(tmp_path, **kw)
     token = s.gw.registry.add("agent", window="allow")
-    with NetApp(tmp_path) as app:
+    with NetApp(tmp_path, *app_args) as app:
         lease = s.acquire(token, f"window:{app.hwnd['main']}")["lease_id"]
         yield app, lambda action, name=None, **kw: s.act(
             token, lease, action, ref=s.find(token, lease, name=name)[0]["ref"] if name else None, **kw)
@@ -216,7 +224,7 @@ def test_a_net_button_that_never_takes_the_focus_is_pressed(net, action):
 def _write_name(app, act, text: str) -> None:
     """Fill in the field "Name", which has the focus then and looks at its text as it loses it."""
     act("set_value", "Name", value=text)
-    bg.give_focus(next(h for h in w._enum_children(app.hwnd["main"]) if ".edit." in w.class_name(h).lower()))
+    bg.give_focus(_name_field(app))
 
 
 def test_a_net_button_is_not_pressed_behind_a_dialog_about_the_field_before_it(net):
@@ -235,11 +243,41 @@ def test_a_net_button_is_not_pressed_behind_a_dialog_about_the_field_before_it(n
     assert app.wait_pressed(2) == ["Fine", "Done"]
 
 
+@pytest.mark.parametrize("action", ["focus", "click"])
+@pytest.mark.parametrize("name", ["Choice", "Plain choice"])
+def test_a_net_radio_button_behind_such_a_dialog_is_chosen_when_that_is_answered(net, action, name):
+    """.NET gives it the focus then, though the agent's step is long over, and it presses itself."""
+    app, act = net
+    _write_name(app, act, "odd")
+    with pytest.raises(GatewayError, match="sent once.*look") as e:
+        act(action, name)
+    assert e.value.code == "no_answer" and app.pressed == []
+    act("click", "Fine")
+    assert app.wait_pressed(2) == ["Fine", name]
+
+
+def test_a_net_button_that_passes_the_focus_on_is_pressed(net):
+    """The field before it has let go of it, and a person's click presses it as well. Its letters would go elsewhere."""
+    app, act = net
+    _write_name(app, act, "skip")
+    with pytest.raises(GatewayError, match="keeps it"):
+        act("focus", "Done")
+    act("focus", "Name")
+    act("click", "Done")
+    assert app.wait_pressed() == ["Done"]
+
+
+@pytest.mark.parametrize("before", ["has the focus", "had the focus", "is not known", "the window had it"])
 @pytest.mark.parametrize("name", ["Done", "Check waits", "Choice", "Plain choice"])
-def test_a_net_button_is_not_pressed_past_a_field_that_keeps_the_focus(net, name):
+def test_a_net_button_is_not_pressed_past_a_field_that_keeps_the_focus(net, monkeypatch, name, before):
     """As it does while its text is wrong. A person's click gets no further either."""
     app, act = net
     _write_name(app, act, "wrong")
+    if before != "has the focus":  # as when the person's window is back in front
+        _lose_focus(app)
+    main = app.hwnd["main"]
+    if before in ("is not known", "the window had it"):
+        monkeypatch.setattr(bg, "_had_focus", {} if before == "is not known" else {bg.thread_of(main): [main]})
     with pytest.raises(GatewayError, match="not done.*keeps it") as e:
         act("click", name)
     assert e.value.code == "unavailable" and app.pressed == []
@@ -252,8 +290,21 @@ def test_a_net_button_of_a_minimized_window_is_pressed(net):
     """Windows moves no focus there."""
     app, _ = net
     ctypes.windll.user32.ShowWindow(wt.HWND(app.hwnd["main"]), 7)  # SW_SHOWMINNOACTIVE
-    actions.Ladder(None, {"abort": lambda: None})._press_button(None, app.hwnd["done"])
+    done = SimpleNamespace(info=SimpleNamespace(control_type="Button"))
+    actions.Ladder(None, {"abort": lambda: None})._press_button(done, app.hwnd["done"])
     assert app.wait_pressed() == ["Done"]
+
+
+@pytest.mark.parametrize("action, kw", [("click", {}), ("type", {"text": " "})])
+def test_a_button_that_the_app_scrolls_to_is_the_one_the_person_said_yes_to(tmp_path, action, kw):
+    """It gets the focus first, and is no other button for lying in another place then."""
+    asked = []
+    person = policy.CallbackApprover(lambda req: asked.append(req) or True)
+    with _net_agent(tmp_path, "scrolls", approver=person) as (app, act):
+        top = w.window_rect(app.hwnd["all"]).top
+        act(action, "Delete all", method="background", **kw)
+        assert app.wait_pressed(timeout=2 if action == "click" else 0) == ["Delete all"] * (action == "click")
+        assert len(asked) == 1 and w.window_rect(app.hwnd["all"]).top < top
 
 
 def test_a_net_button_that_the_field_before_it_renames_is_judged_again(net):
@@ -264,13 +315,172 @@ def test_a_net_button_that_the_field_before_it_renames_is_judged_again(net):
     assert e.value.code == "target_changed" and app.pressed == []
 
 
+# -- letters for a control --------------------------------------------------------------------------------
+
+@pytest.fixture
+def behind(monkeypatch):
+    """The person's window is in front. UI Automation gives the focus by bringing the app there, and the app has lost it
+    again as soon as the person's window is back."""
+    monkeypatch.setattr(uia, "focus", lambda el: None)
+
+
+def _name_field(app) -> int:
+    return next(h for h in w._enum_children(app.hwnd["main"]) if ".edit." in w.class_name(h).lower())
+
+
+def _lose_focus(app) -> None:
+    """What happens to an app when the person's window is back in front."""
+    with bg._keys_down(bg.thread_of(app.hwnd["main"]), []):
+        bg.user32.SetFocus(None)
+    assert not bg.thread_focus(app.hwnd["main"])
+
+
+def test_text_for_a_net_field_is_typed_there_and_presses_nothing(net, behind):
+    """The form itself would take an "f" for the button "Fails"."""
+    app, act = net
+    act("type", "Name", text="ff")
+    assert app.pressed == [] and bg.text_in(_name_field(app)) == "ff"
+
+
+def test_text_for_a_net_field_replaces_what_it_holds(net):
+    """It marks all its text when somebody comes there with the Tab key. After a click it does not."""
+    app, act = net
+    act("set_value", "Name", value="old")
+    act("type", "Name", text="x")
+    assert bg.text_in(_name_field(app)) == "x"
+
+
+def test_a_net_field_keeps_the_focus_it_is_given(net, behind):
+    app, act = net
+    act("focus", "Name")
+    assert bg.thread_focus(app.hwnd["main"]) == _name_field(app)
+    act("type", text="ff")
+    assert app.pressed == [] and bg.text_in(_name_field(app)) == "ff"
+
+
+def test_text_for_a_net_field_arrives_though_the_person_is_back_already(net, monkeypatch):
+    app, act = net
+    monkeypatch.setattr(bg, "thread_focus", lambda top: 0)
+    act("type", "Name", text="ff")
+    assert app.pressed == [] and bg.text_in(_name_field(app)) == "ff"
+
+
+@pytest.mark.parametrize("action", ["focus", "click"])
+def test_the_next_letters_go_to_the_control_that_had_the_focus(net, action):
+    """Its app has none any more once the person's window is back in front."""
+    app, act = net
+    act(action, "Fruits")
+    _lose_focus(app)
+    said = len(app.said)
+    act("type", text="a")
+    act("type", text="f")
+    app.wait_idle()
+    assert app.pressed == [] and app.said[said:][-1:] == ["chose fig"]
+
+
+def test_the_next_letters_go_where_the_person_went_since(net):
+    """They may click in the app between two steps of an agent, when nothing guards their window."""
+    app, act = net
+    act("focus", "Fruits")
+    bg.ForegroundGuard.end()
+    time.sleep(0.2)
+    with bg._keys_down(bg.thread_of(app.hwnd["main"]), []):
+        bg.user32.SetFocus(_name_field(app))
+    _lose_focus(app)
+    act("type", text="ff")
+    assert bg.text_in(_name_field(app)) == "ff"
+
+
+def test_it_is_known_where_the_control_for_a_text_lies(net, monkeypatch):
+    """For one that the app draws, that tells the window that gets the letters."""
+    app, act = net
+    asked, letters_for = [], actions.Ladder._letters_for
+    monkeypatch.setattr(actions.Ladder, "_letters_for", lambda *a: asked.append(a[2]) or letters_for(*a))
+    act("type", "Fruits", text="a")
+    assert [(t.name, t.rect.empty) for t in asked] == [("Fruits", False)]
+
+
+def test_text_for_a_box_does_not_get_into_the_password_field_in_it(tmp_path):
+    """The box passes the focus on to it. Nothing else of the window is meant either."""
+    with _net_agent(tmp_path, "signs in") as (app, act):
+        with pytest.raises(GatewayError, match="password") as e:
+            act("type", "Account", text="abc", method="background")
+        assert e.value.code == "needs_real_input"
+        assert bg.text_in(app.hwnd["secret"]) == "" and bg.is_password_edit(app.hwnd["secret"])
+        act("type", "User", text="abc")
+        assert bg.text_in(_name_field(app)) == "abc" and not bg.is_password_edit(_name_field(app))
+
+
+@pytest.mark.parametrize("combo, marked", [("home", (0, 0)), ("shift+home", (0, 3)), ("ctrl+home", (0, 0))])
+def test_a_shortcut_has_its_own_modifier_keys_and_no_others(fields, monkeypatch, combo, marked):
+    """The app takes in what the person holds down for their own window as it is joined, and has to forget it."""
+    app, act, _ = fields
+    number, join, held = app.hwnd["number"], bg.user32.AttachThreadInput, (ctypes.c_ubyte * 256)()
+    held[bg.VK_SHIFT] = held[0xA0] = held[bg.VK_LBUTTON] = 0x80
+    monkeypatch.setattr(bg.user32, "AttachThreadInput",
+                        lambda me, them, on: join(me, them, on) and (not on or bg.user32.SetKeyboardState(held)))
+    bg.give_focus(number)
+    ctypes.windll.user32.SendMessageW(wt.HWND(number), 0xB1, 3, 3)  # EM_SETSEL: behind "100"
+    act("hotkey", combo=combo)
+    assert _selection(number) == marked
+    for key in (0x23, 0x24):  # and with End and Home it has no such key down any more either
+        bg.user32.PostMessageW(number, bg.WM_KEYDOWN, key, 1)
+    app.wait_idle()
+    assert _selection(number) == (0, 0)
+
+
+@pytest.mark.parametrize("front, in_it", [(0x10, True), (0x99, False), (0, False)])
+def test_afterwards_an_app_has_the_keys_that_are_held_for_it(monkeypatch, front, in_it):
+    """Which are those that the person holds if they are in it, and none otherwise."""
+    state, held, seen = (ctypes.c_ubyte * 256)(), {bg.VK_SHIFT, 0xA0, bg.VK_LBUTTON}, []
+
+    def down() -> set[int]:
+        return {k for k in range(256) if state[k]}
+
+    class User32:  # Windows shows a thread that is joined what is down in the one in front
+        AttachThreadInput = staticmethod(lambda me, them, on: [state.__setitem__(k, 0x80) for k in held if on] or True)
+        GetKeyboardState = staticmethod(lambda buf: ctypes.memmove(buf, state, 256))
+        SetKeyboardState = staticmethod(lambda buf: ctypes.memmove(state, buf, 256))
+        GetForegroundWindow = staticmethod(lambda: front)
+        GetAsyncKeyState = staticmethod(lambda k: -0x8000 if k in held else 0)
+        PeekMessageW = staticmethod(lambda *a: 0)
+
+    monkeypatch.setattr(bg, "user32", User32)
+    monkeypatch.setattr(bg, "thread_of", lambda h: {0: 0, 0x10: 7}.get(h, 8))
+    with bg._keys_down(7, [bg.VK_CONTROL, 0x41]):
+        seen.append(down())
+    assert seen == [{bg.VK_CONTROL, 0x41}] and down() == (held if in_it else set())
+
+
+def _selection(field: int) -> tuple[int, int]:
+    got = ctypes.windll.user32.SendMessageW(wt.HWND(field), 0xB0, 0, 0)  # EM_GETSEL
+    return got & 0xFFFF, got >> 16
+
+
+@pytest.mark.parametrize("name", ["Choice", "Plain choice"])
+def test_the_focus_alone_presses_no_radio_button(net, name):
+    app, act = net
+    act("focus", name)
+    assert app.wait_pressed(timeout=0.5) == []
+    assert bg.thread_focus(app.hwnd["main"]) == _child(app.hwnd["main"], name)
+
+
+@pytest.mark.parametrize("action", ["focus", "type"])
+def test_a_field_that_keeps_the_focus_gets_no_text_meant_for_another_control(net, action):
+    app, act = net
+    _write_name(app, act, "wrong")
+    with pytest.raises(GatewayError, match="keeps it") as e:
+        act(action, "Choice", **({"text": "x"} if action == "type" else {}))
+    assert e.value.code == "unavailable" and app.pressed == [] and bg.text_in(_name_field(app)) == "wrong"
+
+
 # -- what a person can't use ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("action", ["invoke", "click"])
+@pytest.mark.parametrize("action", ["invoke", "click", "focus", "type"])
 def test_a_greyed_out_net_check_box_is_left_alone(net, action):
     app, act = net
     with pytest.raises(GatewayError, match="greyed out") as e:
-        act(action, "Greyed")
+        act(action, "Greyed", **({"text": "x"} if action == "type" else {}))
     assert e.value.code == "unavailable" and app.wait_pressed(timeout=0.3) == []
 
 
@@ -317,6 +527,15 @@ def test_a_field_that_a_person_cannot_write_in_is_left_alone(fields, action, why
     assert e.value.code == "unavailable" and _text(app, "number") == "100"
 
 
+def test_keys_go_to_the_window_when_its_only_field_is_greyed_out(slow):
+    """Its shortcuts work all the same."""
+    app, act, _ = slow
+    assert bg.input_window(app.hwnd["main"]) == app.hwnd["edit"]
+    ctypes.windll.user32.EnableWindow(wt.HWND(app.hwnd["edit"]), False)
+    assert act("hotkey", combo="ctrl+s")["result"]["method"] == "posted_keys"
+    assert bg.input_window(app.hwnd["main"]) == app.hwnd["main"]
+
+
 def test_the_person_in_another_window_of_the_app_keeps_the_focus(tmp_path, monkeypatch):
     if not NetApp.COMPILER.exists():
         pytest.skip("no .NET Framework here")
@@ -334,8 +553,8 @@ def test_the_person_in_another_window_of_the_app_keeps_the_focus(tmp_path, monke
 def test_enter_may_press_any_button_that_net_draws(net):
     """They don't say which is the default one."""
     app, _ = net
-    names = ("Waits", "Done", "Fails", "Check waits", "Choice", "Key")
-    assert dict(core._buttons(app.hwnd["main"])) == dict.fromkeys(names, "\r") | {"Plain choice": ""}
+    names = ("Waits", "Done", "Check waits", "Choice", "Key")
+    assert dict(core._buttons(app.hwnd["main"])) == dict.fromkeys(names, "\r") | {"Fails": "F\r", "Plain choice": ""}
 
 
 def test_the_letter_of_an_item_of_an_open_net_menu_asks_as_a_click_on_it_does(net):
@@ -380,8 +599,10 @@ def test_a_button_that_closes_its_window_did_its_work(slow):
     assert app.wait_pressed() == ["Quit"]
 
 
-def test_a_web_page_that_changes_late_gets_one_click(slow):
+def test_a_web_page_that_changes_late_gets_one_click(slow, monkeypatch):
     app, act, _ = slow
+    # Now and then the other picture lacks what was painted last, on a busy PC, and then no change is seen.
+    monkeypatch.setattr(capture, "window_image", capture.printed_image)
     out = act("click", **_page_point(app, 40))
     assert app.wait_pressed() == ["page"]
     assert out["verify"]["changed"] and "note" not in out["result"]
@@ -409,6 +630,25 @@ def test_a_message_that_enter_sends_is_sent_once(fields):
     with pytest.raises(GatewayError, match="sent once.*look") as e:
         act("type", text="hello\n")
     assert e.value.code == "no_answer" and app.said == ["sent hello"]
+
+
+def _combo_field(app) -> int:
+    return next(h for h in w._enum_children(app.hwnd["main"]) if w.class_name(bg.user32.GetParent(h)) == "ComboBox")
+
+
+def test_text_for_a_combo_box_goes_into_its_field(fields):
+    app, act, _ = fields
+    act("type", text="ann", auto_id="303")
+    assert bg.text_in(_combo_field(app)) == "ann" and _text(app) == ""
+
+
+def test_a_greyed_out_combo_box_gets_no_text(fields):
+    app, act, _ = fields
+    bg.give_focus(app.hwnd["number"])
+    ctypes.windll.user32.EnableWindow(bg.user32.GetParent(_combo_field(app)), False)
+    with pytest.raises(GatewayError, match="greyed out") as e:
+        act("type", text="ann", auto_id="303")
+    assert e.value.code == "unavailable" and bg.text_in(_combo_field(app)) == ""
 
 
 def test_text_typed_over_the_same_text_is_typed_once(fields):

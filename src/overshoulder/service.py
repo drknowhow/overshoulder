@@ -488,14 +488,13 @@ class Service:
             if action == "invoke":
                 out = ladder.invoke(_need(el, action), t)
             elif action == "toggle":
-                out = ladder.pattern("uia_toggle", lambda: {"toggle": uia.toggle(_need(el, action))},
-                                     ladder._window(el))
+                out = ladder.pattern("uia_toggle", lambda: {"toggle": uia.toggle(_need(el, action))}, el)
             elif action == "select":
                 out = ladder.select(_need(el, action))
             elif action == "set_value":
                 out = ladder.set_value(_need(el, action), value or "")
             elif action == "focus":
-                out = ladder.pattern("uia_focus", lambda: uia.focus(_need(el, action)), ladder._window(el))
+                out = ladder.pattern("uia_focus", lambda: uia.give_focus(_need(el, action)), el)
             elif action == "activate":
                 if scope.kind != "window":
                     raise ValueError("activate needs a window scope")
@@ -512,7 +511,7 @@ class Service:
                 out = ladder.press(el, t, button="right" if action == "right_click" else "left",
                                    count=2 if action == "double_click" else 1)
             elif action == "type":
-                out = ladder.type_text(el, text or "")
+                out = ladder.type_text(el, text or "", t)
             else:  # hotkey
                 out = ladder.hotkey(combo or "")
             return out.to_dict()
@@ -596,7 +595,8 @@ class Service:
                 hwnd = over
             return Target("element", rect=st["rect"], name=st["name"], control_type=st["type"],
                           automation_id=st["auto_id"], is_password=st["password"], pid=st["pid"],
-                          hwnd=hwnd, ref=ref, own_window=lambda: uia.window_of(el) not in (0, hwnd),
+                          hwnd=hwnd, control=uia.control_window(el), ref=ref,
+                          own_window=lambda: uia.window_of(el) not in (0, hwnd),
                           texts=lambda: uia.texts_in(el.info.element))
 
         t = fresh()

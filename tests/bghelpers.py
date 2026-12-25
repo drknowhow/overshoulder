@@ -252,7 +252,7 @@ class NetApp(Win32App):
     COMPILER = FRAMEWORK / "csc.exe"
 
     def __init__(self, folder: Path, *args):
-        self.on_desk = False
+        self.on_desk = "on desk" in args
         exe = folder / Path(self.SOURCE).with_suffix(".exe")
         if not exe.exists():
             subprocess.run([self.COMPILER, "/nologo", f"/out:{exe}",

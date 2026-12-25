@@ -132,15 +132,18 @@ class Ladder:
         with guard:
             return fn()
 
-    def _send(self, name: str, hwnd: int, fn, control: int = 0):
+    def _send(self, name: str, hwnd: int, fn, control: int = 0, el=None):
         """Run one background method on a window, or on a control in it that is a window too, once, after the
-        gateway's checks. _NotSent means that it reached nothing. If something went out and nothing says what became
-        of it, NoAnswer ends the action, and so does Unavailable, where a person's mouse and keys get no further."""
+        gateway's checks. el: the element it is for. _NotSent means that it reached nothing. If something went out and
+        nothing says what became of it, NoAnswer ends the action, and so does Unavailable, where a person's mouse and
+        keys get no further."""
         if not self._answers(hwnd, bg.ANSWER_S):
             raise AppBusy(f"it has not answered for {bg.ANSWER_S:g} s")
         self._gate()
         try:
             bg.require_open(control or hwnd)
+            if uia.greyed_out(el):
+                raise bg.Unavailable(bg.GREYED_OUT)
             result = self._guarded(hwnd, fn)
         except (GatewayError, ValueError):  # stopped on the way, or a value the control can't take
             raise
@@ -204,7 +207,8 @@ class Ladder:
 
     def _gate(self) -> None:
         """The gateway's checks again, right before a driver call that changes something (Gateway._gate).
-        Without a gateway (unit tests of the ladder alone) the stop check stands in for it."""
+        Without a gateway (unit tests of the ladder alone) the stop check stands in for it. An app may scroll to a
+        control that gets the focus, so from then on (p["focused"]) its place is no part of them."""
         (self.p.get("gate") or self.p["abort"])()
 
     def _attempt(self, name: str, ok: bool, detail: str = "") -> None:
@@ -289,7 +293,7 @@ class Ladder:
                 pattern = getattr(uia, PATTERNS[name])  # looked up per call, so a patched uia function is used
                 hwnd, fn = self._window(el), lambda f=pattern: f(el)
             try:
-                self._send(name, hwnd, fn, native)
+                self._send(name, hwnd, fn, native, el)
             except _NotSent:
                 continue
             self._attempt(name, True)
@@ -300,14 +304,26 @@ class Ladder:
         """Windows' own buttons take the focus when they get the message, as from a click. Those of a toolkit such as
         WinForms leave that out, so they get it first."""
         cls, press = w.class_name(hwnd).lower(), bg.click_button
-        if cls != "button" and bg.give_focus(hwnd):
+        kind = getattr(el.info, "control_type", None) or ""
+        if cls != "button" and bg.give_focus(hwnd, kind, to_press=True):
+            self.p["focused"] = True
             self._gate()  # the app has checked and stored what was typed, and may have changed the button with that
             if judge := self.p.get("judge"):
                 judge()
             bg.require_open(hwnd)
-            if cls.startswith("windowsforms10.button.") and getattr(el.info, "control_type", None) == "Button":
+            if cls.startswith("windowsforms10.button.") and kind == "Button":
                 press = uia.default_action
         press(hwnd)
+
+    def _where_now(self, target):
+        """The target in the place that it is in now: an app may scroll to a control that gets the focus."""
+        if not self.p.get("focused") or target is None or target.revalidate is None:
+            return target
+        if (now := target.revalidate()) is None:
+            raise TargetStale(f"{target.name!r} is gone; observe again")
+        if judge := self.p.get("judge"):
+            judge()
+        return now
 
     def invoke(self, el, target=None) -> Outcome:
         done = self._rungs(el, ["button_message", "uia_invoke", "uia_toggle", "uia_select"])
@@ -337,6 +353,7 @@ class Ladder:
                 rungs += ["uia_invoke", "uia_toggle", "uia_select"]
         if rungs and (done := self._rungs(el, rungs)) is not None:
             return done
+        target = self._where_now(target)
         x, y = target.point()
         if self.method != "input":
             top = self._shown_in(self.window_of(target), el, menus=count == 1)
@@ -345,7 +362,7 @@ class Ladder:
             region = Rect(x - REGION, y - REGION, x + REGION, y + REGION)
             before = capture.window_image(top, region)
             try:
-                self._send("posted_click", top, lambda: bg.post_click(top, x, y, button, count), self._native(el))
+                self._send("posted_click", top, lambda: bg.post_click(top, x, y, button, count), self._native(el), el)
                 return self._posted("posted_click", top, region, before)
             except _NotSent as e:
                 self._no_background_left(str(e))
@@ -409,27 +426,26 @@ class Ladder:
         self._borrowed(b, "real_drag")
         return self._done("real_drag", background=False)
 
-    def type_text(self, el, text: str) -> Outcome:
+    def type_text(self, el, text: str, target=None) -> Outcome:
         if self.method == "input":
             return self._real_type(el, text)
-        top = el.root_hwnd if el is not None else getattr(getattr(self.scope, "binding", None), "hwnd", 0)
-        hwnd = 0
+        top = getattr(getattr(self.scope, "binding", None), "hwnd", 0)
         if el is not None:
-            native = getattr(el.info, "handle", None) or 0
-            if native and bg.is_edit_class(native):
-                hwnd = native
-            elif why := self._not_focused(el):
+            hwnd, why = self._letters_for(el, target)
+            if why:
                 self._attempt("posted_chars", False, why)
                 self._no_background_left(f"posted text goes to whatever has the focus, and {why}")
                 return self._real_type(el, text)
-        if not hwnd:
-            hwnd = (self._judged_window() if el is None else 0) or (self.focus_window(top) if top else 0)
+        else:
+            hwnd = self._judged_window() or (self.focus_window(top) if top else 0)
         if not hwnd and getattr(self.scope, "binding", None) is None:
             hwnd = self.focus_window(w.foreground())  # screen scope: the foreground app's focus
         if not hwnd:
             self._no_background_left("no window to send keys to")
             return self._real_type(el, text)
         self.p["background_target"](hwnd, typing=True)
+        if el is not None and (judge := self.p.get("judge")):
+            judge(hwnd)  # only now it is known which window gets them
         why = ""
         if bg.is_chromium(hwnd) and not self._scope_in_front():
             # Measured on VS Code: once a Chromium window has been active and lost the foreground, posted
@@ -474,16 +490,36 @@ class Ladder:
         self._no_background_left(why)
         return self._real_type(el, text)
 
-    def _not_focused(self, el) -> str:
-        """Give a field the focus inside its window, where posted characters go. Returns why they might go to
-        another control all the same, "" if they can't."""
-        self._gate()
+    def _letters_for(self, el, target) -> tuple[int, str]:
+        """(the window that letters for an element go to, ""), or (0, why they might reach another control). It is the
+        control itself, or the window in which the app draws it. No other field of the app is meant, nor the app's main
+        window, where a letter could press a button."""
+        native, top, own = self._native(el), self._window(el), uia.control_window(el)
+        if native and bg.is_edit_class(native):
+            return native, ""  # it takes them without the focus
+        if why := self._not_focused(el, own):
+            return 0, why
+        if own:  # a box passes the focus on to a control in it, and nobody can tell which one it has drawn itself
+            to = bg.letters_to(own)
+            return (to, "") if uia.password_rects(to) == [] else (0, "that may be a password field of the window")
+        if native == top or w.class_name(top) in bg.HOSTS:
+            return self.focus_window(top), ""
+        focus, now = bg.focus_of(top), self._where_now(target)
+        shown = now is not None and now.rect is not None and not now.rect.empty
+        if shown and not (focus and uia.has_focus(el)):
+            return bg.deepest_child_at(top, *now.point()), ""
+        return focus or top, ""
+
+    def _not_focused(self, el, own: int) -> str:
+        """Give an element the focus inside its window. Returns why letters might go to another control all the same, ""
+        if they can't. own: the window it is itself, to which they are sent."""
         try:
-            self._guarded(self._window(el), lambda: uia.focus(el))
-        except bg.NoAnswer as e:
-            raise self._no_answer("uia_focus", str(e)) from e
-        except Exception as e:
-            return f"this control did not take it ({type(e).__name__})"
+            self._send("uia_focus", self._window(el), lambda: uia.give_focus(el), own, el)
+        except _NotSent as e:
+            return f"this control did not take it ({type(e.__cause__).__name__})"
+        self.p["focused"] = True
+        if own:
+            return ""
         time.sleep(0.15)
         if bg.root_of(self.focus_window(self._window(el))) != self._window(el):
             return "another window of the app has it"
@@ -512,6 +548,7 @@ class Ladder:
                 except Exception as e:
                     raise PatternUnsupported(f"this control did not take the focus ({type(e).__name__}), so the text "
                                              "would go to another one; use the ref of the field itself") from e
+                self.p["focused"] = True
                 b.abort()  # the focus can take a while, and they may be back
                 inp.pause(0.15, b.abort)
             self._gate()
@@ -541,7 +578,7 @@ class Ladder:
                         continue
                 hwnd, fn = self._window(el), lambda f=setter, a=arg: f(el, a)
             try:
-                self._send(name, hwnd, fn, native)
+                self._send(name, hwnd, fn, native, el)
             except _NotSent:
                 continue
             self._attempt(name, True)
@@ -574,11 +611,11 @@ class Ladder:
         self._borrowed(b, "real_keys")
         return self._done("real_keys", background=False)
 
-    def pattern(self, name: str, fn, hwnd: int = 0) -> Outcome:
-        """toggle / focus through UI Automation on a control in the window hwnd, with the foreground guard. A
-        control without the pattern is refused with pattern_unsupported."""
+    def pattern(self, name: str, fn, el=None) -> Outcome:
+        """toggle / focus through UI Automation on a control, with the foreground guard. One without the pattern is
+        refused with pattern_unsupported."""
         try:
-            result = self._send(name, hwnd, fn)
+            result = self._send(name, self._window(el), fn, uia.control_window(el), el)
         except _NotSent as e:
             if type(e.__cause__).__name__ != "NoPatternInterfaceError":
                 raise GatewayError(f"the control refused {name} ({type(e.__cause__).__name__}: {e})") from e

@@ -1,5 +1,6 @@
 import subprocess
 import sys
+from dataclasses import replace
 
 import pytest
 
@@ -81,6 +82,7 @@ def env(monkeypatch):
     monkeypatch.setattr(A.inp, "hotkey", calls.hook("real_keys"))
     monkeypatch.setattr(A.time, "sleep", lambda s: None)
     monkeypatch.setattr(A.bg, "is_chromium", lambda h: False)
+    monkeypatch.setattr(A.uia, "password_rects", lambda h: [])
     monkeypatch.setattr(A.bg, "answers", lambda h, timeout_s=None: True)
     monkeypatch.setattr(A, "LANDED_WAIT_S", 0.0)
 
@@ -151,8 +153,8 @@ class Wrapped:
         self.Invoke = self.Toggle = self.Select = self.SetValue = fails
 
 
-# A time-out, a broken connection, a control gone during the call, an error that says nothing.
-NO_PROPER_ANSWER = [0x80131505, 0x800706BE, 0x80040201, 0x80004005]
+# A time-out, a broken connection, a control gone during the call, an error that says nothing, and one in its own code.
+NO_PROPER_ANSWER = [0x80131505, 0x800706BE, 0x80040201, 0x80004005, 0x80020009]
 # What a .NET app also says when the button's own code raised, for which it had to run first.
 RAN_AND_FAILED = [0x80131509, 0x80070005, 0x80070057, 0x80131515, 0x80004001, 0x80004002]
 
@@ -181,7 +183,20 @@ def test_a_value_that_was_refused_leaves_the_next_method_free(env, monkeypatch, 
         A.Ladder(FakeScope(), p, "auto").set_value(object(), "5")
 
 
-@pytest.mark.parametrize("hresult", [0x80040200, 0x80040204, 0x80010001])
+@pytest.mark.parametrize("act", [
+    lambda L: L.invoke(object()), lambda L: L.select(object()), lambda L: L.set_value(object(), "5"),
+    lambda L: L.press(object(), Target("element", rect=Rect(0, 0, 10, 10), control_type="Button"))])
+def test_a_control_that_says_it_takes_no_input_now_is_left_alone(env, monkeypatch, act):
+    """Greyed out, or a field that can only be read. No other method may get past that."""
+    calls, p = env
+    monkeypatch.setattr(A.bg, "post_click", calls.hook("posted_click"))
+    monkeypatch.setattr(A.uia, "_wrapper", lambda el: Wrapped(0x80040200))
+    with pytest.raises(Unavailable, match="greyed out.*only be read"):
+        act(A.Ladder(FakeScope(), p, "auto"))
+    assert not {"posted_click", "borrow"} & set(calls)
+
+
+@pytest.mark.parametrize("hresult", [0x80040204, 0x80010001])
 def test_a_control_that_refused_leaves_the_next_method_free(env, monkeypatch, hresult):
     calls, p = env
     monkeypatch.setattr(A.uia, "_wrapper", lambda el: Wrapped(hresult))
@@ -228,6 +243,7 @@ def test_a_click_that_broke_off_half_way_is_not_sent_again(monkeypatch):
     monkeypatch.setattr(bg, "user32", type("U", (), {"PostMessageW": staticmethod(post)}))
     monkeypatch.setattr(bg, "deepest_child_at", lambda top, x, y: top)
     monkeypatch.setattr(bg, "_client_lparam", lambda h, x, y: 0)
+    monkeypatch.setattr(bg, "_takes_the_keys", lambda h: None)
     with pytest.raises(bg.NoAnswer):
         bg.post_click(0x10, 5, 5)
     monkeypatch.setattr(bg, "user32", type("U", (), {"PostMessageW": staticmethod(lambda *a: False)}))
@@ -411,6 +427,96 @@ def test_text_is_posted_only_when_the_field_has_the_focus(env, monkeypatch, why)
     assert "posted_chars" not in calls
 
 
+@pytest.mark.parametrize("el, focus, says_so, goes_to", [
+    ("control", 0, False, 0x40),  # the person's window is in front again, and the app has no focus any more
+    ("control", 0x20, True, 0x40),
+    ("control", 0x41, False, 0x41),  # the field inside a combo box
+    ("drawn", 0, False, 0x30),
+    ("drawn", 0x20, False, 0x30),
+    ("drawn", 0x31, False, 0x30),
+    ("drawn", 0x20, True, 0x20),
+    ("nowhere", 0, False, 0x10),
+    ("window", 0, False, 0x20),  # as when no ref is given
+    ("in a browser", 0, False, 0x20)])
+def test_letters_go_to_the_control_they_are_for(env, monkeypatch, el, focus, says_so, goes_to):
+    """And not to the only text field of the window or, where a letter could press a button, to the window itself."""
+    calls, p = env
+    sent = []
+    p["focus_now"] = lambda: {"password": False}
+    monkeypatch.setattr(A.bg, "post_text", lambda h, text, abort=None: sent.append(h))
+    monkeypatch.setattr(A.bg, "root_of", lambda h: 0x10)
+    monkeypatch.setattr(A.bg, "thread_focus", lambda top: focus)
+    monkeypatch.setattr(A.bg.user32, "IsChild", lambda parent, h: h == parent + 1)
+    monkeypatch.setattr(A.w, "class_name", lambda h: "Chrome_WidgetWin_1" if el == "in a browser" else "Any")
+    monkeypatch.setattr(A.uia, "give_focus", lambda el: None)
+    monkeypatch.setattr(A.uia, "has_focus", lambda el: says_so)
+    monkeypatch.setattr(A.Ladder, "_read", staticmethod(lambda el, h: None))
+    rect = Rect(0, 0, 0, 0) if el == "nowhere" else Rect(5, 5, 25, 15)
+    of = {"control": NativeEl(0x40), "window": NativeEl(0x10)}.get(el, Field())
+    A.Ladder(FakeScope(), p, "background").type_text(of, "x", Target("element", rect=rect))
+    assert sent == [goes_to]
+
+
+@pytest.mark.parametrize("password", [[Rect(5, 5, 25, 15)], None])
+def test_letters_for_a_box_do_not_go_where_a_password_may_be(env, monkeypatch, password):
+    """The box has passed the focus on to a field in it, or draws one."""
+    calls, p = env
+    monkeypatch.setattr(A.bg, "post_text", calls.hook("posted_chars"))
+    monkeypatch.setattr(A.bg, "root_of", lambda h: 0x10)
+    monkeypatch.setattr(A.uia, "give_focus", lambda el: None)
+    monkeypatch.setattr(A.uia, "password_rects", lambda h: password)
+    with pytest.raises(A.NeedsRealInput, match="may be a password field"):
+        A.Ladder(FakeScope(), p, "background").type_text(NativeEl(0x40), "abc", BUTTON)
+    assert "posted_chars" not in calls
+
+
+def test_letters_are_judged_by_the_window_that_gets_them(env, monkeypatch):
+    calls, p = env
+    asked = []
+
+    def judge(hwnd):
+        asked.append(hwnd)
+        raise TargetChanged("changed")
+
+    monkeypatch.setattr(A.bg, "root_of", lambda h: 0x10)
+    monkeypatch.setattr(A.uia, "give_focus", lambda el: None)
+    p["judge"] = judge
+    with pytest.raises(TargetChanged):
+        A.Ladder(FakeScope(), p, "auto").type_text(NativeEl(0x40), "x")
+    assert asked == [0x40] and not MUTATIONS & set(calls) and "borrow" not in calls
+
+
+@pytest.mark.parametrize("own, is_one", [(0x40, True), (0x10, False), (0x50, False), (0x60, False), (None, False)])
+def test_a_control_that_is_a_window_is_known(monkeypatch, own, is_one):
+    """The window itself is none, nor an open list, which is a window of its own, nor the page in a browser."""
+    monkeypatch.setattr(A.bg, "root_of", lambda h: 0x50 if h == 0x50 else 0x10)
+    monkeypatch.setattr(A.bg, "is_chromium", lambda h: h == 0x60)
+    assert A.uia.control_window(NativeEl(own)) == (own if is_one else 0)
+    assert A.uia.control_window(Field()) == A.uia.control_window(None) == 0
+
+
+@pytest.mark.parametrize("own, focusable, inside, ways", [
+    (0x40, True, True, ["inside"]), (0x40, True, False, ["inside", "in front"]),
+    (0x40, True, bg.BackgroundUnsupported("no"), ["inside", "in front"]),
+    (0x40, False, True, ["in front"]), (0, True, True, ["in front"])])
+def test_the_focus_moves_inside_the_app_where_it_can(monkeypatch, own, focusable, inside, ways):
+    """The other way brings the app in front. It is for what is no window, takes no focus or can't be reached."""
+    el, went = NativeEl(own), []
+    el.info.element = type("E", (), {"CurrentIsKeyboardFocusable": focusable})
+
+    def give(hwnd, kind):
+        went.append("inside")
+        if isinstance(inside, Exception):
+            raise inside
+        return inside
+
+    monkeypatch.setattr(A.uia, "control_window", lambda e: own)
+    monkeypatch.setattr(A.uia, "focus", lambda e: went.append("in front"))
+    monkeypatch.setattr(A.bg, "give_focus", give)
+    A.uia.give_focus(el)
+    assert went == ways
+
+
 def test_real_keys_need_the_fields_own_window_in_front(env, monkeypatch):
     calls, p = env
     monkeypatch.setattr(A.uia, "focus", lambda el: None)
@@ -421,6 +527,17 @@ def test_real_keys_need_the_fields_own_window_in_front(env, monkeypatch):
     with pytest.raises(PatternUnsupported, match="focus"):
         A.Ladder(FakeScope(), p, "input").type_text(Field(), "abc")
     assert "real_typing" not in calls
+
+
+def test_the_gate_knows_that_a_field_has_got_the_focus_for_real_keys(env, monkeypatch):
+    """The app may have scrolled to it, so it may be in another place than when it was approved."""
+    calls, p = env
+    seen = []
+    p["gate"] = lambda: seen.append(p.get("focused"))
+    monkeypatch.setattr(A.uia, "focus", lambda el: None)
+    monkeypatch.setattr(A.bg, "root_of", lambda h: 0x10)
+    A.Ladder(FakeScope(), p, "input").type_text(Field(), "abc")
+    assert seen == [True] and "real_typing" in calls
 
 
 def test_slow_app_is_given_time_before_concluding_nothing_arrived(env, monkeypatch):
@@ -656,9 +773,10 @@ def test_partial_text_is_waited_for_not_reported_as_garbled(env, monkeypatch):
 
 class NativeEl:
     """A UI Automation element backed by a Win32 window handle."""
+    root_hwnd = 0x10
 
     def __init__(self, handle):
-        self.info = type("Info", (), {"handle": handle})()
+        self.info = type("Info", (), {"handle": handle, "control_type": ""})()
 
 
 def test_win32_buttons_are_pressed_with_bm_click_before_ui_automation(env, monkeypatch):
@@ -708,7 +826,7 @@ def test_a_press_is_checked_again_when_the_focus_moved_before_it(env, monkeypatc
     def refuse():
         raise TargetChanged("changed")
 
-    def give_focus(hwnd):
+    def give_focus(hwnd, kind, to_press):
         if check == "closed":
             monkeypatch.setattr(A.w, "closed_to_input", lambda h: h)
         else:
@@ -724,19 +842,72 @@ def test_a_press_is_checked_again_when_the_focus_moved_before_it(env, monkeypatc
     assert "bm_click" not in calls and "uia_invoke" not in calls
 
 
-@pytest.mark.parametrize("press", [
-    lambda L: L.invoke(NativeEl(0x40)),
-    lambda L: L.press(NativeEl(0x40), Target("element", rect=Rect(0, 0, 10, 10), control_type="Button")),
-    lambda L: L.press(None, POINT),
-])
-def test_what_keeps_a_person_out_keeps_every_method_out(env, monkeypatch, press):
+BUTTON = Target("element", rect=Rect(0, 0, 10, 10), control_type="Button")
+
+
+@pytest.mark.parametrize("gone", [False, True])
+def test_a_click_goes_to_where_the_app_has_scrolled_the_button(env, monkeypatch, gone):
+    """It did when the button got the focus, after which nothing but a click by position works on this one."""
+    calls, p = env
+    clicked, now = [], None if gone else replace(BUTTON, rect=Rect(100, 200, 110, 210))
+    p["judge"] = calls.hook("judged")
+    monkeypatch.setattr(A.bg, "is_button", lambda h: True)
+    monkeypatch.setattr(A.bg, "give_focus", lambda *a, **k: True)
+    monkeypatch.setattr(A.bg, "post_click", lambda top, x, y, *a: clicked.append((x, y)))
+    for module, name in ((A.bg, "click_button"), (A.uia, "invoke"), (A.uia, "toggle"), (A.uia, "select")):
+        monkeypatch.setattr(module, name, _no_pattern)
+    ladder = A.Ladder(FakeScope(), p, "background")
+    if gone:
+        with pytest.raises(TargetStale, match="gone"):
+            ladder.press(NativeEl(0x40), replace(BUTTON, revalidate=lambda: now))
+    else:
+        ladder.press(NativeEl(0x40), replace(BUTTON, revalidate=lambda: now))
+    assert clicked == ([] if gone else [(105, 205)]) and calls.count("judged") == 2 - gone
+
+
+def test_letters_go_to_where_the_app_has_scrolled_the_field(env, monkeypatch):
+    calls, p = env
+    p["focus_now"] = lambda: {"password": False}
+    places = []
+    monkeypatch.setattr(A.bg, "deepest_child_at", lambda top, x, y: places.append((x, y)) or 0x30)
+    monkeypatch.setattr(A.bg, "root_of", lambda h: 0x10)
+    monkeypatch.setattr(A.bg, "post_text", calls.hook("posted_chars"))
+    monkeypatch.setattr(A.uia, "give_focus", lambda el: None)
+    monkeypatch.setattr(A.uia, "has_focus", lambda el: False)
+    monkeypatch.setattr(A.Ladder, "_read", staticmethod(lambda el, h: None))
+    field = replace(BUTTON, control_type="Edit", revalidate=lambda: replace(BUTTON, rect=Rect(100, 200, 110, 210)))
+    A.Ladder(FakeScope(), p, "background").type_text(Field(), "x", field)
+    assert places == [(105, 205)] and "posted_chars" in calls
+
+
+class Drawn:
+    """An element that the app draws itself, greyed out."""
+
+    class info:  # noqa: N801
+        handle = None
+        control_type = "Button"
+        element = type("E", (), {"CurrentIsEnabled": 0})
+
+
+@pytest.mark.parametrize("closed, act", [
+    (True, lambda L: L.invoke(NativeEl(0x40))),
+    (True, lambda L: L.press(NativeEl(0x40), BUTTON)),
+    (True, lambda L: L.press(None, POINT)),
+    (False, lambda L: L.invoke(Drawn())),
+    (False, lambda L: L.press(Drawn(), BUTTON)),
+    (False, lambda L: L.press(Drawn(), BUTTON, button="right")),
+    (False, lambda L: L.select(Drawn())),
+    (False, lambda L: L.set_value(Drawn(), "5")),
+    (False, lambda L: L.type_text(Drawn(), "x", BUTTON)),
+    (False, lambda L: L.pattern("uia_toggle", lambda: A.uia.toggle(None), Drawn()))])
+def test_what_keeps_a_person_out_keeps_every_method_out(env, monkeypatch, closed, act):
     """One further down, or the real mouse, might get past it."""
     calls, p = _gated(env, monkeypatch)
     p["gate"] = lambda: None
     monkeypatch.setattr(A.bg, "is_button", lambda h: True)
-    monkeypatch.setattr(A.w, "closed_to_input", lambda h: h)
+    monkeypatch.setattr(A.w, "closed_to_input", lambda h: h if closed else 0)
     with pytest.raises(Unavailable, match="not done"):
-        press(A.Ladder(FakeScope(), p, "auto"))
+        act(A.Ladder(FakeScope(), p, "auto"))
     assert not MUTATIONS & set(calls) and "borrow" not in calls
 
 

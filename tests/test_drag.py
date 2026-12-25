@@ -294,6 +294,9 @@ class FakeUser32:
         self.down = bool(state[bg.VK_LBUTTON] & 0x80)
         return True
 
+    def GetForegroundWindow(self):  # noqa: N802
+        return 0
+
     def PostMessageW(self, hwnd, msg, wp, lp):  # noqa: N802
         self.posted.append((msg, lp & 0xFFFF, lp >> 16, self.down))
         return True
@@ -305,7 +308,9 @@ def posted(monkeypatch):
     monkeypatch.setattr(bg, "user32", fake)
     monkeypatch.setattr(bg, "deepest_child_at", lambda top, x, y: 0x30)
     monkeypatch.setattr(bg.w, "class_name", lambda h: "WindowsForms10.Window.8.app.0")
-    monkeypatch.setattr(bg, "thread_of", lambda h: 7)
+    monkeypatch.setattr(bg, "thread_of", lambda h: 7 if h else 0)
+    monkeypatch.setattr(bg, "root_of", lambda h: {0x99: 0x90}.get(h, 0x10))
+    monkeypatch.setattr(bg, "_had_focus", {7: [0x99]})  # in a dialog
     monkeypatch.setattr(bg, "_ensure_queue", lambda: None)
     monkeypatch.setattr(bg, "_client_lparam", lambda h, x, y: (y << 16) | x)
     monkeypatch.setattr(bg.time, "sleep", lambda s: None)
@@ -319,6 +324,7 @@ def test_posted_drag_releases_only_after_the_button_state_is_up(posted):
     assert all(m[3] for m in msgs[:-1])  # the press and every move see the button down ...
     assert msgs[-1] == (bg.WM_LBUTTONUP, 110, 70, False)  # ... and the release sees it up, at the drop
     assert posted.attached == [True, False] and not posted.down
+    assert bg._had_focus == {7: [0x99, 0x10]}  # the next keys go to the window that was dragged in
 
 
 def test_an_aborted_posted_drag_is_let_go_where_it_started(posted):

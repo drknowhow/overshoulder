@@ -1,3 +1,4 @@
+import contextlib
 import ctypes
 import json
 import sys
@@ -78,7 +79,7 @@ def ok_checks(**over):
                 foreground=lambda: PERSON_WINDOW, bring_forward=lambda h: True,
                 desk_state=lambda: ((7, 8), PERSON_WINDOW),
                 restore_desk=lambda s: {"cursor": True, "foreground": True}, hold_front=lambda *a: None,
-                person_watch=FakeWatch,
+                person_watch=FakeWatch, follow_focus=lambda: None,
                 left_open=lambda s, front: False,
                 window_processes=lambda h: ["app.exe"], pid_process=lambda pid: "app.exe",
                 dialog_text=lambda h: "", buttons=lambda h: [], menu_items=lambda h: [], file_dialog=lambda h: False,
@@ -265,6 +266,16 @@ def test_screen_scope_needs_approval_by_default(tmp_path):
         g.acquire(token, "screen:all")
     g.approver = policy.CallbackApprover(lambda req: req["kind"] == "lease")
     assert g.acquire(token, "screen:all")["lease_id"]
+
+
+def test_the_focus_is_followed_once_an_agent_has_a_window(tmp_path):
+    began = []
+    g = gateway_for_tests(tmp_path, checks=ok_checks(follow_focus=lambda: began.append(1)),
+                          scope_factory=lambda s: FakeScope())
+    token = g.registry.add("agent-a", window="allow")
+    assert not began
+    g.acquire(token, "window:16")
+    assert began
 
 
 def test_denied_grant_refuses_the_scope_kind(tmp_path):
@@ -1588,6 +1599,27 @@ def test_the_gate_holds_an_approved_action_to_what_was_approved(gw):
     assert ran == []
 
 
+@pytest.mark.parametrize("focused, change, goes_on", [
+    (True, {"rect": Rect(5, 5, 15, 15)}, True), (False, {"rect": Rect(5, 5, 15, 15)}, False),
+    (True, {"name": "Pay now"}, False), (True, {"rect": Rect(400, 400, 420, 420)}, False)])
+def test_an_approved_control_may_move_only_when_it_gets_the_focus(gw, focused, change, goes_on):
+    """The app scrolls to it then. It stays the one that was approved, in the same window."""
+    g, token, lease_id, _ = gw
+    t, state = _live_element()
+    _approving(g)
+    ran = []
+
+    def perform(_, p):
+        state.update(t=Target(**{**state["t"].__dict__, **change}))
+        p["focused"] = focused
+        p["gate"]()
+        ran.append(1)
+
+    with contextlib.nullcontext() if goes_on else pytest.raises((E.TargetChanged, E.TargetStale, sc.OutOfScope)):
+        g.run(token, lease_id, "invoke", perform, target=t)
+    assert ran == [1] * goes_on
+
+
 def test_an_approval_expires(gw, monkeypatch):
     g, token, lease_id, _ = gw
     t, _ = _live_element()
@@ -1967,12 +1999,34 @@ def test_the_control_with_the_focus_is_asked_whether_letters_are_its_own(gw):
     assert g.run(token, lease_id, "type", lambda t, p: "ok", params={"text": "nn"})["ok"]
     assert g.run(token, lease_id, "type", lambda t, p: "ok", params={"text": "nn"},
                  target=_on_screen("Pane", "Editor"))["ok"]
-    assert asked == [(0x11, None), (0x10, (20, 20))]
+    own = _on_screen("List", "Files", control=0x12)  # a window itself, to which they are sent
+    assert g.run(token, lease_id, "type", lambda t, p: "ok", params={"text": "nn"}, target=own)["ok"]
+    assert asked == [(0x11, None), (0x10, (20, 20)), (0x12, None)]
     g.checks.takes = lambda h, at=None: Takes.NOTHING
     assert g.run(token, lease_id, "type", lambda t, p: "ok", params={"text": "nn"})["ok"]  # it may be an editor
     g.checks.scope_focus = lambda s: {**DOC_FOCUS, "type": "List", "hwnd": 0x11}
     with pytest.raises(E.Denied, match="one at a time"):
         g.run(token, lease_id, "type", lambda t, p: None, params={"text": "nn"})
+
+
+@pytest.mark.parametrize("asked_before", [False, True])
+def test_letters_are_judged_again_once_it_is_known_which_window_gets_them(gw, asked_before):
+    """The control may hand the focus on to one inside it, which leaves them to the buttons of the window."""
+    g, token, lease_id, _ = gw
+    g.approver = policy.CallbackApprover(lambda req: True)
+    g.checks.buttons = lambda h: [("Delete", "D")]
+    g.checks.takes = lambda h, at=None: Takes.NOTHING if h == 0x13 or asked_before else Takes.LETTERS
+    own = _on_screen("List", "Files", control=0x12)
+
+    def send(target, params):
+        params["judge"](0x13)
+        return "sent"
+
+    if asked_before:
+        assert g.run(token, lease_id, "type", send, params={"text": "d"}, target=own)["result"] == "sent"
+    else:
+        with pytest.raises(E.TargetChanged):
+            g.run(token, lease_id, "type", send, params={"text": "d"}, target=own)
 
 
 # -- windows in which the app draws its controls ---------------------------------------------------

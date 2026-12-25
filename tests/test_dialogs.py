@@ -260,13 +260,13 @@ def test_enter_asks_for_the_ok_of_a_dialog_that_marks_no_default_button(press):
     assert app.wait_pressed() == ["OK"] and "'OK'" in person.asked[0]
 
 
-# A list takes the focus only together with the place in front of every other window.
-@pytest.mark.parametrize("by", ["the focus", pytest.param("its ref", marks=pytest.mark.desktop)])
+@pytest.mark.parametrize("by", ["the focus", "its ref"])
 def test_letters_for_a_list_box_are_its_own(press, by):
     app, s, token, lease, person = press
     [files] = [e["ref"] for e in s.observe(token, lease)["elements"] if e["type"] == "List"]
-    s.act(token, lease, "type", text="cc", method="background", **({"ref": files} if by == "its ref" else {}))
+    s.act(token, lease, "type", text="c", method="background", **({"ref": files} if by == "its ref" else {}))
     assert app.wait_pressed(timeout=0.3) == [] and person.asked == []
+    assert ctypes.windll.user32.SendMessageW(app.hwnd["files"], 0x188, 0, 0) == 1  # LB_GETCURSEL: "c.txt"
 
 
 def test_a_password_that_a_dialog_shows_is_never_read():

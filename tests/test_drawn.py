@@ -98,6 +98,15 @@ def test_text_for_a_field_is_typed_there(wpf):
     assert app.wait_pressed(timeout=0.5) == [] and agent.asked == [] and "Title: odd one by Jo" in app.said
 
 
+def test_a_shortcut_gets_there_with_its_ctrl(wpf):
+    """WPF looks for the left or the right key, as a keyboard has them."""
+    app, agent = wpf("Search")
+    agent.act("type", "Title", "Edit", text="one two")
+    agent.act("hotkey", combo="ctrl+a")
+    agent.act("type", text="Jo")
+    assert "Title: Jo" in app.said
+
+
 def test_text_that_wpf_would_drop_is_not_sent(wpf, monkeypatch):
     """With a window of the person's in front the field loses the focus as soon as it has it, and nothing arrives."""
     app, agent = wpf("Search")
@@ -169,6 +178,16 @@ def test_a_click_on_a_field_under_a_button_asks_for_the_button(wpf):
         agent.act("click", "Notes", "Edit")
     agent.act("click", "Title", "Edit")
     assert app.wait_pressed(timeout=0.5) == [] and len(agent.asked) == 1
+
+
+@pytest.mark.parametrize("action", ["click", "right_click", "invoke", "focus"])
+def test_a_greyed_out_button_gets_nothing(wpf, action):
+    """The app draws it, so Windows can't tell. A person's click there does nothing either."""
+    app, agent = wpf("Search")
+    agent.yes = True
+    with pytest.raises(E.Unavailable, match="greyed out"):
+        agent.act(action, "Discard draft", "Button")
+    assert app.wait_pressed(timeout=0.5) == []
 
 
 def test_a_dialog_the_app_draws_gets_a_name_but_no_yes(wpf):

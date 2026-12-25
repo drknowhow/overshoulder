@@ -7,12 +7,14 @@
 //     is a radio button, and so is "Plain choice", which Windows draws
 //     a text field "Name" looks at its text as it loses the focus. It keeps the focus if that is "wrong"; if it is
 //     "odd", it opens a dialog with "Fine" and lets the focus go when that is pressed; if it is "new", "Fails" is
-//     called "Delete it all" from then on
+//     called "Delete it all" from then on; if it is "skip", "Done" passes the focus on as soon as it gets it
 // It prints its window handles as one JSON line, then "pressed ..." for each press, and "mouse button down" or "up"
 // as the dialog of "Name" sees it, until stdin closes. Arguments:
 //     painted    a window with nothing but the painted buttons "Save", "Open" and "Delete"
 //     asks       an empty window and a dialog of it with the label "Details:", the question in a read-only field, a
 //                password field that is read-only too, "OK" and "Cancel"
+//     signs in   a field "User" and a box "Account" with a password field in it, which gets the focus of the box
+//     scrolls    a window too low for its button "Delete all", which it scrolls to when that gets the focus
 //     plain      without the visual styles that nearly every app switches on: its buttons are of another class then
 using System;
 using System.Drawing;
@@ -36,8 +38,10 @@ class Popup : ToolStripDropDownMenu {
 }
 
 class Quiet : Form {
+    public static bool OnDesk;  // an ordinary window that people see, and that may come in front
+
     protected Quiet() {
-        Rectangle all = SystemInformation.VirtualScreen;
+        Rectangle all = OnDesk ? new Rectangle(0, 300, 400, 0) : SystemInformation.VirtualScreen;
         Text = "Overshoulder test app (.NET)";
         FormBorderStyle = FormBorderStyle.FixedToolWindow;
         ShowInTaskbar = false;
@@ -48,7 +52,7 @@ class Quiet : Form {
     protected override bool ShowWithoutActivation { get { return true; } }
 
     protected override CreateParams CreateParams {
-        get { CreateParams p = base.CreateParams; p.ExStyle |= 0x08000000; return p; }  // WS_EX_NOACTIVATE
+        get { CreateParams p = base.CreateParams; if (!OnDesk) p.ExStyle |= 0x08000000; return p; }  // WS_EX_NOACTIVATE
     }
 
     protected static void Say(string line) { Console.WriteLine(line); Console.Out.Flush(); }
@@ -106,6 +110,27 @@ class Asks : Quiet {
     }
 }
 
+class SignsIn : Quiet {
+    public SignsIn() {
+        Controls.Add(new TextBox { AccessibleName = "User", Bounds = new Rectangle(10, 10, 200, 20) });
+        UserControl box = new UserControl { AccessibleName = "Account", Bounds = new Rectangle(10, 40, 300, 60) };
+        TextBox secret = new TextBox { PasswordChar = '*', Bounds = new Rectangle(10, 10, 200, 20) };
+        box.Controls.Add(secret);
+        Controls.Add(box);
+        Shown += delegate { Say("{\"main\": " + Handle.ToInt64() + ", \"secret\": " + secret.Handle.ToInt64() + "}"); };
+    }
+}
+
+class Scrolls : Quiet {
+    public Scrolls() {
+        AutoScroll = true;
+        Button all = new Button { Text = "Delete all", Bounds = new Rectangle(10, ClientSize.Height - 20, 80, 30) };
+        all.Click += delegate { Say("pressed Delete all"); };
+        Controls.Add(all);
+        Shown += delegate { Say("{\"main\": " + Handle.ToInt64() + ", \"all\": " + all.Handle.ToInt64() + "}"); };
+    }
+}
+
 class Key : Button {
     public Key() { SetStyle(ControlStyles.Selectable, false); }
 }
@@ -130,6 +155,7 @@ class NetApp : Quiet {
         Control answer = Place(new Button(), "Done", 100, delegate { done = true; });
         Control fails = Place(new Button(), "Fails", 190,
                               delegate { throw new InvalidOperationException("after its work"); });
+        fails.Text = "&Fails";  // so that the letter F presses it, unless it goes to a field
         Place(new CheckBox(), "Check waits", 280, Wait);
         Place(new RadioButton(), "Choice", 10, delegate { }).Top = 110;
         Place(new Key(), "Key", 280, delegate { }).Top = 110;
@@ -154,6 +180,11 @@ class NetApp : Quiet {
             }
         };
         Controls.Add(name);
+        ListBox fruits = new ListBox { AccessibleName = "Fruits", Bounds = new Rectangle(190, 145, 170, 50) };
+        fruits.Items.AddRange(new object[] { "apple", "fig" });
+        fruits.SelectedIndexChanged += delegate { Say("chose " + fruits.SelectedItem); };
+        Controls.Add(fruits);
+        answer.GotFocus += delegate { if (name.Text == "skip") fruits.Focus(); };
         ToolStrip bar = new ToolStrip();
         bar.Items.Add(new ToolStripButton("Tool waits", null, delegate { Say("pressed Tool waits"); Wait(); }));
         bar.Items.Add(new ToolStripButton("Under the menu", null, delegate { Say("pressed Under the menu"); }));
@@ -194,6 +225,8 @@ class NetApp : Quiet {
         Application.ThreadException += delegate { };
         string kind = args.Length > 0 ? args[0] : "";
         if (kind != "plain") Application.EnableVisualStyles();
-        Application.Run(kind == "painted" ? new Painted() : kind == "asks" ? new Asks() : (Form)new NetApp());
+        Quiet.OnDesk = kind == "on desk";
+        Application.Run(kind == "painted" ? new Painted() : kind == "asks" ? new Asks() : kind == "scrolls" ? new Scrolls()
+                        : kind == "signs in" ? new SignsIn() : (Form)new NetApp());
     }
 }

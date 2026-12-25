@@ -188,7 +188,7 @@ def svc(tmp_path, monkeypatch):
         def __init__(self, scope_, p, method, order=None):
             self.order = order
 
-        def type_text(self, el, text):
+        def type_text(self, el, text, target):
             orders.append(self.order(["replace_selection", "posted_chars"]) if self.order else None)
             return Done()
 

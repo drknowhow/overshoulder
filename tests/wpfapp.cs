@@ -35,13 +35,10 @@ class WpfApp {
     [DllImport("user32.dll")]
     static extern int SetWindowLong(IntPtr window, int index, int value);
 
-    // Windows lets a new program come in front with the first focus it takes, but not a window with this style.
+    static IntPtr Handle(Window window) { return new WindowInteropHelper(window).Handle; }
+
     static void Focus(IInputElement element) {
-        IntPtr window = new WindowInteropHelper(Window.GetWindow((DependencyObject)element)).Handle;
-        int style = GetWindowLong(window, -20);  // GWL_EXSTYLE
-        SetWindowLong(window, -20, style | 0x08000000);  // WS_EX_NOACTIVATE
-        SetFocus(window);
-        SetWindowLong(window, -20, style);
+        SetFocus(Handle(Window.GetWindow((DependencyObject)element)));
         Keyboard.Focus(element);
     }
 
@@ -64,9 +61,15 @@ class WpfApp {
 
     static Window Around(Panel inside, string title, double top) {
         double left = SystemParameters.VirtualScreenLeft + SystemParameters.VirtualScreenWidth + 100;
-        return new Window { Title = title, Content = inside, Left = left, Top = top, Width = 460, Height = 420,
-                            WindowStartupLocation = WindowStartupLocation.Manual, ShowActivated = false,
-                            ShowInTaskbar = false };
+        Window window = new Window { Title = title, Content = inside, Left = left, Top = top, Width = 460, Height = 420,
+                                     WindowStartupLocation = WindowStartupLocation.Manual, ShowActivated = false,
+                                     ShowInTaskbar = false };
+        // Windows lets a new program come in front with the first focus it takes, and any program once nobody has
+        // touched the PC for a while, but not a window with this style.
+        window.SourceInitialized += delegate {
+            SetWindowLong(Handle(window), -20, GetWindowLong(Handle(window), -20) | 0x08000000);  // WS_EX_NOACTIVATE
+        };
+        return window;
     }
 
     static Panel Controls(string theDefault) {
@@ -128,8 +131,7 @@ class WpfApp {
         }
         main.Loaded += delegate {
             if (question != main) { question.Owner = main; question.Show(); }
-            Say("{\"main\": " + new WindowInteropHelper(main).Handle + ", \"question\": "
-                + new WindowInteropHelper(question).Handle + "}");
+            Say("{\"main\": " + Handle(main) + ", \"question\": " + Handle(question) + "}");
         };
         Thread orders = new Thread(delegate() {
             for (string line; (line = Console.In.ReadLine()) != null; ) {
