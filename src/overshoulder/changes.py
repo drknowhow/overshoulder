@@ -25,25 +25,33 @@ CARET_PX = 6  # a change no wider than this is taken for the text cursor, which 
 class Look:
     """What a scope showed at one moment."""
     windows: dict[int, str] = field(default_factory=dict)  # its window and the dialogs open in it, with their titles
-    controls: dict[int, list[Reading]] = field(default_factory=dict)  # of each of them; one that can't be read has none
+    controls: dict[int, list[Reading]] = field(default_factory=dict)  # of each of them that could be read so far
+    unread: set[int] = field(default_factory=set)  # those that could not be read now
     picture: Image.Image | None = None
     at: Rect = Rect(0, 0, 0, 0)  # where the picture was on the screen
     taken: float = 0.0
 
 
 def look(roots: Iterable[int], read: Callable[[int], list[Reading]], title: Callable[[int], str],
-         picture: Image.Image | None, at: Rect) -> Look:
+         picture: Image.Image | None, at: Rect, was: Look | None = None) -> Look:
     """roots: the windows, dialogs first. A window lists the controls of its dialogs too; each is told once, with the
-    window it is in."""
+    window it is in. was: a look before. What can't be seen now is taken from there, so that it is told as soon as it
+    can be seen that it has changed."""
     out = Look(picture=picture, at=at, taken=time.monotonic())
+    if picture is None and was is not None:
+        out.picture, out.at = was.picture, was.at
     told: set[tuple] = set()
     for hwnd in roots:
         out.windows[hwnd] = title(hwnd)
         try:
             controls = read(hwnd)
         except Exception:  # it has just closed, or doesn't answer
-            continue
-        out.controls[hwnd] = [c for c in controls if c.key not in told and c.kind != "TitleBar"]  # says the title again
+            out.unread.add(hwnd)
+            if was is None or hwnd not in was.controls:
+                continue
+            controls = was.controls[hwnd]
+        out.controls[hwnd] = [c for c in controls if c.key and c.key not in told
+                              and c.kind != "TitleBar"]  # says the title again
         told.update(c.key for c in controls)
     return out
 
@@ -59,29 +67,26 @@ def compare(was: Look, now: Look, ref: Callable[[Reading, int], str] = lambda c,
         out["windows_closed"] = closed
     if titles := [{"was": was.windows[h], "now": t} for h, t in now.windows.items() if was.windows.get(h, t) != t]:
         out["titles"] = titles
-    appeared, gone, changed, moved = [], [], [], 0
-    for hwnd in now.controls:
-        if hwnd in was.windows and hwnd not in was.controls:  # it could not be read then, so nothing can be said
-            continue
-        before = {c.key: c for c in was.controls.get(hwnd, ())}
-        after = {c.key: c for c in now.controls.get(hwnd, ())}
-        new = [c for k, c in after.items() if k not in before]
-        left = [c for k, c in before.items() if k not in after]
-        pairs = [(before[k], c) for k, c in after.items() if k in before]
-        rebuilt = {}  # some apps make a control anew each time they draw it
-        for c in left:
-            rebuilt.setdefault((c.kind, c.name, c.rect), []).append(c)
-        for c in new:
-            if same := rebuilt.get((c.kind, c.name, c.rect)):
-                pairs.append((same.pop(), c))
-            else:
-                appeared.append((c, hwnd))
-        gone += [c for rest in rebuilt.values() for c in rest]
-        for a, b in pairs:
-            if a.name != b.name or a.state != b.state:
-                changed.append((a, b, hwnd))
-            elif a.rect != b.rect:
+    before = {c.key: c for of in was.controls.values() for c in of}
+    after = {c.key: c for of in now.controls.values() for c in of}
+    appeared, changed, moved = [], [], 0
+    rebuilt: dict[tuple, list[Reading]] = {}  # some apps make a control anew each time they draw it
+    for hwnd in now.windows:
+        for c in was.controls.get(hwnd, ()):
+            if c.key not in after:
+                rebuilt.setdefault((c.kind, c.name, c.rect), []).append(c)
+    for hwnd, of in now.controls.items():
+        for c in of:
+            same = rebuilt.get((c.kind, c.name, c.rect))
+            old = before.get(c.key) or (same.pop() if same else None)
+            if old is None:
+                if hwnd not in was.windows or hwnd in was.controls:  # if not, it may have been there unread
+                    appeared.append((c, hwnd))
+            elif old.name != c.name or old.state != c.state:
+                changed.append((old, c, hwnd))
+            elif old.rect != c.rect:
                 moved += 1
+    gone = [c for rest in rebuilt.values() for c in rest]
     said = [(c, h) for c, h in appeared if _says_something(c)]
     if said:
         out["appeared"] = [{"ref": ref(c, h), **_told(c)} for c, h in said[:most]]
@@ -119,8 +124,11 @@ def _told(c: Reading) -> dict:
 
 
 def _difference(a: Reading, b: Reading) -> dict:
-    keys = [k for k in {**a.state, **b.state} if a.state.get(k, k == "enabled") != b.state.get(k, k == "enabled")]
-    pairs = {k: (a.state.get(k, k == "enabled"), b.state.get(k, k == "enabled")) for k in keys}
+    pairs = {}
+    for k in {**a.state, **b.state}:
+        missing = True if k == "enabled" else None  # what goes without saying; the rest it did not have
+        if (x := a.state.get(k, missing)) != (y := b.state.get(k, missing)):
+            pairs[k] = x, y
     if a.name != b.name:
         pairs["name"] = a.name, b.name
     was, now = {}, {}

@@ -434,9 +434,9 @@ class Daemon:
             a part of the title of the window this step opens, such as "Save as".
             Each step is checked, and asked about, as with act. The run ends at the first step that is refused or whose
             expect isn't met, when a window opens that no step announced, when the window closes, and when a step
-            changes nothing within the wait_s of the next one. stopped says why and before or at which step, done how
-            many were done. changes says what is different since before the first step. Use it for steps you are sure
-            of, such as filling in a form."""
+            changes nothing within the wait_s of the next one. stopped says why and before or at which step; with sent
+            that step was sent, so look before you repeat it. done says how many were sent, changes what is different
+            since before the first. Use it for steps you are sure of, such as filling in a form."""
             return await scoped(ctx, session, lambda token, lease: d.svc.steps(token, lease, steps))
 
         @mcp.tool()

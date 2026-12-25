@@ -79,22 +79,26 @@ class ElementCache:
         self._ids = ids or itertools.count(1)
         self.limit = limit
 
-    def put(self, info, root_hwnd: int, depth: int) -> Element:
+    def put(self, info, root_hwnd: int, depth: int, rid: tuple | None = None) -> Element:
+        """rid: its runtime id, if known. Otherwise its app is asked."""
         with self._lock:
-            try:
-                rid = tuple(info.runtime_id or ())
-            except Exception:
-                rid = ()
+            if rid is None:
+                try:
+                    rid = tuple(info.runtime_id or ())
+                except Exception:
+                    rid = ()
             if rid and rid in self._by_runtime:
-                el = self._by_ref[self._by_runtime[rid]]
+                ref = self._by_runtime[rid]
+                el = self._by_ref[ref] = self._by_ref.pop(ref)  # the last to go
                 el.info = info
                 # The items of an open menu are also listed in the window it belongs to; a click goes to the menu.
                 if not w.is_owned_by(el.root_hwnd, root_hwnd):
                     el.root_hwnd = root_hwnd
                 return el
-            if len(self._by_ref) >= self.limit:
-                self._by_ref.clear()
-                self._by_runtime.clear()
+            if len(self._by_ref) >= self.limit:  # the oldest go, never one that has just been given out
+                for old in list(self._by_ref)[:max(1, self.limit // 10)]:
+                    del self._by_ref[old]
+                self._by_runtime = {k: ref for k, ref in self._by_runtime.items() if ref in self._by_ref}
             ref = f"e{next(self._ids)}"
             el = Element(ref, info, root_hwnd, depth)
             self._by_ref[ref] = el
@@ -416,7 +420,7 @@ def read_all(root_hwnd: int, timeout_s: float = 3.0) -> list[Reading]:
 
 def ref_of(cache: ElementCache, reading: Reading, root_hwnd: int) -> str:
     """A ref for a control that read_all found, the one it has already if an agent has seen it."""
-    return cache.put(UIAElementInfo(reading.element), root_hwnd, 0).ref
+    return cache.put(UIAElementInfo(reading.element), root_hwnd, 0, reading.key).ref
 
 
 def seen_at(el: Element) -> tuple[str, Rect | None]:
