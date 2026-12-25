@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from contextlib import suppress
 
 from PIL import Image, ImageDraw
 
@@ -406,12 +407,13 @@ class Painter:
             try:
                 process.stdin.write(json.dumps({"n": n, "windows": windows}).encode() + b"\n")
                 process.stdin.flush()
-            except OSError:  # it has ended
+            except (OSError, ValueError):  # it has ended
                 self._over(process)
                 time.sleep(0.05)
                 sent = 0
         if process is not None:
-            process.stdin.close()
+            with suppress(OSError):
+                process.stdin.close()
 
     def _start(self) -> None:
         try:
@@ -454,6 +456,8 @@ class Painter:
             if self._process is process:
                 self._process, self._seen = None, frozenset()
             self._news.notify_all()
+        with suppress(OSError):  # what it was not told any more goes nowhere
+            process.stdin.close()
 
 
 if __name__ == "__main__":
