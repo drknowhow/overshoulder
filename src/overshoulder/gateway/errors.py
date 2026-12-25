@@ -135,5 +135,11 @@ class TypingMismatch(GatewayError):
 
 
 class PersonActive(GatewayError):
-    """Input mode "borrow": the person used the mouse or keyboard too recently to borrow them."""
+    """The person comes first: they used the mouse or keyboard too recently to borrow them, or they are in the
+    agent's own window."""
     code = "person_active"
+
+
+class LookFirst(GatewayError):
+    """The person has used the window since the agent last looked at it. Nothing was sent."""
+    code = "look_first"

@@ -168,7 +168,7 @@ def test_a_click_beside_the_text_in_a_button_is_judged_by_it(wpf):
     app, agent = wpf("Search")
     agent.s.gw.settings_source = lambda: st.Settings(input_mode="full", ocr_enabled=False)  # what UI Automation says
     for which in ("picture", "template"):
-        button = uia.element_state(agent.s.cache.get(agent.ref(auto_id=which)))["rect"]
+        button = uia.element_state(agent.s.refs(agent.lease).cache.get(agent.ref(auto_id=which)))["rect"]
         with pytest.raises(E.ApprovalDenied, match="'Delete'"):
             agent.act("click", x=button.left + 3, y=button.top + 3)
     assert app.wait_pressed(timeout=0.5) == []

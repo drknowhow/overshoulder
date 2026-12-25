@@ -3,7 +3,7 @@ line on stdin, "done" on stdout after each:
 
     {"type": "some text\\n", "gap": 0.015}     each key down and up, gap seconds from one to the next
     {"keys": ["alt", "tab"], "hold": 0.5}      down in order, held, up again
-    {"click": [x, y]}                          {"drag": [x0, y0, x1, y1]}
+    {"click": [x, y]}      {"drag": [x0, y0, x1, y1]}      {"move": [x, y]}
 """
 
 import ctypes
@@ -39,6 +39,8 @@ for line in sys.stdin:
         press(*events[:half])
         time.sleep(order["hold"])
         press(*events[half:])
+    elif "move" in order:
+        press(inp.click_inputs(*order["move"])[0])
     else:
         x0, y0, *to = order.get("click") or order["drag"]
         down = inp.click_inputs(x0, y0)

@@ -75,7 +75,7 @@ def test_a_control_belongs_to_its_own_dialog_not_to_the_window_behind_it(app, ag
     s.observe(token, lease)  # an observe before a find must not leave them with the wrong window either
     where = {}
     for name in ("Bold", "Open", "OK"):
-        where[name] = s.cache.get(_ref(s, token, lease, name=name, control_type="Button")).root_hwnd
+        where[name] = s.refs(lease).cache.get(_ref(s, token, lease, name=name, control_type="Button")).root_hwnd
     assert where == {"Bold": app.hwnd["main"], "Open": app.hwnd["open"], "OK": app.hwnd["confirm"]}
 
 
@@ -92,7 +92,7 @@ def test_a_control_found_by_automation_id_belongs_to_its_own_dialog_too(app):
 def test_an_open_lists_items_stay_with_the_window_that_opened_it(app, agent):
     s, token, lease, person = agent
     ref = _ref(s, token, lease, name="two", control_type="ListItem")
-    assert s.cache.get(ref).root_hwnd == app.hwnd["main"]
+    assert s.refs(lease).cache.get(ref).root_hwnd == app.hwnd["main"]
     assert s.act(token, lease, "select", ref=ref, method="background")["ok"] and person.asked == []
 
 
@@ -116,14 +116,15 @@ def test_writing_a_path_into_a_file_dialog_asks_first(app, agent, action, extra)
     ref = _ref(s, token, lease, auto_id="201")
     with pytest.raises(E.ApprovalDenied, match="file dialog"):
         s.act(token, lease, action, ref=ref, method="background", **extra)
-    assert len(person.asked) == 1 and uia.read(s.cache.get(ref))["value"] == ""
+    assert len(person.asked) == 1 and uia.read(s.refs(lease).cache.get(ref))["value"] == ""
 
 
 def test_a_click_at_a_point_in_a_file_dialog_asks_first_and_lands_there(app, agent):
     """Also while the person's window covers the app: the click goes to the app's own window at that point."""
     s, token, lease, person = agent
     s.gw.checks.window_under = lambda x, y: ctypes.windll.user32.GetDesktopWindow()  # someone else's window
-    x, y = uia.element_state(s.cache.get(_ref(s, token, lease, name="Open", control_type="Button")))["rect"].center()
+    ref = _ref(s, token, lease, name="Open", control_type="Button")
+    x, y = uia.element_state(s.refs(lease).cache.get(ref))["rect"].center()
     with pytest.raises(E.ApprovalDenied, match="file dialog"):
         s.act(token, lease, "click", x=x, y=y, method="background")
     person.yes = True
@@ -198,7 +199,7 @@ def test_a_drag_from_yes_to_yes_asks_as_a_press_does(tmp_path):
         yes = _ref(s, token, lease, name="Yes", control_type="Button")
         with pytest.raises(E.ApprovalDenied, match="Delete 3 files"):
             s.act(token, lease, "drag", ref=yes, to_ref=yes, method="background")
-        x, y = uia.element_state(s.cache.get(yes))["rect"].center()
+        x, y = uia.element_state(s.refs(lease).cache.get(yes))["rect"].center()
         with pytest.raises(E.ApprovalDenied, match="Delete 3 files"):
             s.act(token, lease, "drag", x=x - 5, y=y, to_x=x + 5, to_y=y, method="background")
         assert app.wait_pressed(timeout=0.3) == []
@@ -223,7 +224,7 @@ def test_a_click_that_lands_on_delete_asks_whatever_it_is_aimed_at(press, by):
     else:
         root = next(e for e in s.observe(token, lease)["elements"] if e["depth"] == 0
                     and e["name"] == "Overshoulder press test")
-        x, y = uia.element_state(s.cache.get(root["ref"]))["rect"].center()
+        x, y = uia.element_state(s.refs(lease).cache.get(root["ref"]))["rect"].center()
         at = {"ref": root["ref"]} if by == "the window's ref" else {"x": x, "y": y}
     ends = {"to_" + k: v for k, v in at.items()}
     for action, kw in (("click", at), ("drag", {**at, **ends})):
@@ -313,7 +314,7 @@ def test_a_control_behind_a_dialog_is_pressed_where_it_is(app, agent):
     bare point there is the dialog's."""
     s, token, lease, person = agent
     ref = _ref(s, token, lease, name="Delete", control_type="Button")
-    x, y = uia.element_state(s.cache.get(ref))["rect"].center()
+    x, y = uia.element_state(s.refs(lease).cache.get(ref))["rect"].center()
     assert w.app_window_at(app.hwnd["main"], x, y) == app.hwnd["open"]
     person.yes = True
     s.act(token, lease, "click", ref=ref, method="background")
@@ -323,7 +324,8 @@ def test_a_control_behind_a_dialog_is_pressed_where_it_is(app, agent):
 
 def test_a_dialogs_button_is_not_the_one_at_a_point_of_the_window_behind(app, agent):
     s, token, lease, _ = agent
-    x, y = uia.element_state(s.cache.get(_ref(s, token, lease, name="Open", control_type="Button")))["rect"].center()
+    ref = _ref(s, token, lease, name="Open", control_type="Button")
+    x, y = uia.element_state(s.refs(lease).cache.get(ref))["rect"].center()
     assert uia.element_in_window_at(app.hwnd["open"], x, y)["pressed"] == ["Open"]
     assert (uia.element_in_window_at(app.hwnd["main"], x, y) or {"pressed": []})["pressed"] == []
 
@@ -332,8 +334,9 @@ def test_a_point_under_an_open_list_is_judged_by_what_the_click_reaches(app, age
     """The list lies over "Send" and belongs to no window, so a click there goes to "Send": it asks as Send."""
     s, token, lease, person = agent
     s.gw.settings_source = lambda: st.Settings(input_mode="full", ocr_enabled=False)  # what UI Automation says
-    item = uia.element_state(s.cache.get(_ref(s, token, lease, name="two", control_type="ListItem")))["rect"]
-    send = uia.element_state(s.cache.get(_ref(s, token, lease, name="Send", control_type="Button")))["rect"]
+    two = _ref(s, token, lease, name="two", control_type="ListItem")
+    item = uia.element_state(s.refs(lease).cache.get(two))["rect"]
+    send = uia.element_state(s.refs(lease).cache.get(_ref(s, token, lease, name="Send", control_type="Button")))["rect"]
     both = item.intersect(send)
     assert not both.empty and item.width * item.height < send.width * send.height
     x, y = both.center()
@@ -361,10 +364,10 @@ def test_real_input_is_refused_where_a_dialog_covers_the_target(app, agent):
     s.gw.checks.bring_forward = lambda h: True  # the test app must never come forward
     ref = _ref(s, token, lease, name="Delete", control_type="Button")
     with pytest.raises(E.TargetStale, match="covers the target"):
-        s.gw.run(token, lease, "click", lambda t, p: _really(p, clicks), target=s._element_target(ref))
+        s.gw.run(token, lease, "click", lambda t, p: _really(p, clicks), target=s._element_target(lease, ref))
     assert clicks == []
     ref = _ref(s, token, lease, name="Open", control_type="Button")
-    s.gw.run(token, lease, "click", lambda t, p: _really(p, clicks), target=s._element_target(ref))
+    s.gw.run(token, lease, "click", lambda t, p: _really(p, clicks), target=s._element_target(lease, ref))
     assert clicks == ["click"]
 
 

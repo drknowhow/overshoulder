@@ -85,7 +85,7 @@ def test_second_session_of_one_client_cannot_redirect_the_first(daemon):
     assert second["session"] != first["session"]
     assert first["label"] == second["error"]["holder"] == "mcp-test 1"
     assert second["label"] == d.gw.leases.status()["queue"][0] == "mcp-test 2"
-    assert d.gw.leases.active().scope.owns_window(16)
+    assert d.gw.leases.all()[0].scope.owns_window(16)
     assert call(port, token, "release_scope", {"session": first["session"]})["released"]
     assert call(port, token, "take_scope", {"scope": "window:32", "session": second["session"]})["ok"]
 
@@ -107,7 +107,7 @@ def test_session_schema_and_errors_keep_the_key_private(daemon):
     for who, wrong in [(other, key), (token, ""), (token, "unknown")]:
         out = call(port, who, "release_scope", {"session": wrong})
         assert out["error"]["code"] == "lease_invalid" and "take_scope" in out["error"]["message"]
-    assert d.gw.leases.active()
+    assert d.gw.leases.all()
     assert key not in d.gw.log.path.read_text(encoding="utf-8")
     assert key not in json.dumps(d.gw.status())
     assert call(port, token, "status")["active"] == {"client": "mcp-test 1"}
@@ -135,6 +135,11 @@ def test_only_the_holder_can_wait_inside_a_busy_window(daemon, monkeypatch):
     args = {"conditions": [{"kind": "element_gone", "hwnd": 16, "name": "Save"}], "timeout_s": 0}
     assert not call(port, token, "wait_for", args)["fired"] and not looked
     assert call(port, token, "wait_for", {**args, "session": key})["fired"] and looked == [16]
+
+    for _ in range(2):
+        d.gw.leases.answered("mcp-test", False)
+    assert "until they let it go on" in str(call(port, token, "wait_for", args)["error"])
+    d.gw.leases.let_go_on(["mcp-test"])
 
     waiter = waits.Waiter([{"kind": "window_appears", "process": "notes.exe"}], settings.load_or_default(),
                           busy=d.svc.busy_windows(None))

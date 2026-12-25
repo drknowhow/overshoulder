@@ -46,7 +46,8 @@ DEFAULT_PORT = 47621
 
 INSTRUCTIONS = """Overshoulder lets you see and operate desktop apps on this Windows PC, one scope at a time.
 1. windows() lists candidate windows; take_scope("window:<hwnd>") leases one (or "screen:1"/"screen:all",
-   which a person must approve). Only one agent drives at a time; if busy you get your queue position.
+   which a person must approve). Other agents may work beside you, each in its own window: windows() names
+   who has one. If yours is taken or every place is, you get your queue position.
    Keep the private session returned by take_scope, even on lease_busy. Pass it as session on EVERY
    scoped tool, retry and re-scope, including release_scope. Omitting it on take_scope starts a new
    session. Never share it. After expiry or panic start over and get fresh refs.
@@ -66,11 +67,15 @@ INSTRUCTIONS = """Overshoulder lets you see and operate desktop apps on this Win
    showed up, and expect={"area_changed": true} that the target's area changed.
 4. Typing goes to the focused control in your scope; pass ref to focus a control first.
 5. Refusals are deliberate (out_of_scope, denied, approval_denied, narrowed, paused, lease_revoked,
-   needs_real_input, person_active): observe again or stop; never try to work around them. While the
+   needs_real_input, person_active, look_first): observe again or stop; never try to work around them. While the
    person uses the mouse or keyboard, background actions go on, but an action that needs their real
    input waits (up to ~30 s) for them to stop; person_active or paused after that means they are still
    busy, so retry later. If they start using the mouse or keyboard during such an action, it stops. A
-   person can press the panic key at any time; after a panic only they can resume.
+   person can press the panic key at any time; after a panic only they can resume. They can also step
+   into your window: nothing you send gets there until they have left it, and then look_first means that
+   they changed it since you last looked: observe, and decide again what is still to do.
+   approval_denied means No. Don't ask for the same thing in another way: after two No's in a row you
+   are stopped until the person lets you go on.
    Three are about the app: no_answer means your action was sent once and may have worked, so look first
    (observe, screenshot, wait_for) and never just repeat it; the same goes for any result whose verify
    says changed: false. app_busy means the app is not answering and nothing was sent: wait, look again.
@@ -148,8 +153,7 @@ class Daemon:
         self.port_ref = {"port": port}
         self.settings_sessions = Sessions()
         self.gw = self.svc.gw
-        # pywinauto/COM and SendInput are not safe to drive from many threads at once; serialize.
-        self._desk = threading.Lock()
+        self._desk = self.gw.turn
         self.operator_key = ensure_operator_key()
         self._stop = threading.Event()
         from overshoulder.agentbox import Watch
@@ -167,10 +171,11 @@ class Daemon:
         st.load_or_default()  # records the settings as they are as the last good ones
         phone.load()  # makes the phone secrets now, so making them later is not a change
         box = MessageBoxApprover()
+        gw.boxes.append(box)
 
         def ask_box(req):  # True, False, or None when the box closed unanswered
-            box.approve(req)
-            return box.last.get("answer")
+            yes = box.approve(req)
+            return yes if req.get("answered_by") else None
 
         g = ConfigGuard({"settings": st.settings_path(), "phone": phone.phone_path(), "clients": gw.registry.path},
                         ask or ask_box, lambda r: gw.pause(r, "config"), lambda r: gw.unpause("config"),
@@ -312,7 +317,7 @@ class Daemon:
 
         @mcp.tool()
         async def release_scope(ctx: Context, session: str) -> dict:
-            """Give the desktop back or leave the queue. Use the session from take_scope."""
+            """Give the window back or leave the queue. Use the session from take_scope."""
             def go(token, request):
                 if request.lease_id is None:
                     d.gw.leases.leave_queue(request.session)
@@ -530,6 +535,10 @@ class Daemon:
                         silent_since = None
                     if pauses:
                         raise WaitError(f"agents are paused ({next(iter(pauses.values()))}), so the wait stopped")
+                    try:
+                        d.gw.leases.check_stopped(request, client.name)
+                    except Paused as e:
+                        raise WaitError(str(e)) from e
                     return (st.load_or_default(), d.gw.hidden_for(client.name, request).deny_processes,
                             d.gw.registry.wait_roots_for(d.gw.registry.get(client.name)),
                             d.svc.busy_windows(request))
@@ -550,9 +559,11 @@ class Daemon:
 
         @mcp.tool()
         async def status(ctx: Context, session: str | None = None) -> dict:
-            """Who holds the desktop, the queue, pauses and input mode. Session keys are private."""
+            """Which agents work (places: how many may at once), the queue, pauses and input mode. Session keys are
+            private."""
             def go(token, request):
                 status = d.gw.status()
+                status["agents"] = [a["client"] for a in status["agents"]]
                 if active := status["active"]:
                     status["active"] = {"client": active["client"]}
                 status.pop("pointer", None)

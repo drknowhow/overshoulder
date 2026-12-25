@@ -243,13 +243,14 @@ def test_changes_in_one_file_leave_those_in_another_in_the_question(tmp_path):
     g = ev.guard(tmp_path, settings=off, phone={}, clients={"clients": [_client("a")]})
     (tmp_path / "settings.json").write_text(json.dumps(
         {"input_mode": "full", "vision_mode": "cloud", "catalog_weekly_check": True, "listen_wsl": True,
-         "wait_kinds": ["file", "no such kind"]}), encoding="utf-8")
+         "wait_kinds": ["file", "no such kind"], "yield_window": False}), encoding="utf-8")
     (tmp_path / "phone.json").write_text(json.dumps(
         {"ntfy_enabled": True, "webhook_enabled": True, "webhook_url": "https://b", "share_title": True,
-         "share_screenshot": True}), encoding="utf-8")
+         "share_screenshot": True, "ask_final": True}), encoding="utf-8")
     (tmp_path / "clients.json").write_text(json.dumps({"clients": [_client("a", window="allow")]}), encoding="utf-8")
     said = g.check()
     g.wait(5)
+    assert any("while you are in" in s for s in said) and any("can't be undone" in s for s in said)
     lines = approvals._summary(ev.asked[0]).split("\n")
     assert len(said) > 12 and all(any(s in x for x in lines) for s in said)
     assert "detection kinds added: file" in said  # one that does not exist gives nobody anything
@@ -465,6 +466,32 @@ def test_the_daemons_box_reports_a_timeout_as_no_answer(monkeypatch, daemon):  #
     try:
         g.wait(10)
         assert not d.gw.status()["paused"] and d.gw.registry.get("mcp-test")
+    finally:
+        d.stop()
+
+
+def test_a_panic_closes_the_question_about_the_settings_too(monkeypatch, daemon):  # noqa: F811
+    from overshoulder import approvals
+    d, _, _ = daemon
+    open_, closed, answers = threading.Event(), threading.Event(), []
+
+    def ask(self, q, stop):
+        open_.set()
+        if stop.wait(5):
+            closed.set()
+        return None
+
+    monkeypatch.setattr(approvals.DesktopBox, "ask", ask)
+    monkeypatch.setattr(d.gw.log, "note", lambda event, **k: answers.append(event))
+    g = d.start_config_guard(poll_s=60)
+    g.ask_again_s = 0.01
+    try:
+        assert open_.wait(5)
+        d.gw.panic("test")
+        assert closed.wait(1)
+        monkeypatch.setattr(approvals.DesktopBox, "ask", lambda self, q, stop: True)
+        g.wait(10)
+        assert "config_unanswered" in answers and "panic" in d.gw.status()["pauses"]
     finally:
         d.stop()
 

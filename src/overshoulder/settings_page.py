@@ -142,6 +142,15 @@ PAGE = """<!doctype html>
   {input_modes}
   <div class="field"><label for="idle">Idle time before borrowing (seconds, at least {min_idle_s})</label>
     <input id="idle" type="number" name="borrow_idle_s" min="{min_idle_s}" max="120" value="{borrow_idle_s}"></div>
+  <label class="row"><input type="checkbox" name="yield_window" {yield_window}>
+    <span>An agent stops while I am in the window it works in, and looks at it again before it goes on</span></label>
+</section>
+<section>
+  <h2>Several agents</h2>
+  <p class="hint">Each agent has a window of its own. The next one waits until a place is free. An agent you let use
+  a whole screen works alone.</p>
+  <div class="field"><label for="max_agents">Agents at the same time (1 to {most_agents})</label>
+    <input id="max_agents" type="number" name="max_agents" min="1" max="{most_agents}" value="{max_agents}"></div>
 </section>
 <section>
   <h2>Finding controls</h2>
@@ -239,6 +248,8 @@ PAGE = """<!doctype html>
   <div class="field"><label>Webhook secret</label>{webhook_secret}</div>
   <div class="field"><label for="phone_timeout">Time to answer (seconds)</label>
     <input id="phone_timeout" type="number" name="phone_timeout_s" min="10" max="600" value="{phone_timeout_s}"></div>
+  <label class="row"><input type="checkbox" name="ask_final" {ask_final}>
+    <span>Also ask my phone about what can't be undone, such as Send, Delete or Pay</span></label>
   <label class="row"><input type="checkbox" name="share_title" {share_title}>
     <span>Also send the window's title</span></label>
   <label class="row"><input type="checkbox" name="share_screenshot" {share_screenshot}>
@@ -403,7 +414,7 @@ def _agent_box_line(r: dict | None) -> str:
 def _panic_key_line(hotkey: str, problem: str | None) -> str:
     if problem:
         return f'<b style="color:#b91c1c">Agents are stopped: {html.escape(problem)}.</b>'
-    return (f"Panic key: <b>{html.escape('+'.join(keycaps(hotkey)))}</b> stops the driving agent; resume with "
+    return (f"Panic key: <b>{html.escape('+'.join(keycaps(hotkey)))}</b> stops every agent; resume with "
             "<code>overshoulder resume</code>.")
 
 
@@ -442,6 +453,7 @@ def render_page(s: st.Settings, form_token: str, clients: list[str], logs: str, 
         borrow_idle_s=s.borrow_idle_s,
         min_idle_s=st.MIN_BORROW_IDLE_S,
         ocr_enabled="checked" if s.ocr_enabled else "",
+        yield_window="checked" if s.yield_window else "", max_agents=s.max_agents, most_agents=st.MAX_AGENTS,
         vision_modes=vision_modes,
         vision_local_model=html.escape(s.vision_local_model),
         vision_local_url=html.escape(s.vision_local_url),
@@ -467,6 +479,7 @@ def render_page(s: st.Settings, form_token: str, clients: list[str], logs: str, 
         webhook_poll_url=html.escape(ph.webhook_poll_url),
         webhook_secret=_hidden_secret(ph.webhook_secret),
         phone_timeout_s=ph.timeout_s,
+        ask_final="checked" if ph.ask_final else "",
         share_title="checked" if ph.share_title else "",
         share_screenshot="checked" if ph.share_screenshot else "",
         phone_test=_test_result(phone_test))
@@ -493,6 +506,7 @@ def settings_from_form(form, current: st.Settings | None = None) -> st.Settings:
         input_mode=str(form.get("input_mode", st.DEFAULT_INPUT_MODE)),
         borrow_idle_s=num("borrow_idle_s", st.MIN_BORROW_IDLE_S),
         ocr_enabled=form.get("ocr_enabled") == "on",
+        yield_window=form.get("yield_window") == "on", max_agents=num("max_agents", current.max_agents),
         vision_mode=str(form.get("vision_mode", current.vision_mode)),
         vision_local_url=str(form.get("vision_local_url", current.vision_local_url)),
         vision_local_model=str(form.get("vision_local_model", current.vision_local_model)),
@@ -531,6 +545,7 @@ def phone_from_form(form, current: phone.PhoneSettings) -> phone.PhoneSettings:
         webhook_url=str(form.get("webhook_url", current.webhook_url)),
         webhook_poll_url=str(form.get("webhook_poll_url", current.webhook_poll_url)),
         webhook_secret=current.webhook_secret, answer_key=current.answer_key,
+        ask_final=form.get("ask_final") == "on",
         share_title=form.get("share_title") == "on",
         share_screenshot=form.get("share_screenshot") == "on",
         timeout_s=timeout)

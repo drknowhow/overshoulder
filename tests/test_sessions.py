@@ -33,13 +33,13 @@ def test_re_scope_retires_pending_calls_refs_and_consent_but_keeps_limits(desk):
     start = leases.request(client, None, start=True)
     svc.acquire(token, "window:16", limits={"no_typing": True}, request=start)
     old = leases.request(client, start.session.key)
-    leases.active().meta["file_dialogs"] = {17}
-    ref = svc.cache.put(SimpleNamespace(runtime_id=(1,)), 16, 0).ref
+    leases.all()[0].meta["file_dialogs"] = {17}
+    ref = svc.refs(old.lease_id).cache.put(SimpleNamespace(runtime_id=(1,)), 16, 0).ref
     assert svc.acquire(token, "window:16", request=old)["lease_id"] == old.lease_id
     svc.acquire(token, "window:32", request=old)
-    assert svc.cache.get(ref) is None
-    assert "file_dialogs" not in leases.active().meta
-    assert leases.active().scope.limits.effective.no_typing
+    assert svc.refs(old.lease_id).cache.get(ref) is None
+    assert "file_dialogs" not in leases.all()[0].meta
+    assert leases.all()[0].scope.limits.effective.no_typing
     assert leases.request(client, start.session.key).lease_id != old.lease_id
     for waiting in (False, True):
         with pytest.raises(E.LeaseInvalid):
@@ -135,7 +135,7 @@ def test_panic_during_approval_cancels_even_after_resume(desk):
     with pytest.raises(E.LeaseRevoked):
         gw.leases.validate(start, waiting=True)
     assert seen == ["editor 1"]
-    assert gw.leases.active() is None
+    assert not gw.leases.all()
 
 
 def test_rotating_a_client_token_does_not_transfer_its_session(desk):
@@ -200,3 +200,25 @@ def test_recordings_are_distinct_and_only_finished_ones_are_shared(desk, monkeyp
     assert stopped.wait(3)
     assert not svc._recordings
     assert svc.own_recording(token, second) == Path(second)
+
+
+def test_two_nos_before_a_first_lease_stop_the_client(tmp_path):
+    """A refusal hands out no session key, so the next try is a new session."""
+    asked = []
+
+    def no(req):
+        req["answered_by"] = "desktop"
+        asked.append(req["client"])
+        return False
+
+    gw = gateway_for_tests(tmp_path, checks=ok_checks(), scope_factory=lambda spec: FakeScope(),
+                           approver=CallbackApprover(no))
+    token = gw.registry.add("editor", window="approve")
+    client = gw.registry.authenticate(token)
+    for _ in range(4):
+        with pytest.raises((E.ApprovalDenied, E.Paused)):
+            gw.acquire(token, "window:16", request=gw.leases.request(client, None, start=True))
+    assert len(asked) == 2
+    with pytest.raises(E.Paused, match="until they let it go on"):
+        gw.leases.check_stopped(None, "editor")
+    gw.leases.check_stopped(None, "someone else")

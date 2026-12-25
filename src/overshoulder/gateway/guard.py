@@ -79,6 +79,10 @@ def widened_settings(old: dict, new: dict) -> list[str]:
     out = []
     if _INPUT_RANK.get(n["input_mode"], 0) > _INPUT_RANK.get(o["input_mode"], 0):
         out.append(f"input mode {_short(o['input_mode'], NAME_CHARS)} -> {n['input_mode']}")
+    if o["yield_window"] and not n["yield_window"]:
+        out.append("agents go on while you are in their window")
+    if n["max_agents"] > o["max_agents"]:
+        out.append(f"agents at the same time {o['max_agents']} -> {n['max_agents']}")
     if n["waits_enabled"] and not o["waits_enabled"]:
         out.append("detection switched on")
     added = (set(n["wait_kinds"] or []) - set(o["wait_kinds"] or [])) & set(WAIT_KINDS)
@@ -118,6 +122,8 @@ def widened_phone(old: dict, new: dict) -> list[str]:
         routed.append("answer_key")
     if routed:
         out.append(f"where approvals are asked and answered changed ({', '.join(routed)})")
+    if n["ask_final"] and not o["ask_final"]:
+        out.append("the phone may allow what can't be undone")
     for key, label in (("share_title", "window titles"), ("share_screenshot", "screenshots")):
         if n[key] and not o[key]:
             out.append(f"{label} are sent with phone questions")

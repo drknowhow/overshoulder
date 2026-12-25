@@ -59,11 +59,11 @@ def test_settings_page_needs_a_one_time_link_and_saves(daemon):  # noqa: F811
     hdr = {"content-type": "application/x-www-form-urlencoded"}
     form = urlencode({"form_token": token, "waits_enabled": "on", "kind_file": "on",
                       "poll_interval_ms": "300", "max_wait_minutes": "15", "wait_processes": "",
-                      "input_mode": "never", "borrow_idle_s": "30"}).encode()
+                      "input_mode": "never", "borrow_idle_s": "30", "yield_window": "on", "max_agents": "2"}).encode()
     assert _http("POST", f"{base}/settings", form, hdr, cookie)[0] == 303
     s = st.load()
     assert s.wait_kinds == ["file"] and s.poll_interval_ms == 300 and s.max_wait_minutes == 15
-    assert s.input_mode == "never" and s.borrow_idle_s == 30
+    assert s.input_mode == "never" and s.borrow_idle_s == 30 and s.yield_window and s.max_agents == 2
     assert 'value="never" checked' in _http("GET", f"{base}/settings", cookie=cookie)[2]
     forged = urlencode({"form_token": "forged", "waits_enabled": "on"}).encode()
     assert _http("POST", f"{base}/settings", forged, hdr, cookie)[0] == 403

@@ -238,6 +238,16 @@ def test_a_press_that_closed_its_window_is_an_answer(env, monkeypatch):
     assert A.Ladder(FakeScope(), p, "background").invoke(object()).to_dict()["method"] == "uia_invoke"
 
 
+def test_the_last_look_is_right_before_something_is_sent(monkeypatch):
+    """The checks of the gateway take a while, and so does getting ready to put the person's window back."""
+    order = []
+    monkeypatch.setattr(A.bg, "answers", lambda *a: True)
+    monkeypatch.setattr(A.bg, "require_open", lambda hwnd: None)
+    ladder = A.Ladder(None, {"gate": lambda: order.append("gate"), "abort": lambda: order.append("abort")})
+    ladder._send("try", 1, lambda: order.append("sent"))
+    assert order[:3] == ["gate", "abort", "sent"]
+
+
 def test_ui_automation_is_used_from_any_thread():
     """pywinauto sets COM up for use from any thread unless comtypes was imported before it; then it only warns."""
     code = "import sys, overshoulder.server; print(sys.coinit_flags)"

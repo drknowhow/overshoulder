@@ -27,7 +27,7 @@ from overshoulder.driver import background as bg  # noqa: E402
 from overshoulder.driver import input as inp  # noqa: E402
 from overshoulder.driver import uia  # noqa: E402
 from overshoulder.driver import windows as w  # noqa: E402
-from overshoulder.gateway import policy  # noqa: E402
+from overshoulder.gateway import core, policy  # noqa: E402
 from overshoulder.gateway.errors import GatewayError  # noqa: E402
 
 LETTER = "the quick brown fox jumps over the lazy dog and types on without looking up " * 3
@@ -77,7 +77,7 @@ class Desk:
 
     def borrow(self, action, **kw):
         """A step with the person's own mouse or keyboard, as if the agent had tried it without them and then looked."""
-        self.svc.gw.leases.active().meta["steps"] = [SimpleNamespace(looked=True, again=lambda step: True)]
+        self.svc.gw.leases.all()[0].meta["steps"] = [SimpleNamespace(looked=True, again=lambda step: True)]
         return self.act(action, method="input", **kw)
 
     def read(self, name):
@@ -184,7 +184,7 @@ def test_an_agent_fills_in_a_web_page_while_they_type(desk, tmp_path, monkeypatc
         assert desk.read("Subject") == "Hello again"
         desk.assert_all_arrived(LETTER * 2)
         assert bg.set_foreground(page.hwnd["main"])
-        subject, message = (desk.svc.cache.get(desk.ref(name)) for name in ("Subject", "Message"))
+        subject, message = (desk.svc.refs(desk.lease).cache.get(desk.ref(name)) for name in ("Subject", "Message"))
         uia.focus(subject)
         time.sleep(0.3)
         assert uia.has_focus(subject) and not uia.focus_elsewhere(subject) and uia.focus_elsewhere(message)
@@ -196,6 +196,46 @@ def test_an_agent_fills_in_a_web_page_while_they_type(desk, tmp_path, monkeypatc
         while bg._gui(page.hwnd["main"]).hwndActive and time.time() < end:
             time.sleep(0.05)
         assert not bg._gui(page.hwnd["main"]).hwndActive  # the page is no longer told that somebody works in it
+
+
+def test_three_agents_type_at_once_while_they_type(desk, tmp_path):
+    """Each in a window of its own, and every letter in the window it is for."""
+    svc, written = desk.svc, {}
+    client = svc.gw.registry.authenticate(desk.token)
+
+    def agent(app, field, word):
+        lease = svc.acquire(desk.token, f"window:{app.hwnd['main']}",
+                            request=svc.gw.leases.request(client, None, start=True))["lease_id"]
+        end, found = time.time() + 30, []
+        while not found and time.time() < end:
+            found = svc.find(desk.token, lease, **field)
+            time.sleep(0.1)
+
+        def work():
+            for n in range(8):
+                with svc.gw.turn:
+                    svc.act(desk.token, lease, "type", ref=found[0]["ref"], text=f"{word}{n} ")
+            written[word] = svc.read(desk.token, lease, found[0]["ref"]).get("value", "").strip()
+
+        return lease, threading.Thread(target=work, name=word)
+
+    svc.release(desk.token, desk.lease)
+    with NetApp(tmp_path) as net, browser(tmp_path) as page:
+        agents = [agent(net, {"name": "Name"}, "net"), agent(page, {"name": "Subject"}, "web"),
+                  agent(desk.app, {"control_type": "Document"}, "plain")]
+        assert [a["place"] for a in svc.gw.status()["agents"]] == [0, 1, 2]
+        desk.back()
+        desk.hands.start(type=LETTER * 3, gap=0.015)
+        for _, t in agents:
+            t.start()
+        for _, t in agents:
+            t.join(60)
+        desk.hands.done()
+        assert written == {word: " ".join(f"{word}{n}" for n in range(8)) for word in ("net", "web", "plain")}
+        desk.assert_all_arrived(LETTER * 3)
+        for lease, _ in agents:
+            svc.release(desk.token, lease)
+    desk.lease = svc.acquire(desk.token, f"window:{desk.app.hwnd['main']}")["lease_id"]
 
 
 def test_an_agent_fills_in_a_wpf_window_while_they_type(desk, tmp_path):
@@ -356,6 +396,39 @@ def test_a_window_they_go_to_themselves_stays_in_front(desk):
         assert desk.front() == desk.app.hwnd["main"]
         desk.back()
         time.sleep(2.5)
+
+
+def test_they_can_step_into_the_agents_window(desk, monkeypatch):
+    """A click or a key there stops the agent, and it has to look again. Moving the mouse over it does neither."""
+    monkeypatch.setattr(core, "STILL_S", 0.5)
+    desk.svc.gw.human_wait_s = 0
+    r = w.window_rect(desk.app.hwnd["main"])
+
+    def look():
+        return desk.svc.find(desk.token, desk.lease, control_type="Document")[0]["ref"]
+
+    def step(refused=""):
+        with pytest.raises(GatewayError) if refused else contextlib.nullcontext() as e:
+            desk.act("type", ref=field, text="a")
+        assert not refused or e.value.code == refused
+
+    field = look()
+    desk.hands.do(move=[r.left + 200, r.top + 200])
+    step()
+    for go_in in (dict(click=[r.left + 200, r.top + 200]), dict(type="b", gap=0.02)):
+        if "type" in go_in:
+            desk.hands.do(keys=["alt", "tab"], hold=0.3)
+            desk.until_front(desk.app)
+            step()  # only looking at it
+        desk.hands.do(**go_in)
+        time.sleep(0.2)
+        step("person_active")
+        desk.back()
+        time.sleep(1.2)
+        step("look_first")
+        field = look()
+        step()
+    assert desk.app.text().count("a") == 4
 
 
 def test_when_they_come_back_every_key_is_theirs(desk):

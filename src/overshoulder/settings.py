@@ -29,6 +29,7 @@ INPUT_MODES = {
                              "mouse or typing still pauses it."),
 }
 DEFAULT_INPUT_MODE = "borrow"
+MAX_AGENTS = 4  # each has a colour of its own
 MIN_BORROW_IDLE_S = 15  # someone who reads or thinks for a moment is still using the PC
 
 
@@ -43,6 +44,10 @@ class Settings:
     wait_processes: list[str] = field(default_factory=list)
     input_mode: str = DEFAULT_INPUT_MODE
     borrow_idle_s: int = MIN_BORROW_IDLE_S
+    # Agents stop while the person is in the window they work in, and look at it again before they go on.
+    yield_window: bool = True
+    # How many agents may work at the same time, each in a window of its own.
+    max_agents: int = MAX_AGENTS
     # Agents may read text on screen with Windows OCR to find controls UI Automation can't see.
     ocr_enabled: bool = True
     # Agents may ask a vision model where a described control is (vision.py): "off", "local" or "cloud".
@@ -71,6 +76,7 @@ class Settings:
         if self.input_mode not in INPUT_MODES:
             self.input_mode = "never"  # an unknown mode never grants more than the person chose
         self.borrow_idle_s = max(MIN_BORROW_IDLE_S, min(int(self.borrow_idle_s), 120))
+        self.max_agents = max(1, min(int(self.max_agents), MAX_AGENTS))
         if self.vision_mode not in VISION_MODES:
             self.vision_mode = "off"
         self.vision_local_url = self.vision_local_url.strip() or DEFAULT_LOCAL_URL
@@ -101,7 +107,7 @@ _problems: dict[Path, str] = {}
 
 def restrictive() -> Settings:
     """What applies when a settings file exists but can't be read and nothing was read from it before."""
-    return Settings(input_mode="never", waits_enabled=False, vision_mode="off")
+    return Settings(input_mode="never", waits_enabled=False, vision_mode="off", max_agents=1)
 
 
 def load_or_default(path: Path | None = None) -> Settings:
@@ -114,8 +120,8 @@ def load_or_default(path: Path | None = None) -> Settings:
     except (OSError, ValueError, TypeError) as e:
         kept = _last_good.get(p)
         _problems[p] = (f"{p} could not be read ({type(e).__name__}); using "
-                        + ("the last settings read from it" if kept else "restrictive settings (no real input, "
-                           "no waits, no vision)") + " until it is fixed or saved again")
+                        + ("the last settings read from it" if kept else "restrictive settings (one agent, no real "
+                           "input, no waits, no vision)") + " until it is fixed or saved again")
         return replace(kept) if kept else restrictive()
     _problems.pop(p, None)
     if p.exists():

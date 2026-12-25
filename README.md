@@ -106,14 +106,15 @@ Then ask the agent something like "take the Notepad window as your scope and typ
 | `redact` | While recording, hide an element in every frame of the tutorial |
 | `annotate`, `render` | Edit one of its recordings' annotation layer and render it again |
 | `profile` | What earlier sessions learned about the scope's app; add a note for the next agent ([below](#app-profiles)) |
-| `release_scope`, `status` | Give the desktop back; see who is driving |
+| `release_scope`, `status` | Give the window back; see who is working |
 
 ### Keep the session key
 
 Call `take_scope(scope="window:123")` to start. Save the returned `session` even if you get
-`lease_busy`. Your `label` identifies you in the queue and on busy windows. One session drives
-at a time. Retry with that key within 30 seconds to keep your
-place. A second call without it starts a separate session, even from the same client.
+`lease_busy`. Your `label` identifies you in the queue and on busy windows. Up to four sessions work side by
+side, each in a window of its own. If the window is taken or every place is, retry with that key within
+30 seconds to keep your place in the queue. A second call without it starts a separate session, even from the same
+client.
 
 Pass the key as `session` to `observe`, `find`, `read`, `act`, `screenshot`, `profile`, `record_start`,
 `record_stop`, `redact` and `release_scope`. Reuse it after reconnecting. To change windows, call
@@ -235,7 +236,11 @@ print them; the settings page lists them and has a switch that turns learning an
 The gateway is the only path to the desktop. Every action goes through the same checks, and every
 refusal is logged.
 
-- **One driver at a time.** An agent holds a lease with a time limit, and others queue behind it.
+- **One agent to a window.** An agent holds a lease with a time limit on its window, dialogs included. Up to four
+  work side by side; the next one waits in a queue, and so does one that wants a window another agent has. An agent
+  with a whole screen works alone. A question to you holds up only the agent it is about, and while it is open no
+  agent borrows your mouse or keyboard. The panic key stops all of them. How many may work at once is on the settings
+  page; with 1, they take turns.
 - **Scope.** A window scope is tied to that window and the process instance that owns it. Background
   actions go only to the scope's own windows. When real input is used, the click target is checked
   against the window actually under the pointer, and keystrokes are refused if focus has left the
@@ -260,6 +265,10 @@ refusal is logged.
   so what you type goes on into your own window and can't answer it: only a mouse click can. A click
   that a program made, such as a remote-control app, counts too, and the log says so. The same
   question can also go to your phone; see [Approvals on your phone](#approvals-on-your-phone).
+  The question names the agent, and there is only one at a time. Two No's in a row stop that agent: it
+  gets `paused` for everything it tries, and so does a new session of the same client, until you run
+  `overshoulder resume` and answer Yes. A question that nobody answers doesn't count as a No. A panic closes
+  the open question and those that wait, and what they were about isn't done.
 - **Narrowing.** A session can do less than its scope allows. `read_only` refuses every action but
   observing, screenshots and recording; `no_typing` refuses typing, `set_value` and hotkeys;
   `deny_processes` (for example `chrome.exe`) takes a program's windows out of the scope, so agents
@@ -291,8 +300,8 @@ refusal is logged.
   start the programs yourself; then press the panic key again.
   The watchdog is a separate process, so agents can't stop it. If it ends, hangs or can't get its key,
   the gateway stops every agent within five seconds until the key works again; `overshoulder status`
-  and the settings page say why. It also outlines the active scope and
-  shows the agent's own blue pointer where it last acted; neither appears in recordings.
+  and the settings page say why. It also outlines each agent's window
+  and shows the agent's own blue pointer where it last acted; neither appears in recordings.
 - **Settings that give agents more.** The gateway keeps the settings, phone and client files as you
   last accepted them, in memory and in `accepted-config.json`. A change that gives agents more (a new
   client or token, a looser grant or limit, a higher input mode, a new phone channel or destination,
@@ -424,6 +433,14 @@ for a step that can be done without them doesn't get them: the step is done with
 looks afterwards and finds that nothing happened may it ask for the same step with yours. If Overshoulder
 crashes while an agent drags something with your mouse, the watchdog lets go of the button.
 
+You can step into an agent's window at any time. As soon as you click, scroll or type there, the agent stops,
+and nothing more of it reaches that window until you go to another one or have been still for 30 seconds.
+Watching it, moving the mouse and answering a question don't stop the agent. A step that comes while you are
+in the window waits for up to 40 seconds, then fails with `person_active`. The agent hasn't seen what you did
+there, so its next step is refused with `look_first` until it has looked at the window again. When an agent has
+a whole screen, this goes for each window on it. To switch it off, untick "An agent stops while I am in the
+window it works in" in `overshoulder settings`.
+
 Some apps come in front by themselves when an agent works in them. During an action and for two seconds after
 it, Overshoulder then puts your window back, before the next key you press arrives anywhere. It leaves the app
 in front if you went there yourself: with a click on it, the taskbar, Alt+Tab or the Windows key, or by opening
@@ -499,8 +516,10 @@ overshoulder client limit claude-code --any-wait-folder   # lift it
 When an agent needs your Yes, Overshoulder can ask your phone at the same time as the box on your
 desk. The first answer counts and closes the other prompt. No answer before the time runs out (60
 seconds unless you change it) is No. Set it up in `overshoulder settings` under "Approvals on your
-phone", then press "Send a test question" to check it. Two questions are asked at the PC alone:
-whether a panic is over, and changed settings.
+phone", then press "Send a test question" to check it. Some questions are asked at the PC alone:
+whether a panic is over, whether a stopped agent may go on, changed settings, and what can't be undone, such as
+Send, Delete or Pay. That last kind goes to the phone too if you tick "Also ask my phone about what can't be undone".
+Two questions reach the phone at least 10 seconds apart, so that a tap meant for the first doesn't answer the next.
 
 Your PC only makes outgoing requests. The phone receives the agent's label, what it wants to do,
 the program's name and when the question expires. The window's title and a
@@ -657,7 +676,9 @@ writes `tutorial-2.mlt` with its media in `edit-2/`.
   in both directions. In one of them it approved Delete with Allow and Confirm when the plan was to deny
   it. The cause is not known ([phone check](https://github.com/drknowhow/overshoulder/tree/main/docs/evidence/phase3-phone)). Both later runs passed: one
   asked its questions 10 s apart, and the other, after the titles began naming the action, 1.5 s apart.
-  Use phone approvals for actions you could undo, or answer at the desk.
+  That is why the phone isn't asked about what can't be undone unless you want it to be, and why its
+  questions come at least 10 s apart. It goes by the words on the button and in the dialog, so a button
+  with an unusual name can still be asked about there.
 - Approvals go by what a control is called, what the texts in it say, and the text of the dialog it is
   in. The words it looks for are English, so in an app in another language few buttons ask. A dialog that
   an app draws inside its own window isn't known as one, so there only the button's name counts. An entry
@@ -667,8 +688,9 @@ writes `tutorial-2.mlt` with its media in `edit-2/`.
 - Overshoulder doesn't notice every way of using the PC. Someone who watches a film or plays with a
   controller counts as idle, so choose **Never** for that time; a full-screen game that minimizes itself when
   another window comes in front stays minimized. On a touch screen, a tap on the agent's window may have to
-  be repeated while the agent acts there. Through a remote-control app, a click or a key stops an agent that
-  is using the mouse or keyboard, but moving the mouse alone doesn't.
+  be repeated while the agent acts there, and may not stop the agent as a click does. Through a
+  remote-control app, a click or a key stops an agent that is using the mouse or keyboard, but moving the
+  mouse alone doesn't.
 - An app that draws its own controls, as WPF and Electron apps do, doesn't say which one has the focus
   while its window is in the background. So Enter and Space ask there if the window has a button like
   *Delete* or *Send* at all. Text that could press such a button, with a line break or in WPF with the
