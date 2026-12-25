@@ -111,29 +111,33 @@ def require_not_password(action: str, is_password: bool | None) -> None:
 _CONSEQUENTIAL = re.compile(
     r"\b(send|delete|remove|erase|discard|purchase|buy|pay|checkout|order|place order|install|uninstall|"
     r"format|submit|publish|post|transfer|wipe|reset|sign out|log out|empty trash|overwrite|replace all|save|"
-    r"replace)\b",
+    r"without saving|replace)\b",
     re.IGNORECASE)
 # What a dialog says it will do, in the forms no button is named with. A participle counts after "be" and the like
 # only: "will be deleted" is a question, "3 files were deleted" and "Your message has been sent" are news. So is "Your
 # report is published", where "the files are deleted" may well be about what comes next.
 _ANNOUNCED = re.compile(
     r"\b(?:deletes|deleting|deletion|removes|removing|removal|erases|erasing|overwrites|overwriting|replaces|"
-    r"replacing|uninstalls|uninstalling|formatting|wiping|lose|permanently|irreversible|unsaved|without saving|"
+    r"replacing|uninstalls|uninstalling|formatting|wiping|lose|permanently|irreversible|unsaved|"
     r"(?:to|empty|empties) the (?:recycle bin|trash|bin)|(?:not|\w+n['\u2019]t) be saved|"
     r"(?:cannot|can['\u2019]t) be (?:undone|recovered)|"
     r"(?:be|being|gets?|are|is)\s+(?:[\w'\u2019-]+,?\s+){0,2}(?:deleted|removed|erased|discarded|overwritten|"
     r"uninstalled|wiped|formatted|charged|lost)|"
     r"(?:be|gets?)\s+(?:[\w'\u2019-]+,?\s+){0,2}(?:replaced|sent|submitted|published|posted|reset|transferred|"
-    r"destroyed|cleared|cancell?ed|billed))\b",
+    r"destroyed|cleared|cancell?ed|billed|installed|purchased|bought|paid))\b",
     re.IGNORECASE)
-_PATH = re.compile(r"""(?:\b[a-z]:[\\/]|\\\\)(?:[^\\/:*?"<>|\r\n]*[\\/])*\S*|\b\w+://\S*""", re.IGNORECASE)
+# A path or a web address. Past a space a path goes on only in a word that holds the same separator, so that the
+# sentence after it is read; and in the two common names with more spaces, "OneDrive - Name" and "Program Files (x86)".
+_PATH = re.compile(r"(?:\b[a-z]:\\|\\\\)\S*(?: +(?:- +|Files +(?=\(x86\)))?[^\s\\]*\\\S*)*|"
+                   r"\b[a-z]:/\S*(?: +[^\s/]*/\S*)*|\b\w+://\S*", re.IGNORECASE)
 # Buttons that say yes to whatever their dialog asks; what they confirm is in the dialog's text.
 _AFFIRMATIVE = re.compile(
-    r"^\W*(ok|okay|yes|yes to all|continue|confirm|allow|accept|agree|i agree|proceed|apply|finish|run|"
-    r"go|do it)\W*$", re.IGNORECASE)
+    r"^\W*(?:(?:ok|okay|yes|confirm|continue|proceed)\b.*|(?:leave|quit|exit|reload|restart)(?: (?:now|page|site))?|"
+    r"allow|accept|agree|i agree|apply|finish|run|go|do it)\W*$|\b(?:anyway|recycle bin|trash|to (?:the )?bin)\W*$",
+    re.IGNORECASE | re.DOTALL)
 _VK_CTRL, _VK_SHIFT, _VK_ALT, _VK_WIN, _VK_RWIN = 0x11, 0x10, 0x12, 0x5B, 0x5C
 _VK_TAB, _VK_ESC, _VK_DEL, _VK_ENTER, _VK_F4 = 0x09, 0x1B, 0x2E, 0x0D, 0x73
-_VK_D, _VK_Q, _VK_S, _VK_W, _VK_SPACE = 0x44, 0x51, 0x53, 0x57, 0x20
+_VK_D, _VK_M, _VK_Q, _VK_S, _VK_W, _VK_SPACE = 0x44, 0x4D, 0x51, 0x53, 0x57, 0x20
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")  # all but tab and the line breaks
 
 # Combos that act on the shell rather than the focused window, so they would leave the scope.
@@ -159,7 +163,7 @@ PRESSES = _CLICK_ACTIONS | POINTED_ACTIONS
 # Drop targets that throw away what is dropped on them, on top of the consequential names above. A bare
 # "bin" is left out: build folders are called that.
 _DISCARD_DROP = re.compile(r"\b(recycle bin|trash|wastebasket|deleted items)\b", re.IGNORECASE)
-_SINGLE_LINE = TEXT_FIELDS = frozenset({"edit", "combobox", "spinner"})
+TEXT_FIELDS = frozenset({"edit", "combobox", "spinner"})
 # Controls that Space presses while they have the focus, and Enter too. In a dialog Enter presses only the first
 # ones; with the focus on another control it presses the default button.
 _PUSHED = frozenset({"button", "splitbutton", "hyperlink", "menuitem"})
@@ -167,7 +171,7 @@ PRESSABLE = _PUSHED | {"checkbox", "radiobutton", "tabitem", "listitem", "treeit
 # Controls whose own name says what a press on them does, and so do the texts in them.
 LABELLED = _PUSHED | {"checkbox", "radiobutton"}
 # Controls that take a click on them themselves, unless a button lies on them. Any other element is only a place.
-TAKES_CLICKS = LABELLED | _SINGLE_LINE
+TAKES_CLICKS = LABELLED | TEXT_FIELDS
 _MODIFIERS = frozenset({_VK_CTRL, _VK_SHIFT, _VK_ALT, _VK_WIN, _VK_RWIN})
 
 
@@ -249,7 +253,7 @@ def deletes_in_mail_or_folders(combo: str) -> bool:
 
 
 def is_affirmative(name: str) -> bool:
-    return bool(name) and bool(_AFFIRMATIVE.match(name.replace("&", "")))
+    return bool(name) and bool(_AFFIRMATIVE.search(name.replace("&", "")))
 
 
 def dialog_reason(action: str, button: str, dialog_text: str | None) -> str | None:
@@ -271,6 +275,11 @@ def _dialog_says(doing: str, dialog_text: str | None) -> str | None:
     return None
 
 
+def _is_enter(keys: frozenset[int]) -> bool:
+    """Whether a combo gives the control with the focus Enter's character, which Windows makes of Ctrl+M too."""
+    return _VK_ENTER in keys or keys - {_VK_SHIFT} == {_VK_CTRL, _VK_M}
+
+
 def _characters(action: str, params: dict) -> set[str]:
     """What the keys of an action send to the control that has the focus, in capitals: "\\r" for Enter, "?" for a
     key whose character depends on the keyboard. Nothing for a shortcut such as Ctrl+B."""
@@ -278,11 +287,9 @@ def _characters(action: str, params: dict) -> set[str]:
         return set(str(params.get("text", "")).replace("\n", "\r").upper())
     keys = combo_keys(str(params.get("combo", "")))
     ctrl, alt = _VK_CTRL in keys, _VK_ALT in keys
-    out = set()
+    out = {"\r"} if _is_enter(keys) else set()
     for vk in keys - _MODIFIERS:
-        if vk == _VK_ENTER:
-            out.add("\r")
-        elif vk == _VK_SPACE:
+        if vk == _VK_SPACE:
             out |= set() if alt else {" "}  # Alt+Space opens the window's menu
         elif _printable_vk(vk) and (alt or not ctrl):
             digit = vk - 0x30 if 0x60 <= vk <= 0x69 else vk  # one of the number pad
@@ -386,12 +393,12 @@ def approval_reason(action: str, target_name: str = "", params: dict | None = No
         # Delete and F4 do that whatever else is held down with them.
         if keys in _CONSEQUENTIAL_KEYS or _VK_DEL in keys or _VK_F4 in keys and keys & {_VK_ALT, _VK_CTRL}:
             return f"hotkey {combo}"
-        if _VK_ENTER in keys and focused_type.lower() in _SINGLE_LINE:
-            return "Enter in a single-line field may submit a form"
-        if keys in _PASTE_KEYS and focused_type.lower() in _SINGLE_LINE:
-            return "a paste into a single-line field may hold a line break and submit a form"
-    if action == "type" and re.search(r"[\r\n]", str(params.get("text", ""))) and focused_type.lower() in _SINGLE_LINE:
-        return "Enter in a single-line field may submit a form"
+        if _is_enter(keys) and focused_type.lower() in TEXT_FIELDS:
+            return "Enter in a text field may submit a form"
+        if keys in _PASTE_KEYS and focused_type.lower() in TEXT_FIELDS:
+            return "a paste into a text field may hold a line break and submit a form"
+    if action == "type" and re.search(r"[\r\n]", str(params.get("text", ""))) and focused_type.lower() in TEXT_FIELDS:
+        return "Enter in a text field may submit a form"
     return None
 
 

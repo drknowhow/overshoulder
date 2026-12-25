@@ -1793,7 +1793,14 @@ def test_the_element_under_a_screen_point_names_the_button_around_it(monkeypatch
     "Quit without saving?", "Your changes will not be saved. Continue?", "Your changes won\u2019t be saved.",
     "All data on drive E: will be destroyed.", "The history will be cleared.", "You will be billed $20.",
     "This action is irreversible.", "Move it to the Bin?", "You have unsaved changes.", "The visit will be canceled.",
-    "C:\\Users\\me\\report.txt will be deleted"])
+    "The Acme toolbar will be installed.", "3 items will be purchased.", "The invoice will be paid from your account.",
+    "C:\\Users\\me\\report.txt will be deleted",
+    # What looks like more of a path after one
+    "C:\\Reports\\Old files will be permanently deleted on 12/31/2026. Continue?",
+    "C:/Reports/Old files will be deleted on 12/31/2026. Continue?",
+    "D:\\Photos already exists. Overwrite its files and/or folders?", "E:\\ will be formatted as FAT32/exFAT.",
+    "Copy \\\\nas\\a here and delete \\\\nas\\b?", "C:\\Reports will be deleted by CORP\\ann",
+    "C:\\Reports - delete them from \\\\nas\\b too?"])
 def test_a_dialog_that_says_what_will_happen_is_asked_about(text):
     assert policy.dialog_reason("click", "OK", text)
     assert policy.approval_reason("click", "Sent items") is None  # only a dialog is judged that way
@@ -1803,10 +1810,49 @@ def test_a_dialog_that_says_what_will_happen_is_asked_about(text):
     "Your message has been sent.", "3 files were deleted.", "Report published", "The form was submitted",
     "It is done. Files moved, others deleted by you", "Closed by the user", "You have lost the connection",
     "Trash is empty", "Files are being sent to the printer", "Show the trash in the sidebar",
-    "Your report is published", "Folder: C:\\Users\\me\\Order 2024\\Post", "Folder: D:/Save games/Post",
-    "Folder: \\\\server\\Order\\Post", "See https://example.com/order/post"])
+    "Your report is published", "Installing the update failed", "Acme is installed", "The invoice is paid",
+    "Folder: C:\\Users\\me\\Order 2024\\Post", "Folder: D:/Save games/Post",
+    "Folder: \\\\server\\Order\\Post", "See https://example.com/order/post",
+    "C:\\Users\\me\\OneDrive - Contoso\\Purchase Orders\\march.xlsx was written",
+    "Cannot open C:\\Program Files (x86)\\Acme\\save\\slot1.dat"])
 def test_a_dialog_that_says_what_has_happened_is_not(text):
     assert policy.dialog_reason("click", "OK", text) is None
+
+
+@pytest.mark.parametrize("name", [
+    "Yes", "Yes, I'm sure", "&Yes", "OK, got it", "Continue anyway", "Proceed to the next step", "Confirm removal",
+    "Yes\nThey go at once", "Move to Recycle Bin", "Move to Trash", "Move to the bin", "Close anyway", "Leave",
+    "Leave page", "Reload", "Quit", "Exit", "Restart now"])
+def test_a_button_that_does_what_its_dialog_asks_is_judged_by_the_question(name):
+    question = "Remove report.docx?"
+    assert question in policy.dialog_reason("click", name, question)
+    assert policy.dialog_reason("click", name, "Your settings were updated.") is None
+    assert question in _keys("enter", "Button", name, text=question, buttons=[])
+
+
+@pytest.mark.parametrize("name", [
+    "No", "Cancel", "Close", "Details", "Back", "Go back", "Help", "Browse...", "Next", "Stay on page", "Keep editing",
+    "bin", "Recycle Bin settings", "Leave it", "Running apps", "Yesterday", "Exit interview.docx"])
+def test_any_other_button_of_a_dialog_is_not(name):
+    assert policy.dialog_reason("click", name, "Remove report.docx?") is None
+
+
+def test_a_button_that_drops_unsaved_work_asks_wherever_it_is():
+    for name in ("Exit without saving", "Close without saving"):
+        assert policy.approval_reason("click", name)
+
+
+def test_an_open_menu_is_no_dialog_that_cannot_be_read(monkeypatch):
+    """Browsers show theirs in a window that another one owns, as toolkits do their dialogs."""
+    kinds = ["pane", "menu", "menuitem", "separator"]
+    monkeypatch.setattr(core, "_is_dialog", lambda h: True)
+    monkeypatch.setattr(core.w, "_enum_children", lambda h: [])
+    monkeypatch.setattr(core, "_inside", lambda h: [(kind, SimpleNamespace(name="")) for kind in kinds])
+    assert core._dialog_text(0x10) == ""
+    for of_a_dialog in ("titlebar", "button"):  # one that the app paints may have a menu too
+        kinds.append(of_a_dialog)
+        assert core._dialog_text(0x10) is None
+        kinds.remove(of_a_dialog)
 
 
 def test_an_ok_button_is_judged_by_its_dialogs_text(gw):
@@ -1878,6 +1924,16 @@ def test_an_editor_of_the_apps_own_kind_gets_whole_sentences():
     assert _keys("'Hello big world'", "Pane", takes=Takes.MAYBE, **harmless) is None
     assert "'Yes'" in _keys("'why not'", "Pane", takes=Takes.MAYBE)
     assert _keys("'line\n'", "Pane", takes=Takes.ALL) is None and _keys("enter", "Pane", takes=Takes.ALL) is None
+
+
+def test_ctrl_m_is_enter_to_whatever_gets_it(gw):
+    """Windows makes Enter's character of it."""
+    for combo in ("ctrl+m", "ctrl+shift+m"):
+        assert "'Yes'" in _keys(combo, "Edit") and "Enter in a text" in policy.approval_reason(
+            "hotkey", params={"combo": combo}, focused_type="Edit")
+    for combo in ("ctrl+j", "ctrl+alt+m", "m"):
+        assert _keys(combo, "Edit") is None
+        assert policy.approval_reason("hotkey", params={"combo": combo}, focused_type="Edit") is None
 
 
 def test_a_link_with_the_focus_is_pressed_like_a_button():

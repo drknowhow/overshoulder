@@ -185,18 +185,18 @@ def _dialog_text(hwnd: int) -> str | None:
     standard dialog hold it; a task dialog and those of other toolkits draw it, which UI Automation reads."""
     if not _is_dialog(hwnd):
         return ""
-    said = [w.title(h) for h in w._enum_children(hwnd) if w.class_name(h) == "Static"]
+    said, kinds = [w.title(h) for h in w._enum_children(hwnd) if w.class_name(h) == "Static"], set()
     if not any(s.strip() for s in said):
         try:
             inside = [(kind, info.name or "") for kind, info in _inside(hwnd)]
         except Exception:
             return None
+        kinds = {kind for kind, _ in inside}
         said = [name for kind, name in inside if kind == "text"] or [
             name for kind, name in inside if kind not in ("button", "titlebar", "menubar", "menuitem")]
-    else:
-        said += [re.sub(r"<[^>]*>", "", bg.text_in(h)) for h in w._enum_children(hwnd) if _is_shown_text(h)]
+    said += [re.sub(r"<[^>]*>", "", bg.text_in(h)) for h in w._enum_children(hwnd) if _is_shown_text(h)]
     if not any(s.strip() for s in said):
-        return None
+        return "" if "menuitem" in kinds and not kinds & {"titlebar", "button"} else None  # a browser's open menu
     return " ".join(s for s in (w.title(hwnd), *said) if s.strip())
 
 
@@ -204,8 +204,9 @@ def _is_shown_text(hwnd: int) -> bool:
     """A control other than a static one in which a dialog says something: a field that can't be written in, or a text
     with links."""
     cls, style = w.class_name(hwnd).lower(), w.user32.GetWindowLongW(hwnd, bg.GWL_STYLE)
+    field = bg.is_edit_class(hwnd) or cls.startswith(("windowsforms10.edit.", "windowsforms10.richedit"))
     return bool(w.user32.IsWindowVisible(hwnd)) and (
-        cls == "syslink" or bg.is_edit_class(hwnd) and style & (bg.ES_READONLY | bg.ES_PASSWORD) == bg.ES_READONLY)
+        cls == "syslink" or field and style & (bg.ES_READONLY | bg.ES_PASSWORD) == bg.ES_READONLY)
 
 
 IDOK = 1
@@ -968,6 +969,15 @@ class Gateway:
             # The action already happened; report the log failure instead of inviting a retry.
             out["log_error"] = str(e)
         return out
+
+    def log_refusal(self, token: str, lease_id: str, action: str, ref: str, error: GatewayError) -> None:
+        """The log row of an action that never got to run(): its ref is unknown or gone, or the app is busy."""
+        try:
+            client = self.registry.authenticate(token).name
+        except GatewayError:
+            client = None
+        self.log.write("action", client=client, lease=lease_id, action=action, params={"ref": ref}, target=None,
+                       ok=False, error=error.to_dict())
 
     def require_answer(self, hwnd: int) -> None:
         """Refuse work on an app that is busy. Reading from it would wait as long as it is, with the desktop held,

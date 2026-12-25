@@ -208,7 +208,7 @@ class Service:
         if locate.is_found_ref(ref):
             raise ValueError(f"{ref} was found by how the screen looks, not a control; find it again to see "
                              "what is there now")
-        target = self._element_target(ref)
+        target = self._aimed(token, lease_id, "read_value", ref)
         return self.gw.run(token, lease_id, "read_value",
                            lambda t, p: uia.read(self.cache.get(ref)), target=target, read_only=True,
                            params={"ref": ref})["result"]
@@ -354,7 +354,7 @@ class Service:
         frame's pixels, goes into the recording's layer as a redaction."""
         from overshoulder.layer import Layer
 
-        target = self._element_target(ref)
+        target = self._aimed(token, lease_id, "redact", ref)
 
         def perform(t: Target, p):
             rec = self._recordings.get(lease_id)
@@ -456,11 +456,11 @@ class Service:
                 raise ValueError(f"{r} was found by how the screen looks; it takes "
                                  f"{', '.join(sorted(locate.MOUSE_ACTIONS))}. To type there, click it first, "
                                  "then type without a ref")
-        target = self._element_target(ref) if ref else (
+        target = self._aimed(token, lease_id, action, ref) if ref else (
             Target("point", x=int(x), y=int(y)) if x is not None and y is not None else None)
         to_target = None
         if action == "drag":
-            to_target = self._element_target(to_ref) if to_ref else (
+            to_target = self._aimed(token, lease_id, action, to_ref) if to_ref else (
                 Target("point", x=int(to_x), y=int(to_y)) if to_x is not None and to_y is not None else None)
             if target is None or to_target is None:
                 raise ValueError("drag needs a start (ref or x/y) and a drop point (to_ref or to_x/to_y)")
@@ -569,6 +569,14 @@ class Service:
             return None
         where = learn.where_of({"kind": t.kind, "control_type": t.control_type} if t is not None else None)
         return lambda rungs: hints.order(prof, action, where, rungs)
+
+    def _aimed(self, token: str, lease_id: str, action: str, ref: str) -> Target:
+        """_element_target for an action. If it refuses, that is logged, as every refusal in Gateway.run is."""
+        try:
+            return self._element_target(ref)
+        except GatewayError as e:
+            self.gw.log_refusal(token, lease_id, action, ref, e)
+            raise
 
     def _element_target(self, ref: str) -> Target:
         if locate.is_found_ref(ref):

@@ -223,6 +223,9 @@ def test_refs_from_an_ended_lease_are_gone(svc):
     lease = s.acquire(token, "window:16")["lease_id"]
     with pytest.raises(GatewayError, match="unknown ref"):
         s.act(token, lease, "click", ref="t1")
+    [row] = s.gw.log.tail(1)
+    assert (row["event"], row["action"], row["params"]["ref"], row["ok"]) == ("action", "click", "t1", False)
+    assert row["client"] and row["lease"] == lease and "unknown ref" in row["error"]["message"]
 
 
 def test_with_ocr_turned_off_text_is_not_read(svc):

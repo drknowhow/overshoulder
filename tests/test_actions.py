@@ -490,6 +490,9 @@ def test_landed_detection():
     assert A._landed("ab", "ab", "xyz") is False
     assert A._landed(None, "ab", "x") is None
     assert A._landed("ab", "ab\rcd", "\ncd") is True
+    for line_break in ("\n", "\r\n"):  # an edit field gives back both characters, whatever was typed
+        assert A._landed("", "one\r\ntwo", f"one{line_break}two") is True
+    assert A._landed("", "onetwo", "one\ntwo") == A.MISMATCH
     assert A._landed("ab", "abyxz", "xyz") == A.MISMATCH  # changed, but not into the typed text
 
 

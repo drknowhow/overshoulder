@@ -200,12 +200,6 @@ class Ladder:
         Without a gateway (unit tests of the ladder alone) the stop check stands in for it."""
         (self.p.get("gate") or self.p["abort"])()
 
-    def _owns(self, hwnd: int) -> bool:
-        try:
-            return self.scope.owns_window(hwnd)
-        except Exception:
-            return False
-
     def _attempt(self, name: str, ok: bool, detail: str = "") -> None:
         self.out.attempts.append({"method": name, "ok": ok, **({"detail": detail} if detail else {})})
 
@@ -618,11 +612,10 @@ def _landed(before: str | None, after: str | None, text: str):
     text; None if it cannot be read."""
     if before is None or after is None:
         return None
-    needle = text.replace("\r\n", "\n").replace("\n", "\r")[-40:] or text[-40:]
-    if needle and after.count(needle) > before.count(needle):
-        return True
-    plain = text[-40:]
-    if plain and after.count(plain) > before.count(plain):
+    # Controls give a line break back in their own way, whichever way it was typed.
+    was, now, end = (s.replace("\r\n", "\n").replace("\r", "\n") for s in (before, after, text))
+    end = end[-40:]
+    if end and now.count(end) > was.count(end):
         return True
     return False if after == before else MISMATCH
 

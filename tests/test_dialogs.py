@@ -11,7 +11,7 @@ import pytest
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows-only driver")
 
-from bghelpers import Win32App, live_service  # noqa: E402
+from bghelpers import NetApp, Win32App, live_service  # noqa: E402
 
 from overshoulder import settings as st  # noqa: E402
 from overshoulder.driver import background as bg  # noqa: E402
@@ -240,6 +240,17 @@ def test_a_question_in_a_read_only_field_counts_as_the_dialogs_text(press):
         s.act(token, lease, "invoke", ref=_ref(s, token, lease, name="OK", control_type="Button"))
     s.act(token, lease, "invoke", ref=_ref(s, token, lease, name="Cancel", control_type="Button"))
     assert app.wait_pressed() == ["Cancel"] and len(person.asked) == 1
+
+
+def test_a_question_in_a_read_only_field_of_a_net_dialog_counts_too(tmp_path):
+    if not NetApp.COMPILER.exists():
+        pytest.skip("no .NET Framework here")
+    with NetApp(tmp_path, "asks") as app, _agent_on(app, tmp_path) as (s, token, lease, _):
+        assert core._dialog_text(app.hwnd["question"]) == "Confirm Details: All 3 files will be permanently deleted."
+        with pytest.raises(E.ApprovalDenied, match="All 3 files"):
+            s.act(token, lease, "invoke", ref=_ref(s, token, lease, name="OK", control_type="Button"))
+        s.act(token, lease, "invoke", ref=_ref(s, token, lease, name="Cancel", control_type="Button"))
+        assert app.wait_pressed() == ["Cancel"]
 
 
 def test_enter_asks_for_the_ok_of_a_dialog_that_marks_no_default_button(press):

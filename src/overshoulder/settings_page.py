@@ -146,8 +146,9 @@ PAGE = """<!doctype html>
 <section>
   <h2>Finding controls</h2>
   <p class="hint">Some apps draw their own buttons, so Windows can't tell an agent what they are. Reading
-  the text on screen lets an agent find a button by its label. The text is read on this PC with the OCR
-  built into Windows, only in the window the agent has been given, and nothing is sent anywhere.</p>
+  the text on screen lets an agent find a button by its label, and lets Overshoulder notice a click on a
+  Delete that the app only draws, and ask you first. The text is read on this PC with the OCR built into
+  Windows, only in the window the agent has been given, and nothing is sent anywhere.</p>
   <label class="row"><input type="checkbox" name="ocr_enabled" {ocr_enabled}>
     <span>Let agents read text on screen to find controls</span></label>
   <p class="hint">An icon without text can be found by asking a vision model where it is, for example

@@ -142,7 +142,7 @@ nothing about them. Overshoulder then finds them by how the screen looks:
   where they were not before.
 
 All of this reads only the agent's own scope. Reading text can be switched off in the settings, and
-then nothing is read.
+then nothing is read. A click by `x`/`y` on a Delete that the app only paints isn't asked about then.
 
 ## App profiles
 
@@ -227,12 +227,13 @@ refusal is logged.
   If one of these checks can't tell, the answer is no.
 - **Approvals.** Clicking a control named like *Send*, *Delete*, *Buy*, *Pay*, *Install*, *Save* or
   *Replace*, pressing Delete, Alt+F4, Ctrl+S, Ctrl+W, Ctrl+Shift+W, Ctrl+Q or Ctrl+F4, Ctrl+D in
-  Explorer or Outlook, or pressing Enter in a single-line field all need a one-time Yes from the person
-  at the desk. So does an *OK* or *Yes* in a dialog whose text says one of those words ("Delete 3
-  files?"), and the first action in an Open or Save dialog that opens inside a window scope; context
-  menus in such a dialog are refused. Keys and text that would press such a button ask too: Enter or
-  Space on it, Enter where it is the default button, its underlined letter, or the letter of an item in
-  an open menu. No answer within 60 seconds is No. The box never takes your keyboard,
+  Explorer or Outlook, or pressing Enter in a text field all need a one-time Yes from the person at the
+  desk. So does an *OK*, a *Yes* or another button that agrees, such as *Continue anyway*, *Move to
+  Recycle Bin* or *Leave*, in a dialog whose text says one of those words ("Delete 3 files?") or that
+  something will be lost. So does the first action in an Open or Save dialog that opens inside a window
+  scope; context menus in such a dialog are refused. Keys and text that would press such a button ask
+  too: Enter or Space on it, Enter where it is the default button, its underlined letter, or the letter of
+  an item in an open menu. No answer within 60 seconds is No. The box never takes your keyboard,
   so what you type goes on into your own window and can't answer it: only a mouse click can. A click
   that a program made, such as a remote-control app, counts too, and the log says so. The same
   question can also go to your phone; see [Approvals on your phone](#approvals-on-your-phone).
@@ -617,10 +618,11 @@ writes `tutorial-2.mlt` with its media in `edit-2/`.
   asked its questions 10 s apart, and the other, after the titles began naming the action, 1.5 s apart.
   Use phone approvals for actions you could undo, or answer at the desk.
 - Approvals go by what a control is called, what the texts in it say, and the text of the dialog it is
-  in. A dialog that an app draws inside its own window isn't known as one, so there only the button's
-  name counts. Nor does Overshoulder know a shortcut that an app handles itself and doesn't tell UI
-  Automation about. Edge doesn't say which letters its menu items have, so there any letter asks if one
-  of the items would.
+  in. The words it looks for are English, so in an app in another language few buttons ask. A dialog that
+  an app draws inside its own window isn't known as one, so there only the button's name counts. An entry
+  of a list counts by its name only, and a drag by where it ends. Nor does Overshoulder know a shortcut
+  that an app handles itself and doesn't tell UI Automation about. Edge doesn't say which letters its
+  menu items have, so there any letter asks if one of the items would.
 - Overshoulder doesn't notice every way of using the PC. Someone who watches a film or plays with a
   controller counts as idle, so choose **Never** for that time; a full-screen game that minimizes itself when
   another window comes in front stays minimized. On a touch screen, a tap on the agent's window may have to
@@ -631,7 +633,7 @@ writes `tutorial-2.mlt` with its media in `edit-2/`.
   *Delete* or *Send* at all. Text that could press such a button, with a line break or in WPF with the
   letter marked on it, is refused unless it comes with the ref of its field.
 - Windows Forms and WPF don't always say which button is the default one. There Enter asks if any button
-  it could press is called like that, except in an editor that writes a new line.
+  it could press is called like that. In a text field it asks anyway, also in many that have several lines.
 - A field in a WPF window loses the focus as soon as your own window is back in front, and drops what is typed
   then. So typing there needs your keyboard; `set_value` doesn't.
 - Letters that press buttons or menu items have to be sent one at a time, so that each is judged by what
@@ -644,7 +646,8 @@ writes `tutorial-2.mlt` with its media in `edit-2/`.
   and Character Map). Refs found this way take only mouse actions; to type, click first.
 - OCR misreads a few words, and a click by `x`/`y` on such a button isn't asked about: 34 of 2,233 painted
   buttons with names like *Delete* or *Send*, drawn in seven fonts, half of the 34 in print of 12 pixels or
-  less. Nor is one on an icon without a word.
+  less. Nor is one on an icon without a word. What counts is the line of text nearest to the click, so a
+  word on another line of the button, or far from the click on a very wide one, isn't noticed.
 - The vision model's own confidence is not used: measured with Qwen3-VL 8B it was 0.99 for right and
   wrong boxes alike. A cold local model takes about 30 s to load. The cloud option was tested against a
   stand-in server only, not a real provider.

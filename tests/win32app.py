@@ -1,5 +1,5 @@
-"""Classic Win32 apps for tests. The first two stay right of every monitor and are never activated, so a run
-neither shows nor takes the focus from whoever is at the PC. The other two are on screen and do take it: for a
+"""Classic Win32 apps for tests. All but "letter" and "jumper" stay right of every monitor and are never activated,
+so a run neither shows nor takes the focus from whoever is at the PC. Those two are on screen and do take it: for a
 desktop nobody is using (test_desktop_focus.py).
 
 win32app.py dialogs
