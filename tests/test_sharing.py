@@ -17,7 +17,7 @@ from overshoulder import approvals, badge, brand  # noqa: E402
 from overshoulder.driver.windows import Rect  # noqa: E402
 from overshoulder.gateway import errors as E  # noqa: E402
 from overshoulder.gateway.lease import IDLE_S, LeaseManager  # noqa: E402
-from overshoulder.gateway.onscreen import View, both_windows, in_the_way  # noqa: E402
+from overshoulder.gateway.onscreen import Taken, View, both_windows, in_the_way  # noqa: E402
 from overshoulder.watchdog import is_shown  # noqa: E402
 
 
@@ -147,6 +147,96 @@ def test_a_step_counts_and_so_does_the_person_in_the_window(two):
     one.now.meta["presence"] = SimpleNamespace(here=lambda: True)
     g.shown()
     assert one.now.acted_at > 0
+
+
+def test_one_that_gets_the_turn_without_having_watched_looks_first_too(team):
+    one, other = Agent(team), Agent(team)
+    one.take()
+    with pytest.raises(E.LeaseBusy):
+        other.take()
+    one.take(watch=True)
+    other.take()
+    with pytest.raises(E.LookFirst):
+        other.click()
+    other.look()
+    assert other.click()["ok"]
+
+
+def test_new_limits_do_not_replace_the_look(two):
+    one, other = two
+    with pytest.raises(E.LeaseBusy):
+        other.take()
+    one.take(watch=True)
+    other.take()
+    one.team.g.release(one.team.token, one.now.id)
+    other.take(limits={"no_typing": True})
+    with pytest.raises(E.LookFirst):
+        other.click()
+
+
+def test_one_that_watches_is_not_passed_over_in_the_queue(team, two):
+    one, other = two
+    third = Agent(team)
+    with pytest.raises(E.LeaseBusy):
+        other.take()
+    one.take(watch=True)
+    with pytest.raises(E.LeaseBusy, match="first in the queue"):
+        third.take()
+    assert other.take()
+
+
+def test_the_turn_does_not_pass_while_the_person_works_in_the_window(two):
+    one, other = two
+    lease = one.now
+    lease.acted_at -= IDLE_S + 1  # and no badge has been drawn since they came
+    lease.meta["presence"] = SimpleNamespace(here=lambda windows=(): True, unseen=lambda windows=(): False)
+    with pytest.raises(E.LeaseBusy):
+        other.take()
+
+
+def test_one_with_a_place_does_not_wait_for_one_that_can_have_none(tmp_path):
+    team = Team(tmp_path, agents=2)
+    one, other, third = Agent(team), Agent(team), Agent(team)
+    one.take(), other.take(watch=True)
+    for agent in (third, other):
+        with pytest.raises(E.LeaseBusy):
+            agent.take()
+    one.take(watch=True)
+    with pytest.raises(E.LeaseBusy):
+        third.take()
+    assert other.take() and not other.now.watches  # or nobody would act
+
+
+def test_a_lease_that_moves_to_a_window_takes_the_turn_there():
+    leases = LeaseManager(clock := Clock(), places=lambda: 4, clash=in_the_way, shares=both_windows)
+    leases.acquire("one", scope_of("window:1"), ttl_s=600)
+    clock.t += IDLE_S
+    leases.acquire("two", scope_of("window:2"), ttl_s=600)
+    leases.acquire("two", scope_of("window:1"), ttl_s=600)
+    assert [a.client for a in leases.all() if not a.watches] == ["two"]
+
+
+@pytest.mark.parametrize("before", ["new", "queued", "watches"])
+def test_one_that_comes_as_the_person_takes_over_gets_nothing(team, monkeypatch, before):
+    one, other = Agent(team), Agent(team)
+    one.take()
+    if before == "queued":
+        with pytest.raises(E.LeaseBusy):
+            other.take()
+    elif before == "watches":
+        other.take(watch=True)
+        one.take(watch=True)
+    key = Taken.key(one.now.scope)
+    acquire = team.g.leases.acquire
+    monkeypatch.setattr(team.g.leases, "acquire", lambda *args, **kw: team.g.take_over(key) and acquire(*args, **kw))
+    with pytest.raises(E.TakenOver):
+        other.take(watch=before != "watches")
+    monkeypatch.undo()
+    assert all(a.held for a in team.g.leases.all())
+    assert len(team.g.leases.all()) == (1 if before == "new" else 2)  # a new one has no key to come back with
+    team.g.hand_back(key)
+    if before != "new":
+        assert other.look()["ok"]
 
 
 def test_a_step_under_way_stops_when_the_turn_passes(two):
