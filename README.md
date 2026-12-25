@@ -465,7 +465,7 @@ few steps that need a real mouse or keyboard, such as a drag from one window to 
 In every mode, touching the mouse or keyboard stops an agent that is using them. An agent that wants yours
 for a step that can be done without them doesn't get them: the step is done without them, and only if it
 looks afterwards and finds that nothing happened may it ask for the same step with yours. If Overshoulder
-crashes while an agent drags something with your mouse, the watchdog lets go of the button.
+crashes while an agent has your mouse or keyboard, the watchdog lets go of the button and brings your window back.
 
 You can step into an agent's window at any time. As soon as you click, scroll or type there, the agent stops,
 and nothing more of it reaches that window until you go to another one or have been still for 30 seconds.

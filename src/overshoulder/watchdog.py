@@ -461,7 +461,8 @@ class OnScreen:
 def run(port: int | None = None, hotkey: str = DEFAULT_HOTKEY, idle_resume_s: float = 5.0) -> None:
     import tkinter as tk
 
-    from overshoulder.server import DEFAULT_PORT, ensure_operator_key
+    from overshoulder.gateway.lent import LENT_FILE, give_back
+    from overshoulder.server import DEFAULT_PORT, ensure_operator_key, operator_key_path
 
     op = Operator(port or DEFAULT_PORT, ensure_operator_key())
     state = WatchdogState(idle_resume_s=idle_resume_s)
@@ -477,6 +478,13 @@ def run(port: int | None = None, hotkey: str = DEFAULT_HOTKEY, idle_resume_s: fl
     root = tk.Tk()
     root.withdraw()
     shown: dict[int, OnScreen] = {}  # by the agent's place
+    lent = operator_key_path().parent / LENT_FILE
+
+    def look_for_lent():
+        """Apart from poll, which may wait for a gateway that has ended."""
+        root.after(TICK_MS, look_for_lent)
+        if give_back(lent, _put_back):
+            _say("gave the person's window and pointer back, which an agent had when the gateway ended")
 
     def poll():
         root.after(TICK_MS, poll)  # first, so that a fault below doesn't end the signs of life
@@ -496,4 +504,5 @@ def run(port: int | None = None, hotkey: str = DEFAULT_HOTKEY, idle_resume_s: fl
 
     print(f"watchdog: auto-pause on physical input; daemon port {port or DEFAULT_PORT}", flush=True)
     root.after(TICK_MS, poll)
+    root.after(TICK_MS, look_for_lent)
     root.mainloop()

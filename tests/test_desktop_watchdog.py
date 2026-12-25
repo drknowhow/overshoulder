@@ -125,3 +125,39 @@ def test_the_watchdog_lets_go_of_a_drag_whose_gateway_died(programs):
     finally:
         programs.running[0].kill()
         user32.mouse_event(0x0004, 0, 0, 0, 0)
+
+
+LEND = """import json, os, sys, threading, time
+from overshoulder.driver import background as bg
+from overshoulder.gateway.lent import LENT_FILE, Lent
+def lend():
+    home = os.environ["OVERSHOULDER_HOME"]
+    while not os.path.exists(home + "/lend"):
+        time.sleep(0.05)
+    theirs, agents = json.load(open(home + "/lend"))
+    from pathlib import Path
+    Lent(Path(home, LENT_FILE)).note(((300, 200), theirs), agents)
+    bg.set_foreground(agents)
+if "serve" in sys.argv:
+    threading.Thread(target=lend, daemon=True).start()"""
+
+
+@pytest.mark.parametrize("programs", [LEND], indirect=True, ids=["lend"])
+def test_the_watchdog_gives_back_the_window_that_a_gateway_had_when_it_died(programs):
+    from bghelpers import Win32App, cursor
+
+    from overshoulder.driver import windows as w
+    programs.start("watchdog", "--hotkey", KEY)
+    programs.until(lambda: programs.paused() is None, 30)
+    with Win32App("jumper") as app, Win32App("letter") as letter:
+        letter.order("front")
+        programs.until(lambda: w.foreground() == letter.hwnd["main"], 5)
+        written = programs.home / "lend.new"
+        written.write_text(json.dumps([letter.hwnd["main"], app.hwnd["main"]]))
+        written.rename(programs.home / "lend")
+        programs.until(lambda: w.foreground() == app.hwnd["main"], 5)
+        time.sleep(1)
+        assert w.foreground() == app.hwnd["main"]  # it may only take its time
+        programs.running[0].kill()
+        programs.until(lambda: w.foreground() == letter.hwnd["main"], 5, gateway=False)
+        assert cursor() == (300, 200) and not (programs.home / "lent.json").exists()
