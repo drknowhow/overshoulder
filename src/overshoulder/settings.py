@@ -50,6 +50,8 @@ class Settings:
     show_badge: bool = True
     # Agents may ask to draw marks over their window, to show the person something.
     marks: bool = True
+    # Agents are told what changed in their window, can wait for the next change, and can do several steps in a row.
+    live: bool = True
     # How many agents may work at the same time, each in a window of its own.
     max_agents: int = MAX_AGENTS
     # Agents may read text on screen with Windows OCR to find controls UI Automation can't see.

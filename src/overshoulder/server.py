@@ -29,14 +29,12 @@ from starlette.responses import JSONResponse
 
 from overshoulder import __version__
 from overshoulder.approvals import SettingsApprover
-from overshoulder.driver import input as inp
 from overshoulder.gateway.clients import default_home
 from overshoulder.gateway.core import Gateway
-from overshoulder.gateway.errors import GatewayError, LeaseBusy, LeaseInvalid, Paused, Unauthorized
+from overshoulder.gateway.errors import LeaseBusy, LeaseInvalid, Paused, Unauthorized
 from overshoulder.gateway.lease import BEAT_S
 from overshoulder.narrate import NarrationError
-from overshoulder.scope import ScopeError
-from overshoulder.service import ACTIONS, Service
+from overshoulder.service import ACTIONS, Service, refusal
 from overshoulder.settings_page import NEXT_RE, Sessions, bounded_body
 from overshoulder.settings_page import routes as settings_routes
 
@@ -65,6 +63,9 @@ INSTRUCTIONS = """Overshoulder lets you see and operate desktop apps on this Win
    to_ref or to_x/to_y. For a t-ref, v-ref or x/y target the result also says how much changed in
    the target's own area ("area"); expect={"text_appears": "Saved"} checks with OCR that the words
    showed up, and expect={"area_changed": true} that the target's area changed.
+   Its "changes" say what is different in the window now, with refs for what appeared, so you need not
+   observe again after each step. steps() runs up to 10 actions in a row and stops at the first
+   surprise. watch() waits for the next change and tells only that.
 4. Typing goes to the focused control in your scope; pass ref to focus a control first.
 5. Refusals are deliberate (taken_over, out_of_scope, denied, approval_denied, narrowed, paused, lease_revoked,
    needs_real_input, person_active, look_first): observe again or stop; never try to work around them. While the
@@ -239,14 +240,12 @@ class Daemon:
         lock, this is for work that never touches the desktop (rendering, annotation files)."""
         try:
             return fn(*args, **kwargs)
-        except (GatewayError, ScopeError, inp.FocusLost, inp.KeysHeld, inp.InputError) as e:
-            code = getattr(e, "code", "error")
-            extra = e.to_dict() if isinstance(e, GatewayError) else {}
-            return {"ok": False, "error": {**extra, "code": code, "message": str(e)}}
         except NarrationError as e:
             return {"ok": False, "error": {"code": "narration_failed", "message": str(e)}}
-        except ValueError as e:
-            return {"ok": False, "error": {"code": "bad_request", "message": str(e)}}
+        except Exception as e:
+            if (error := refusal(e)) is None:
+                raise
+            return {"ok": False, "error": error}
 
     # -- MCP app -------------------------------------------------------------------------------
 
@@ -419,10 +418,40 @@ class Daemon:
             method: "auto" (default; works on the window in the background and uses the person's mouse or
             keyboard only where there is no such way), "background" (never), "input" (theirs, for a step that
             you have done without them and that a look since showed to have done nothing; any other is done
-            without them first). The result's method says what ran."""
+            without them first). The result's method says what ran.
+            changes: what the window shows now that it didn't when you last looked: controls that appeared (with refs
+            you can use at once), are gone or changed, windows that opened or closed, areas of its picture."""
             return await scoped(ctx, session, lambda token, lease: d.svc.act(
                 token, lease, action, ref=ref, x=x, y=y, text=text, combo=combo, value=value,
                 expect=expect, method=method, to_ref=to_ref, to_x=to_x, to_y=to_y))
+
+        @mcp.tool()
+        async def steps(ctx: Context, session: str, steps: list[dict]) -> dict:
+            """Run up to 10 actions one after the other without coming back to you in between. Each step takes what act
+            takes: {"action": "type", "ref": "e5", "text": "Ann"}. Instead of ref, find names a control that may only
+            appear later: {"action": "click", "find": {"name": "Next", "control_type": "Button"}, "wait_s": 5} (find:
+            name, name_re, control_type, auto_id; exactly one control must match). x/y only in the first step. opens:
+            a part of the title of the window this step opens, such as "Save as".
+            Each step is checked, and asked about, as with act. The run ends at the first step that is refused or whose
+            expect isn't met, when a window opens that no step announced, when the window closes, and when a step
+            changes nothing within the wait_s of the next one. stopped says why and before or at which step, done how
+            many were done. changes says what is different since before the first step. Use it for steps you are sure
+            of, such as filling in a form."""
+            return await scoped(ctx, session, lambda token, lease: d.svc.steps(token, lease, steps))
+
+        @mcp.tool()
+        async def watch(ctx: Context, session: str, timeout_s: float = 20, picture: bool = False,
+                        pixels: bool = True) -> list:
+            """Follow your window live: wait until it shows something else than when you last looked (observe, act or
+            watch), let it settle, and get only what changed, as "changes" in act. changed is false when nothing did
+            within timeout_s (50 at most). Call it again to go on. picture=true adds a picture of the parts that
+            changed. pixels=false ignores what only the picture shows, for a window with a video or an animation;
+            still_changing says that it had not settled. To wait for one certain thing, or for the person, use
+            wait_for."""
+            out = await scoped(ctx, session, lambda token, lease: d.svc.watch(token, lease, timeout_s, picture, pixels))
+            if isinstance(out, dict) and (shot := out.get("picture")):
+                return [json.dumps(out), Image(path=shot["path"])]
+            return [json.dumps(out)]
 
         @mcp.tool()
         async def mark(ctx: Context, session: str, kind: str, ref: str | None = None, x: int | None = None,

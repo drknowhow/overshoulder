@@ -166,6 +166,16 @@ class PersonActive(GatewayError):
     code = "person_active"
 
 
+class NotThere(GatewayError):
+    """A control that a step is for did not appear in time, or more than one is meant. Nothing was sent."""
+    code = "not_there"
+
+
+class SwitchedOff(GatewayError):
+    """The person has switched this part of Overshoulder off."""
+    code = "switched_off"
+
+
 class LookFirst(GatewayError):
     """The person has used the window since the agent last looked at it. Nothing was sent."""
     code = "look_first"

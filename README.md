@@ -100,7 +100,9 @@ Then ask the agent something like "take the Notepad window as your scope and typ
 | `windows` | List windows and show who holds each one in `in_use` |
 | `take_scope` | Lease `window:<hwnd>`, `screen:<n>` or `screen:all` and return a private session key |
 | `observe`, `find`, `read` | See the scope's controls (with refs like `e12`), filter them, read values; find painted buttons by their text or an icon by a description ([below](#apps-that-paint-their-own-buttons)) |
-| `act` | `click`, `double_click`, `right_click`, `drag`, `invoke`, `toggle`, `select`, `set_value`, `type`, `hotkey`, `focus`, `activate`, each verified afterwards |
+| `act` | `click`, `double_click`, `right_click`, `drag`, `invoke`, `toggle`, `select`, `set_value`, `type`, `hotkey`, `focus`, `activate`, each verified afterwards. The result says what changed in the window |
+| `steps` | Up to ten actions in a row, each checked like `act`; the first surprise ends the row |
+| `watch` | Wait for the next change in the window and hear only what changed |
 | `screenshot` | Image of the scope |
 | `mark` | Show you something on your live screen: a box, arrow, note, number or spotlight |
 | `record_start`, `record_stop` | Record the scope and render a tutorial |
@@ -117,8 +119,8 @@ side, each in a window of its own. If the window is taken or every place is, ret
 30 seconds to keep your place in the queue. A second call without it starts a separate session, even from the same
 client.
 
-Pass the key as `session` to `observe`, `find`, `read`, `act`, `mark`, `screenshot`, `profile`, `record_start`,
-`record_stop`, `redact` and `release_scope`. Reuse it after reconnecting. To change windows, call
+Pass the key as `session` to `observe`, `find`, `read`, `act`, `steps`, `watch`, `mark`, `screenshot`, `profile`,
+`record_start`, `record_stop`, `redact` and `release_scope`. Reuse it after reconnecting. To change windows, call
 `take_scope` with the key and get fresh refs. Any limits you added stay in force. Changing scope
 stops a recording. You can still call `render(recording)` with the name from `record_start`. Release ends
 the session or leaves the queue. After expiry, panic or a gateway restart, start again.
@@ -316,6 +318,12 @@ refusal is logged.
   draws it (not if you have turned off reading text). A spotlight dims those buttons with the rest. Marks are out of
   sight while Overshoulder asks you something, and gone after the panic key. **Clear marks** on the badge removes them,
   and the agent has to ask you again. A process of its own draws them. You can switch marks off on the settings page.
+- **Several steps in a row.** With `steps` an agent sends up to ten actions at once, such as filling in a form. Each
+  is judged, asked about and checked as if it came alone, and the row ends at the first one that is refused, fails or
+  changes nothing, and when a window opens that the agent didn't announce. It also ends when you take the window over
+  or press the panic key. With `watch` an agent waits for the next change in its window and gets only that. No video is
+  sent anywhere: Overshoulder compares two looks on your PC, and what the window shows is not in the log. You can
+  switch both off on the settings page.
 - **The person always wins.** While you use the mouse or keyboard, agents keep to background work,
   and anything that needs your real input waits until you've been idle for a few seconds. Touching
   them during such an action stops it. If Overshoulder can't watch for your input, it doesn't use

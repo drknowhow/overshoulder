@@ -157,6 +157,9 @@ PAGE = """<!doctype html>
   <label class="row"><input type="checkbox" name="marks" {marks}>
     <span>An agent may ask to show me things in its window with marks: boxes, arrows and short notes on my screen, which
     clicks go through</span></label>
+  <label class="row"><input type="checkbox" name="live" {live}>
+    <span>An agent follows its window live: it is told what changed there, and can do up to 10 steps in a row. Each step
+    is checked as always, and the first surprise ends the row</span></label>
 </section>
 <section>
   <h2>Finding controls</h2>
@@ -461,6 +464,7 @@ def render_page(s: st.Settings, form_token: str, clients: list[str], logs: str, 
         ocr_enabled="checked" if s.ocr_enabled else "",
         yield_window="checked" if s.yield_window else "", show_badge="checked" if s.show_badge else "",
         marks="checked" if s.marks else "",
+        live="checked" if s.live else "",
         max_agents=s.max_agents, most_agents=st.MAX_AGENTS,
         vision_modes=vision_modes,
         vision_local_model=html.escape(s.vision_local_model),
@@ -516,6 +520,7 @@ def settings_from_form(form, current: st.Settings | None = None) -> st.Settings:
         ocr_enabled=form.get("ocr_enabled") == "on",
         yield_window=form.get("yield_window") == "on", show_badge=form.get("show_badge") == "on",
         marks=form.get("marks") == "on",
+        live=form.get("live") == "on",
         max_agents=num("max_agents", current.max_agents),
         vision_mode=str(form.get("vision_mode", current.vision_mode)),
         vision_local_url=str(form.get("vision_local_url", current.vision_local_url)),

@@ -89,7 +89,8 @@ SURFACES = frozenset({"window", "pane", "group", "custom", "image"})  # the app 
 POINT_BOX = 40
 MOUSE_ACTIONS = frozenset({"click", "double_click", "right_click", "drag"})
 STILL_S = 10.0  # added to the wait for the person in an agent's window: one who sits still there has left after LEFT_S
-LOOKS = frozenset({"observe", "find", "read_value", "screenshot"})  # what shows an agent how its last step went
+# What shows an agent how its last step went.
+LOOKS = frozenset({"observe", "find", "read_value", "screenshot", "watch"})
 SAME_PLACE = 12  # pixels: a step this near to another one is meant for the same thing
 STEPS_KEPT = 100
 
@@ -667,6 +668,7 @@ class Gateway:
         self.settings_source = settings_source or _current_settings
         self.turn = Turn()
         self._stepping: dict[str, int] = {}  # lease id -> the thread that does a step of it
+        self._next_step: set[str] = set()  # the leases of which another step waits for that one
         self.taken = Taken(self.registry.path.parent / TAKEN_FILE, self.scope_factory, self.log.note)
         self._just_stopped: tuple[float, list] = (0.0, [])  # when a panic was, and the scopes and places it ended
         self._questions: set[object] = set()  # open ones, and those that wait for one before them
@@ -1216,7 +1218,7 @@ class Gateway:
         use of the person's mouse or keyboard must go through (see Borrow). to_target is a drag's drop
         point: it is bound and checked like the target, and perform finds it in params["to_target"].
         """
-        with self._one_step(lease_id):
+        with self.one_step(lease_id):
             try:
                 return self._run(token, lease_id, action, perform, target, params, verify, read_only, to_target)
             except TakenOver:
@@ -1232,14 +1234,18 @@ class Gateway:
                     lease.meta["doing"] = lease.meta["doing"][0], time.monotonic()
 
     @contextmanager
-    def _one_step(self, lease_id: str):
+    def one_step(self, lease_id: str):
         """An agent's steps go one after the other, also while one of them waits for the person and other agents have
-        the turn. Another step of its own could change what the person is being asked about."""
+        the turn. Another step of its own could change what the person is being asked about. Within this, a thread may
+        run several steps that no other comes between."""
         me = threading.get_ident()
         inner = self._stepping.get(lease_id) == me
         while self._stepping.setdefault(lease_id, me) != me:
+            self._next_step.add(lease_id)
             with self.turn.given():
                 time.sleep(0.05)
+        if not inner:
+            self._next_step.discard(lease_id)
         try:
             if not inner:
                 self.leases.touch(lease_id, busy=True)
@@ -1388,6 +1394,8 @@ class Gateway:
                 params["judge"] = lambda to=0: self._judge_again(scope, action, replace(target, rect=None), None,
                                                                  reason or "", params, to)
             params["to_target"] = to_target
+            params["rest"] = lambda seconds: self._rest(token, lease_id, scope, seconds)
+            params["next"] = lambda: lease_id in self._next_step
             params["background_target"] = lambda hwnd, typing=False, menu_of=0: self._allow_background_target(
                 scope, hwnd, typing, menu_of)
             params["scope_focus"] = focus_info
@@ -1766,6 +1774,21 @@ class Gateway:
                                "read or screenshot) before you go on")
         if presence:
             self._must_look(presence, windows, "the agent stopped")
+
+    def _rest(self, token: str, lease_id: str, scope, seconds: float) -> None:
+        """Between two looks of a step that waits for something: the others have the turn, and then it is checked again
+        whether the agent may still look."""
+        with self.turn.given():
+            time.sleep(seconds)
+        self.check_config()
+        client = self.registry.authenticate(token)
+        lease = self.leases.check(lease_id, client.name, human_ok=True)
+        self.leases.heartbeat_unchecked(lease_id, client.name)
+        scope.check_alive()
+        self.checks.desktop()
+        if binding := getattr(scope, "binding", None):
+            self.lease_limits(client.name, lease.meta.get("session_limits", Limits())).check_process(
+                binding.process, "the scope's window")
 
     def _facts(self, scope, target: Target | None, to_target: Target | None, action: str,
                read_label: bool = False) -> dict:

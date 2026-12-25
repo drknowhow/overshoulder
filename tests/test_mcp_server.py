@@ -99,7 +99,7 @@ def test_session_schema_and_errors_keep_the_key_private(daemon):
     tools = call(port, token, None).tools
     required = {t.name for t in tools if "session" in t.input_schema.get("required", [])}
     assert required == {"observe", "find", "read", "act", "screenshot", "profile", "record_start", "record_stop",
-                        "redact", "release_scope", "mark"}
+                        "redact", "release_scope", "mark", "steps", "watch"}
     key = call(port, token, "take_scope", {"scope": "window:16"})["session"]
     assert "take_scope" in str(call(port, token, "release_scope"))
     assert key not in str(call(port, token, "act", {"session": key}))
@@ -180,7 +180,8 @@ def test_lists_the_agent_tools(daemon):
     _, port, token = daemon
     names = {t.name for t in call(port, token, None).tools}
     assert {"windows", "take_scope", "observe", "find", "act", "release_scope", "status", "record_start",
-            "record_stop", "redact", "annotate", "render", "wait_for", "profile", "mark"} <= names
+            "record_stop", "redact", "annotate", "render", "wait_for", "profile", "mark", "steps",
+            "watch"} <= names
 
 
 @pytest.mark.skipif(not __import__("shutil").which("ffmpeg"), reason="needs ffmpeg on PATH")
