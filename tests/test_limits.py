@@ -1,5 +1,6 @@
 """Narrowing: the caller's own limits from take_scope and the person's standing limits per client."""
 
+import os
 import sys
 import time
 import types
@@ -112,6 +113,14 @@ def test_a_limit_the_person_adds_mid_lease_applies_at_once(tmp_path):
     ClientRegistry(g.registry.path).set_limits("agent-a", no_typing=True)  # the CLI, another process
     assert refused(g, token, lease["lease_id"], "type", params={"text": "x"}).set_by == "person"
     assert g.status()["active"]["limits"]["no_typing"] is True
+
+
+def test_a_limit_saved_in_the_same_tick_of_the_clock_applies_too(tmp_path):
+    g, token, lease = make(tmp_path)
+    last = g.registry.path.stat()
+    ClientRegistry(g.registry.path).set_limits("agent-a", no_typing=True)
+    os.utime(g.registry.path, ns=(last.st_atime_ns, last.st_mtime_ns))
+    assert refused(g, token, lease["lease_id"], "type", params={"text": "x"}).set_by == "person"
 
 
 def test_rotating_a_token_keeps_the_clients_limits(tmp_path):
