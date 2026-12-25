@@ -1027,7 +1027,7 @@ class Gateway:
             return self.checks.own_focus(hwnd, lambda: hwnd in self._own_focus)
 
     def _leave_focus(self, lease_id: str) -> None:
-        with self._focus_lock:
+        with self.turn, self._focus_lock:  # the turn, because it has a guard, which ends that of a step under way
             for hwnd in [h for h, by in self._own_focus.items() if by == lease_id]:
                 del self._own_focus[hwnd]
                 self.checks.leave_focus(hwnd, lambda hwnd=hwnd: hwnd in self._own_focus)

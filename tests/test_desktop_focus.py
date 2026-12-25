@@ -198,6 +198,27 @@ def test_an_agent_fills_in_a_web_page_while_they_type(desk, tmp_path, monkeypatc
         assert not bg._gui(page.hwnd["main"]).hwndActive  # the page is no longer told that somebody works in it
 
 
+def test_their_window_stays_in_front_when_an_agent_leaves_a_browser(desk, tmp_path):
+    """They only read just then. Windows let the browser in front for good, and what they typed next went there."""
+    with browser(tmp_path) as page:
+        top = page.hwnd["main"]
+        for _ in range(4):
+            desk.work_in(page)
+            end = time.time() + 30
+            while not desk.svc.find(desk.token, desk.lease, name="City") and time.time() < end:
+                time.sleep(0.2)
+            desk.back()
+            desk.act("type", ref=desk.ref("Message"), text="x")
+            time.sleep(bg.GUARD_S + 0.3)  # nothing looks after their window any more
+            assert bg._gui(top).hwndActive == top and desk.front() == desk.letter.hwnd["main"]
+            desk.work_in(desk.app)
+            time.sleep(0.5)
+            assert desk.front() == desk.letter.hwnd["main"] and not bg._gui(top).hwndActive
+        desk.hands.start(type="and on", gap=0.015)
+        desk.hands.done()
+        desk.assert_all_arrived("and on")
+
+
 def test_three_agents_type_at_once_while_they_type(desk, tmp_path):
     """Each in a window of its own, and every letter in the window it is for."""
     svc, written = desk.svc, {}

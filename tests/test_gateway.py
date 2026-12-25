@@ -238,6 +238,18 @@ def test_an_app_keeps_its_own_focus_until_the_lease_ends(gw):
         kept["take"](0x10)
 
 
+def test_the_focus_of_an_app_is_left_between_the_steps_of_others(gw):
+    """Leaving it has a guard of the person's window, which would end the one of a step under way."""
+    g, token, lease_id, _ = gw
+    left = threading.Event()
+    g.checks.own_focus, g.checks.leave_focus = lambda hwnd, wanted: True, lambda hwnd, wanted: left.set()
+    g.run(token, lease_id, "type", lambda t, p: {"background": p["take_focus"](0x10)}, params={"text": "a"})
+    with g.turn:
+        g.release(token, lease_id)
+        assert not left.wait(0.2)
+    assert left.wait(5)
+
+
 def test_a_focus_that_an_app_gets_as_the_lease_ends_is_taken_back_and_the_next_agent_keeps_its_own(gw):
     g, token, lease_id, _ = gw
     order, inside, go_on = [], threading.Event(), threading.Event()
