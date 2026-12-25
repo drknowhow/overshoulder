@@ -27,7 +27,8 @@ NAME_LEN = 26
 HAD_KEPT = 50  # of so many windows that the person has handed back, a new agent there is told to look first
 
 # What an agent does, in the words of the badge: without the name of a control, and with it.
-DOING = {"type": ("typing", "typing in"), "set_value": ("filling in a field", "filling in"),
+DOING = {"type": ("typing", "typing in"), "mark": ("showing you something", "showing you"),
+         "set_value": ("filling in a field", "filling in"),
          "drag": ("dragging", "dragging to"), "focus": ("choosing a field", "going to"),
          "activate": ("coming to the front", "going to"),
          **dict.fromkeys(("click", "double_click", "right_click", "invoke", "toggle", "select"),
@@ -79,7 +80,8 @@ def doing(action: str, name: str = "", combo: str = "") -> str:
 @dataclass(frozen=True)
 class View:
     """One badge. key names it from one look to the next; hwnd is the window it sits on, 0 for a whole screen. others:
-    the names and places of the agents that only watch the window."""
+    the names and places of the agents that only watch the window. clear: the button that clears the marks there. When
+    the badge reports a press, button is the one that was pressed."""
     key: str
     hwnd: int
     bounds: Rect
@@ -89,10 +91,11 @@ class View:
     place: int = 0
     button: str = ""
     others: tuple[tuple[str, int], ...] = ()
+    clear: str = ""
 
     @property
     def look(self) -> tuple:
-        return self.kind, self.name, self.say, self.place, self.button, self.others
+        return self.kind, self.name, self.say, self.place, self.button, self.others, self.clear
 
 
 def same_scope(one, other) -> bool:
@@ -264,13 +267,14 @@ def by_window(leases: Iterable) -> list[tuple]:
 
 
 def views(leases: Iterable, taken: dict[str, object], stopped: list[str], paused: str | None,
-          panicked: Iterable[tuple[object, int]], hotkey: str, now: float | None = None) -> list[View]:
+          panicked: Iterable[tuple[object, int]], hotkey: str, now: float | None = None,
+          marks: Callable[[str], int] = lambda lease_id: 0) -> list[View]:
     """Every badge there is to show. paused: why no agent may do anything, if so. panicked: the scopes and places of
-    the agents that the panic ended a moment ago."""
+    the agents that the panic ended a moment ago. marks: how many a lease has on the screen."""
     now = time.monotonic() if now is None else now
     out = []
 
-    def add(scope, kind: str, name: str, say: str, place: int = 0, button: str = "", others=()) -> None:
+    def add(scope, kind: str, name: str, say: str, place: int = 0, button: str = "", others=(), clear="") -> None:
         binding = getattr(scope, "binding", None)
         try:
             bounds = scope.bounds()
@@ -279,7 +283,7 @@ def views(leases: Iterable, taken: dict[str, object], stopped: list[str], paused
                 return
             bounds = sc.ScreenScope(None).bounds()  # that screen is switched off, and they must be able to hand it back
         out.append(View(Taken.key(scope), binding.hwnd if binding else 0, bounds, kind, name, say, place, button,
-                        others))
+                        others, clear))
 
     for scope in taken.values():
         add(scope, "yours", "Yours", "no agent acts or looks here", button="Hand back")
@@ -287,8 +291,9 @@ def views(leases: Iterable, taken: dict[str, object], stopped: list[str], paused
         kind, words = state_of(a, stopped, paused, now)
         if others and words == HAS_IT:
             words = f"{plain(others[0].label)} watches" if len(others) == 1 else f"{len(others)} agents watch"
+        n = sum(marks(b.id) for b in (a, *others))
         add(a.scope, kind, plain(a.label), words, a.place, "Take over",
-            tuple((plain(b.label), b.place) for b in others))
+            tuple((plain(b.label), b.place) for b in others), n and f"Clear {n} mark{'s' * (n > 1)}" or "")
     shown = {v.key for v in out}
     for scope, place in panicked:
         if Taken.key(scope) not in shown:

@@ -83,6 +83,8 @@ def widened_settings(old: dict, new: dict) -> list[str]:
         out.append("agents go on while you are in their window")
     if o["show_badge"] and not n["show_badge"]:
         out.append("no badge on the agents' windows, so no button to take one over")
+    if n["marks"] and not o["marks"]:
+        out.append("agents may ask to draw marks on your screen")
     if n["max_agents"] > o["max_agents"]:
         out.append(f"agents at the same time {o['max_agents']} -> {n['max_agents']}")
     if n["waits_enabled"] and not o["waits_enabled"]:

@@ -44,6 +44,7 @@ from overshoulder.gateway.errors import (
     GatewayError,
     LeaseRevoked,
     LookFirst,
+    MarkRefused,
     NeedsRealInput,
     NoAnswer,
     NotYourTurn,
@@ -59,6 +60,7 @@ from overshoulder.gateway.errors import (
 from overshoulder.gateway.lease import DEFAULT_TTL_S, HUMAN_PAUSE, PANIC_SUFFIX, STOPPED, LeaseManager, Request
 from overshoulder.gateway.limits import PROCESS_NAMES, LeaseLimits, Limits, NarrowedScope
 from overshoulder.gateway.log import ActionLog
+from overshoulder.gateway.marks import Mark, Marks, deciding
 from overshoulder.gateway.onscreen import (
     STOPPED_S,
     TAKEN_FILE,
@@ -73,6 +75,7 @@ from overshoulder.gateway.onscreen import (
     views,
 )
 from overshoulder.gateway.presence import LEFT_S, Presence
+from overshoulder.painter import Painter
 from overshoulder.profiles import ProfileStore
 
 PANIC_FILE = "panic.json"  # beside the client file; Gateway.write_panic and _kept_panic know what is in it
@@ -437,6 +440,8 @@ class Checks:
     takes: Callable[..., policy.Takes] = _takes
     draws_controls: Callable[[int], bool] = _draws_controls
     shown_buttons: Callable[[int, int], list[uia.Shown]] = uia.shown_buttons
+    # The buttons in a window that no mark comes near.
+    deciding: Callable[[int, Rect, bool, bool], list] = deciding
     # Whether a top-level window is a file dialog (Open, Save, Browse).
     file_dialog: Callable[[int], bool] = _is_file_dialog
     # A PNG of the scope around a rect with the rect drawn, for an approval about a vision box.
@@ -665,6 +670,7 @@ class Gateway:
         self.taken = Taken(self.registry.path.parent / TAKEN_FILE, self.scope_factory, self.log.note)
         self._just_stopped: tuple[float, list] = (0.0, [])  # when a panic was, and the scopes and places it ended
         self._questions: set[object] = set()  # open ones, and those that wait for one before them
+        self.marks = Marks(Painter(self.protect_pid), self._may_show, self._deciding)
         # Borrow mode: a menu or dialog an agent opened stays in front for its next step, and what it borrowed
         # from the person goes back later. lease id -> (the borrow, monotonic time it was kept).
         self._kept: dict[str, tuple[Borrow, float]] = {}
@@ -837,14 +843,66 @@ class Gateway:
         at, ended = self._just_stopped
         pauses = self.leases.pauses()
         just = ended if "panic" in pauses and time.monotonic() - at < STOPPED_S else ()
-        return views(self.leases.all(), taken, stopped, paused, just, self.leases.hotkey)
+        return views(self.leases.all(), taken, stopped, paused, just, self.leases.hotkey,
+                     marks=lambda lease_id: len(self.marks.of(lease_id)))
 
     def badge_pressed(self, view: View, by_program: bool = False) -> None:
-        """The person has pressed the button on a badge."""
-        done = self.hand_back(view.key) if view.kind == "yours" else self.take_over(view.key)
+        """The person has pressed a button on a badge."""
+        if view.clear and view.button == view.clear:
+            event, done = "marks_cleared", self.clear_marks(view.key)
+        elif view.kind == "yours":
+            event, done = "handed_back", self.hand_back(view.key)
+        else:
+            event, done = "taken_over", self.take_over(view.key)
         if done:
-            self.log.note("handed_back" if view.kind == "yours" else "taken_over", client=view.name,
-                          window=view.key, **({"by_program": True} if by_program else {}))
+            self.log.note(event, client=view.name, window=view.key, **({"by_program": True} if by_program else {}))
+
+    def clear_marks(self, key: str) -> bool:
+        """The person wants no more marks in this window. An agent has to ask them again for new ones."""
+        agents = self.leases.all()
+        scope = next((a.scope for a in agents if Taken.key(a.scope) == key), None)
+        gone = 0
+        for a in agents if scope is not None else ():
+            if in_the_way(a.scope, scope):
+                a.meta.pop("may_mark", None)
+                a.meta["cleared"] = a.meta.get("cleared", 0) + 1
+                gone += self.marks.remove(a.id)
+        return gone > 0
+
+    def _may_show(self, mark: Mark) -> bool | None:
+        """Whether the person may see a mark now, or None if it is to go."""
+        a = self.leases.get(mark.lease)
+        if a is None or a.held or not a.meta.get("may_mark") or not self._marks_on() or self.taken.holds(mark.hwnd):
+            return None
+        return self.leases.paused_reason(human_ok=True) is None and a.label not in self.leases.stopped() \
+            and not self._is_asking()
+
+    def _marks_on(self) -> bool:
+        return getattr(self.settings_source(), "marks", True)
+
+    def _deciding(self, hwnd: int, near: Rect, drawn: bool) -> list:
+        """The buttons that no mark comes near (marks.deciding)."""
+        return self.checks.deciding(hwnd, near, drawn, getattr(self.settings_source(), "ocr_enabled", True))
+
+    def _ask_to_mark(self, lease, client: str, scope) -> str | None:
+        """An agent needs the person's Yes for marks, once in each lease. Returns who said it, if they were asked."""
+        if not self._marks_on():
+            raise Denied("marks are turned off on the settings page")
+        if lease.meta.get("may_mark"):
+            return None
+        def still() -> None:
+            self.leases.check(lease.id, client, human_ok=True)
+
+        req = {"kind": "marks", "client": lease.label, "scope": scope.describe(), **self._asked_about(scope, None),
+               "reason": "draw on your screen, to show you things in its window: boxes, arrows and short notes. Your "
+                         "clicks go through them, and you can clear them on its badge"}
+        cleared = lease.meta.get("cleared", 0)
+        self.ask(req, lease.session or lease.client, still)
+        still()
+        if lease.meta.get("cleared", 0) != cleared:
+            raise MarkRefused("the person has just cleared the marks in this window, after they were asked about yours")
+        lease.meta["may_mark"] = True
+        return req.get("answered_by")
 
     def take_over(self, key: str) -> bool:
         """The person has this window for themselves from now on. What its agents are just doing stops."""
@@ -881,6 +939,10 @@ class Gateway:
         for a in self.leases.all():
             if a.held and not self.taken.refuses(a.scope):
                 self.leases.go_on(a.id)
+
+    def window_of(self, scope, target: Target) -> int:
+        """The top-level window that this (bound) target is in."""
+        return next(iter(self._windows_of(scope, [target])), 0)
 
     def _windows_of(self, scope, targets: list[Target], focus: dict | None = None) -> tuple[int, ...]:
         """The top-level windows that an action is for."""
@@ -931,6 +993,7 @@ class Gateway:
                 self.checks.leave_focus(hwnd, lambda hwnd=hwnd: hwnd in self._own_focus)
 
     def _lease_ended(self, lease, reason: str) -> None:
+        self.marks.remove(lease.id)
         threading.Thread(target=self._leave_focus, args=(lease.id,), name="overshoulder-focus", daemon=True).start()
         if end := lease.meta.pop("end_watch", None):
             end()
@@ -1022,11 +1085,12 @@ class Gateway:
 
     @contextmanager
     def _asking(self):
-        """While the person has a question to answer, no agent borrows their mouse or keyboard."""
+        """While the person has a question to answer, no agent borrows their mouse or keyboard, and no mark shows."""
         question = object()
         self._questions.add(question)
         try:
-            yield
+            with self.marks.hushed():
+                yield
         finally:
             self._questions.discard(question)
 
@@ -1297,8 +1361,13 @@ class Gateway:
                     if new_dialogs:
                         lease.meta.setdefault("file_dialogs", set()).update(new_dialogs)
 
+            if action == "mark":
+                approved_by = self._ask_to_mark(lease, client.name, scope)
+                target = self._bind(scope, target, action)
+
             shown = to_target if to_target is not None else target  # where the pointer ends up
-            if shown is not None and (shown.kind == "point" or (shown.rect and not shown.rect.empty)):
+            if action != "mark" and shown is not None and (
+                    shown.kind == "point" or shown.rect and not shown.rect.empty):
                 x, y = shown.point()
                 # Where it last acted (screen pixels), which the watchdog shows.
                 lease.meta["pointer"] = {"x": x, "y": y, "action": action, "client": lease.label, "at": time.time()}
@@ -1446,7 +1515,7 @@ class Gateway:
         target is, and unless the target takes it itself, any other element."""
         if action not in policy.POINTED_ACTIONS or target.own_window is not None and target.own_window():
             return {}
-        found = self.element_at(self._seen(scope, target), *target.point())
+        found = self.element_at(self.seen(scope, target), *target.point())
         pressed = {"pressed": found.get("pressed", [])}
         return {**pressed, "name": found.get("name", "")} if self._lands_on_what_is_there(action, target) else pressed
 
@@ -1465,7 +1534,7 @@ class Gateway:
                 return reason
         if self._is_judged_by_label(action, target):
             try:
-                label = self.checks.label_at(self._seen(scope, target), *target.point())
+                label = self.checks.label_at(self.seen(scope, target), *target.point())
             except Exception:  # fail closed: a click that can't be checked is asked about
                 return f"{action} at {target.point()}, where the text could not be read"
             for name in label.split("\n"):
@@ -1623,7 +1692,7 @@ class Gateway:
         return info
 
     @staticmethod
-    def _seen(scope, target: Target):
+    def seen(scope, target: Target):
         """The scope as the window this (bound) target is in shows it. A window's picture never shows the
         dialog over it, so what is read for a target in a dialog is read from the dialog, and what is read
         for one behind it from the window behind."""
@@ -1678,7 +1747,7 @@ class Gateway:
             else:
                 continue
             try:
-                return {"picture": self.checks.picture(self._seen(scope, t), rect)}
+                return {"picture": self.checks.picture(self.seen(scope, t), rect)}
             except Exception:  # the question still goes out, in words
                 return {}
         return {}
@@ -1714,7 +1783,7 @@ class Gateway:
             if read_label and self._is_judged_by_label(action, fresh):
                 try:
                     # The best reading. The others can differ from picture to picture.
-                    f["label"] = self.checks.label_at(self._seen(scope, fresh), *fresh.point()).split("\n")[0]
+                    f["label"] = self.checks.label_at(self.seen(scope, fresh), *fresh.point()).split("\n")[0]
                 except Exception:  # unreadable both times compares equal; once is a change
                     f["label"] = None
             out[key] = f

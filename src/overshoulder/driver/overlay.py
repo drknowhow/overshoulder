@@ -1,4 +1,4 @@
-"""Windows of Overshoulder's own that lie over an agent's window: the badge, the outline and the agent's pointer.
+"""Windows of Overshoulder's own that lie over an agent's window: badge, outline, marks and the agent's pointer.
 
 They are kept right over that window in the order of windows, so that whatever covers it covers them too, and are
 left out of every picture of the screen.
@@ -26,10 +26,10 @@ user32.IsWindowVisible.argtypes = user32.IsIconic.argtypes = user32.IsWindow.arg
 user32.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
 
 
-def claim(hwnd: int) -> None:
-    """Make a window one of these."""
+def claim(hwnd: int) -> bool:
+    """Make a window one of these. Returns whether pictures of the screen leave it out from now on."""
     user32.SetPropW(hwnd, w.OVERLAY, 1)
-    user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+    return bool(user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE))
 
 
 def on_screen(hwnd: int) -> bool:

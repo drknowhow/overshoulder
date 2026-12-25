@@ -142,10 +142,10 @@ setInterval(() => { by('Active').value = document.hasFocus() }, 100)
 
 
 @contextlib.contextmanager
-def browser(folder):
-    """Edge, with a profile of its own, on a page that shows a list only while its window is active."""
+def browser(folder, html=PAGE):
+    """Edge, with a profile of its own, on a page: one that shows a list only while its window is active."""
     page = folder / "page.html"
-    page.write_text(PAGE, encoding="utf-8")
+    page.write_text(html, encoding="utf-8")
     edge = subprocess.Popen([os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"),
                              f"--user-data-dir={folder / 'profile'}", "--no-first-run", "--disable-sync",
                              "--window-position=500,150", "--window-size=700,500", f"--app={page.as_uri()}"])

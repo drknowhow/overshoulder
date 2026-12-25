@@ -15,10 +15,10 @@ Every file here is rendered from it, and the settings page embeds it directly.
 
 | Token | Hex | Used for |
 |---|---|---|
-| `INK` | `#111827` | Mark tile, caption strip in tutorials, settings text |
+| `INK` | `#111827` | Mark tile, caption strip in tutorials, settings text, notes on the live screen |
 | `AGENT_BLUE` | `#2563eb` | Agent pointer, annotation default, settings accent |
 | `MARK_BLUE` | `#3b82f6` | The agent pointer in the mark (lighter, to hold up on ink) |
-| `AGENT_COLOURS` | `#2563eb` `#a21caf` `#0f766e` `#854d0e` | Outline, pointer and badge of the first to the fourth agent |
+| `AGENT_COLOURS` | `#2563eb` `#a21caf` `#0f766e` `#854d0e` | Outline, pointer, badge and marks of the first to the fourth agent |
 | `SCOPE_GREEN` | `#22c55e` | Outline in the README's pictures |
 | `PAUSED_AMBER` | `#f5a623` | Outline and badge of an agent that waits for the person |
 | `STOP_RED` | `#ef4444` | Outline and badge after the panic key or an operator pause |

@@ -102,6 +102,7 @@ Then ask the agent something like "take the Notepad window as your scope and typ
 | `observe`, `find`, `read` | See the scope's controls (with refs like `e12`), filter them, read values; find painted buttons by their text or an icon by a description ([below](#apps-that-paint-their-own-buttons)) |
 | `act` | `click`, `double_click`, `right_click`, `drag`, `invoke`, `toggle`, `select`, `set_value`, `type`, `hotkey`, `focus`, `activate`, each verified afterwards |
 | `screenshot` | Image of the scope |
+| `mark` | Show you something on your live screen: a box, arrow, note, number or spotlight |
 | `record_start`, `record_stop` | Record the scope and render a tutorial |
 | `redact` | While recording, hide an element in every frame of the tutorial |
 | `annotate`, `render` | Edit one of its recordings' annotation layer and render it again |
@@ -116,7 +117,7 @@ side, each in a window of its own. If the window is taken or every place is, ret
 30 seconds to keep your place in the queue. A second call without it starts a separate session, even from the same
 client.
 
-Pass the key as `session` to `observe`, `find`, `read`, `act`, `screenshot`, `profile`, `record_start`,
+Pass the key as `session` to `observe`, `find`, `read`, `act`, `mark`, `screenshot`, `profile`, `record_start`,
 `record_stop`, `redact` and `release_scope`. Reuse it after reconnecting. To change windows, call
 `take_scope` with the key and get fresh refs. Any limits you added stay in force. Changing scope
 stops a recording. You can still call `render(recording)` with the name from `record_start`. Release ends
@@ -305,6 +306,16 @@ refusal is logged.
   counts as yours, and the log says so. The badge never takes your keyboard, lies under whatever covers the agent's
   window, and is in no screenshot or recording. If it covers something, drag it to the side. You can switch badges off
   on the settings page.
+- **Marks.** An agent can show you something in its window with `mark`: a box, an arrow, a short note, a number, or a
+  spotlight that dims the rest. One that may only look or watch can do that too. You are asked before an agent's first
+  mark. Each mark carries the agent's colour and each note its name. A mark follows its control and goes with it, after
+  two minutes, or when the agent is done; an agent has five at most. Your clicks go through marks, and whatever covers
+  the window covers them. They are in no screenshot, recording or shared screen; a tutorial that the agent records gets
+  them as items you can edit. None comes near a button that decides something, such as *Pay*, *Send* or *Yes*, and
+  where Overshoulder can't tell, it shows none. It knows such a button by its name, or by the text on it if the app only
+  draws it (not if you have turned off reading text). A spotlight dims those buttons with the rest. Marks are out of
+  sight while Overshoulder asks you something, and gone after the panic key. **Clear marks** on the badge removes them,
+  and the agent has to ask you again. A process of its own draws them. You can switch marks off on the settings page.
 - **The person always wins.** While you use the mouse or keyboard, agents keep to background work,
   and anything that needs your real input waits until you've been idle for a few seconds. Touching
   them during such an action stops it. If Overshoulder can't watch for your input, it doesn't use

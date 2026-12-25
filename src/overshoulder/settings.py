@@ -48,6 +48,8 @@ class Settings:
     yield_window: bool = True
     # A badge on each agent's window says who works there and has the button to take the window over.
     show_badge: bool = True
+    # Agents may ask to draw marks over their window, to show the person something.
+    marks: bool = True
     # How many agents may work at the same time, each in a window of its own.
     max_agents: int = MAX_AGENTS
     # Agents may read text on screen with Windows OCR to find controls UI Automation can't see.
@@ -109,7 +111,7 @@ _problems: dict[Path, str] = {}
 
 def restrictive() -> Settings:
     """What applies when a settings file exists but can't be read and nothing was read from it before."""
-    return Settings(input_mode="never", waits_enabled=False, vision_mode="off", max_agents=1)
+    return Settings(input_mode="never", waits_enabled=False, vision_mode="off", max_agents=1, marks=False)
 
 
 def load_or_default(path: Path | None = None) -> Settings:

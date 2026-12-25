@@ -14,9 +14,9 @@ import logging
 import threading
 import time
 from collections.abc import Callable
-from functools import lru_cache
+from dataclasses import replace
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
 
 from overshoulder import brand
 from overshoulder.askbox import (
@@ -41,6 +41,7 @@ from overshoulder.askbox import (
     shcore,
     user32,
 )
+from overshoulder.drawing import FINE, fit, font, smooth
 from overshoulder.driver import overlay
 from overshoulder.driver.windows import Rect
 from overshoulder.gateway.onscreen import View
@@ -58,38 +59,12 @@ EX_STYLE = 0x08000000 | 0x00000080  # WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
 SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW = 0x10, 0x4, 0x40
 SW_HIDE = 0
 CLASS = "OvershoulderBadge"
-FINE = 4
 
 user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
 user32.MonitorFromRect.argtypes, user32.MonitorFromRect.restype = [ctypes.POINTER(wt.RECT), wt.DWORD], wt.HMONITOR
 
 
 # -- how it looks -------------------------------------------------------------------------------------
-
-@lru_cache(maxsize=16)
-def _font(px: int, bold: bool) -> ImageFont.ImageFont:
-    for name in (("seguisb.ttf", "segoeuib.ttf") if bold else ("segoeui.ttf",)) + ("arial.ttf",):
-        try:
-            return ImageFont.truetype(name, px)
-        except OSError:
-            continue
-    return ImageFont.load_default(px)
-
-
-def _smooth(img: Image.Image, colour: str, at: tuple[int, int], size: tuple[int, int], shape) -> None:
-    """Paint a shape with smooth edges: it is drawn FINE times as large, and made smaller."""
-    mask = Image.new("L", (size[0] * FINE, size[1] * FINE))
-    shape(ImageDraw.Draw(mask))
-    img.paste(colour, at, mask.resize(size, Image.LANCZOS))
-
-
-def _fit(font: ImageFont.ImageFont, text: str, room: int) -> str:
-    """As much of a text as there is room for."""
-    n = len(text)
-    while n and font.getlength(short := text if n == len(text) else text[:n].rstrip() + "\u2026") > room:
-        n -= 1
-    return short if n else ""
-
 
 def draw(view: View, scale: float = 1.0, hot: bool = False, pressed: bool = False,
          wide: int = 0) -> tuple[Image.Image, Rect | None]:
@@ -100,7 +75,7 @@ def draw(view: View, scale: float = 1.0, hot: bool = False, pressed: bool = Fals
     own = (brand.agent_colour(view.place), "white")
     colour, ink = {"works": own, "watches": own, "waits": (brand.PAUSED_AMBER, brand.INK),
                    "yours": ("white", brand.INK), "stopped": (brand.STOP_RED, brand.INK)}[view.kind]
-    bold, plain = _font(px(FONT_PX), True), _font(px(FONT_PX), False)
+    bold, plain = font(px(FONT_PX), True), font(px(FONT_PX), False)
     pointer = px(21) if view.kind == "works" else 0
     who_w = end = px(12) + pointer + round(bold.getlength(view.name)) + px(13)
     fields = []  # of those that watch: name, colour, left and right
@@ -109,7 +84,7 @@ def draw(view: View, scale: float = 1.0, hot: bool = False, pressed: bool = Fals
         fields.append((name, brand.agent_colour(at), left, end))
     button_w = round(plain.getlength(view.button)) + 2 * px(13) if view.button else 0
     rest = end + (button_w and button_w + px(6))
-    say = _fit(plain, view.say, wide - rest - 2 * px(PAD)) if wide else view.say
+    say = fit(plain, view.say, wide - rest - 2 * px(PAD)) if wide else view.say
     say_w = wide - rest if wide else px(PAD) + round(plain.getlength(say)) + px(PAD)
     width, height = rest + say_w, px(HEIGHT)
     img = Image.new("RGB", (width, height), brand.INK)
@@ -117,7 +92,7 @@ def draw(view: View, scale: float = 1.0, hot: bool = False, pressed: bool = Fals
     d.rectangle((0, 0, who_w - 1, height), fill=colour)
     if pointer:
         shape = [(x * scale * FINE, y * scale * FINE) for x, y in brand.POINTER_POINTS]
-        _smooth(img, "white", (px(11), (height - px(17)) // 2), (px(13), px(18)), lambda m: m.polygon(shape, fill=255))
+        smooth(img, "white", (px(11), (height - px(17)) // 2), (px(13), px(18)), lambda m: m.polygon(shape, fill=255))
     middle = height // 2
     d.text((px(12) + pointer, middle), view.name, font=bold, fill=ink, anchor="lm")
     for name, theirs, left, right in fields:
@@ -126,17 +101,32 @@ def draw(view: View, scale: float = 1.0, hot: bool = False, pressed: bool = Fals
     d.text((end + px(PAD), middle), say, font=plain, fill="white", anchor="lm")
     if not view.button:
         return img, None
-    left, top = end + say_w, (height - px(BUTTON_H)) // 2
-    button = Rect(left, top, left + button_w, top + px(BUTTON_H))
     face = "#cbd5e1" if pressed and hot else "#e2e8f0" if hot else "white"
-    size, edge = (button.right - button.left, button.bottom - button.top), max(1, px(1))
-    for colour, inset in (("#94a3b8", 0), (face, edge)):
-        box = [n * FINE for n in (inset, inset, size[0] - inset, size[1] - inset)]
+    return img, _button(img, end + say_w, button_w, view.button, ("#94a3b8", face, brand.INK), scale)
+
+
+def with_clear(img: Image.Image, label: str, scale: float = 1.0, hot: bool = False,
+               pressed: bool = False) -> tuple[Image.Image, Rect]:
+    """The same badge with a quieter button at its right, and where that is. The rest stays where it was."""
+    width = round(font(round(FONT_PX * scale), False).getlength(label)) + 2 * round(13 * scale)
+    out = Image.new("RGB", (img.width + width + round(6 * scale), img.height), brand.INK)
+    out.paste(img)
+    face = "#475569" if pressed and hot else "#334155" if hot else brand.INK
+    return out, _button(out, img.width, width, label, ("#64748b", face, "white"), scale)
+
+
+def _button(img: Image.Image, left: int, width: int, label: str, colours: tuple[str, str, str], scale: float) -> Rect:
+    """Paint a button there. colours: of its edge, its face and what is written on it."""
+    high = round(BUTTON_H * scale)
+    top = (img.height - high) // 2
+    for colour, inset in ((colours[0], 0), (colours[1], max(1, round(scale)))):
+        box = [n * FINE for n in (inset, inset, width - inset, high - inset)]
         box[2:], radius = [box[2] - 1, box[3] - 1], (round(4 * scale) - inset) * FINE
-        _smooth(img, colour, (button.left, button.top), size,
-                lambda m, box=box, radius=radius: m.rounded_rectangle(box, radius, fill=255))
-    d.text(((button.left + button.right) // 2, middle), view.button, font=plain, fill=brand.INK, anchor="mm")
-    return img, button
+        smooth(img, colour, (left, top), (width, high),
+               lambda m, box=box, radius=radius: m.rounded_rectangle(box, radius, fill=255))
+    ImageDraw.Draw(img).text((left + width // 2, img.height // 2), label, font=font(round(FONT_PX * scale), False),
+                             fill=colours[2], anchor="mm")
+    return Rect(left, top, left + width, top + high)
 
 
 def place(bounds: Rect, size: tuple[int, int], work: Rect, gap: int, shift: int = 0) -> tuple[int, int]:
@@ -179,10 +169,12 @@ class Badge:
         self.at: tuple[int, int] | None = None  # where it is; None while it is hidden
         self.spot: tuple[int, int, int] | None = None  # where its button is on the screen, and how wide
         self.awake_at = float("inf")
-        self.hot = self.pressed = self.injected = False
+        self.hot = self.pressed = ""  # the button under the mouse, and the one it was pressed on: "main" or "clear"
+        self.injected = False
         self.drag: tuple[int, int] | None = None  # where the mouse held it, and the shift then
         self.drawn: tuple | None = None
-        self.size, self.rows, self.button = (0, 0), b"", None
+        self.size, self.rows, self.button, self.clear = (0, 0), b"", None, None
+        self.wide = 0  # without the button for the marks
         self.hwnd = user32.CreateWindowExW(EX_STYLE, CLASS, "Overshoulder badge", STYLE, 0, 0, 1, 1, None, None, None,
                                            None)
         if not self.hwnd:
@@ -194,7 +186,7 @@ class Badge:
 
     def show(self, view: View) -> None:
         if _which(view) != _which(self.view):
-            self.awake_at, self.pressed = self._later(view), False
+            self.awake_at, self.pressed = self._later(view), ""
         self.view = view
         if view.hwnd and not overlay.on_screen(view.hwnd):
             if self.at is not None:
@@ -204,16 +196,19 @@ class Badge:
         work, scale = _monitor(view.bounds)
         # Under the mouse it keeps its width, whatever the agent does next, so that the button stays where it is.
         same = (*_which(view), view.others, scale)
-        width = self.size[0] if self.drawn and self.drawn[-1] == same and self._has_mouse() else 0
+        width = self.wide if self.drawn and self.drawn[-1] == same and self._has_mouse() else 0
         look = (*view.look, self.hot, self.pressed, width, same)
         if look != self.drawn:
-            img, self.button = draw(view, scale, self.hot, self.pressed, width)
+            img, self.button = draw(view, scale, self.hot == "main", self.pressed == "main", width)
+            self.wide, self.clear = img.width, None
+            if view.clear:
+                img, self.clear = with_clear(img, view.clear, scale, self.hot == "clear", self.pressed == "clear")
             self.size, self.rows, self.drawn = img.size, img.convert("RGB").tobytes("raw", "BGRX"), look
             user32.InvalidateRect(self.hwnd, None, False)
         at = place(view.bounds, self.size, work, round(GAP * scale), self.shift)
         spot = self.button and (at[0] + self.button.left, at[1] + self.button.top, self.button.right - self.button.left)
         if spot != self.spot and not self.drag:
-            self.awake_at, self.pressed = max(self.awake_at if self.spot else 0.0, self._later(view)), False
+            self.awake_at, self.pressed = max(self.awake_at if self.spot else 0.0, self._later(view)), ""
         self.spot = spot
         user32.SetWindowPos(self.hwnd, None, *at, *self.size, SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW)
         self.at = at
@@ -236,20 +231,22 @@ class Badge:
 
     def mouse(self, msg: int, x: int, y: int) -> None:
         origin = _click_origin()
-        over = self.button is not None and self.button.contains(x, y)
+        over = next((which for which, r in (("main", self.button), ("clear", self.clear)) if r and r.contains(x, y)),
+                    "")
         if msg == WM_CAPTURECHANGED:
-            self.drag, self.pressed = None, False
+            self.drag, self.pressed = None, ""
         elif msg == WM_LBUTTONDOWN and origin != NO_INPUT:
             user32.SetCapture(self.hwnd)
             if not over:
                 self.drag = (_cursor().x, self.shift)
             elif time.monotonic() >= self.awake_at:
-                self.pressed, self.injected = True, origin != HARDWARE
+                self.pressed, self.injected = over, origin != HARDWARE
         elif msg == WM_LBUTTONUP and origin != NO_INPUT:
             was, view = self.pressed, self.view
             user32.ReleaseCapture()
-            if was and over and time.monotonic() >= self.awake_at:
-                self._press(view, self.injected or origin != HARDWARE)
+            if was and over == was and time.monotonic() >= self.awake_at:
+                self._press(view if was == "main" else replace(view, button=view.clear),
+                            self.injected or origin != HARDWARE)
         elif self.drag is not None:
             self.shift = self.drag[1] + _cursor().x - self.drag[0]
         self.hot = over
@@ -261,7 +258,7 @@ class Badge:
     def look_for_mouse(self) -> None:
         """Whether the mouse is still over the button."""
         if self.hot and not self._has_mouse():
-            self.hot = False
+            self.hot = ""
 
 
 class Badges:

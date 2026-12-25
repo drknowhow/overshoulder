@@ -235,11 +235,16 @@ def _all_of(root_hwnd: int, kinds: tuple[str, ...], props: tuple[str, ...]) -> l
     ask, ids = _iuia(), _uia_ids()
     of = [ask.CreatePropertyCondition(ids.UIA_ControlTypePropertyId, getattr(ids, f"UIA_{kind}ControlTypeId"))
           for kind in kinds] or [ask.CreateTrueCondition()]
+    return _all_that(root_hwnd, functools.reduce(ask.CreateOrCondition, of), props)
+
+
+def _all_that(root_hwnd: int, condition, props: tuple[str, ...]) -> list:
+    ask, ids = _iuia(), _uia_ids()
     read = ask.CreateCacheRequest()
     for prop in props:
         read.AddProperty(getattr(ids, f"UIA_{prop}PropertyId"))
     found = UIAElementInfo(root_hwnd).element.FindAllBuildCache(
-        ids.TreeScope_Descendants, functools.reduce(ask.CreateOrCondition, of), read)
+        ids.TreeScope_Descendants, condition, read)
     return [found.GetElement(i) for i in range(found.Length if found else 0)]
 
 
@@ -283,10 +288,8 @@ _MARKED = re.compile(r"(alt\W+)?(.)", re.IGNORECASE | re.DOTALL)  # "D", "Alt+D"
 def shown_buttons(root_hwnd: int, focus: int = 0, timeout_s: float = 3.0) -> list[Shown]:
     """The enabled buttons, links, check boxes and menu items of a window, also those scrolled out of sight or in a
     minimized one: they can have the focus too. Left out are classic buttons, which are windows and say more
-    themselves, and menu items that only open a menu. focus: the window in it that has the focus. The reading runs on a
-    thread of its own, so that an app that is slow to answer can't hold the caller up. Raises if it takes too long."""
-    got = []
-
+    themselves, and menu items that only open a menu. focus: the window in it that has the focus. Raises if it takes
+    too long."""
     def look() -> list[Shown]:
         kinds = ("Button", "SplitButton", "Hyperlink", "MenuItem", "CheckBox", "RadioButton")
         found = _all_of(root_hwnd, kinds, ("Name", "ControlType", "IsEnabled", "AccessKey", "AcceleratorKey",
@@ -314,9 +317,59 @@ def shown_buttons(root_hwnd: int, focus: int = 0, timeout_s: float = 3.0) -> lis
                              has, wpf))
         return out
 
+    return _in_time(look, timeout_s, f"the buttons of window {root_hwnd:#x}")
+
+
+class Place(NamedTuple):
+    """Something that can be seen in a window now."""
+    rect: Rect  # on the screen
+    names: tuple[str, ...]  # its own, and of what can be pressed also what the texts in it say; without empty ones
+    press: bool  # whether it can be pressed
+    told: bool  # whether UI Automation says what it is. If not, the app may draw anything there
+
+
+_PRESSED = frozenset({"button", "splitbutton", "hyperlink", "menuitem", "checkbox", "radiobutton"})
+_UNTOLD = frozenset({"", "window", "pane", "custom", "image"})
+
+
+def places(root_hwnd: int, timeout_s: float = 3.0) -> list[Place]:
+    """What can be seen in a window now. A page's clickable boxes can be pressed too. Raises if it takes too long."""
+    def look() -> list[Place]:
+        ask, ids = _iuia(), _uia_ids()
+        out = []
+        for e in _all_that(root_hwnd, ask.CreatePropertyCondition(ids.UIA_IsOffscreenPropertyId, False),
+                           ("Name", "ControlType", "FrameworkId", "BoundingRectangle", "IsInvokePatternAvailable")):
+            r, kind, framework = e.CachedBoundingRectangle, _kind(e), e.CachedFrameworkId or ""
+            rect = Rect(r.left, r.top, r.right, r.bottom)
+            if rect.empty:
+                continue
+            press = kind in _PRESSED or bool(
+                e.GetCachedPropertyValue(ids.UIA_IsInvokePatternAvailablePropertyId))
+            texts = texts_in(e) if press and (not e.CachedName or framework == "WPF") else ()
+            names = tuple(name for name in dict.fromkeys((e.CachedName or "", *texts)) if name.strip())
+            untold = kind in _UNTOLD or kind == "group" and framework != "Chrome" or press and not names
+            out.append(Place(rect, names, press, not untold))
+        return out
+
+    return _in_time(look, timeout_s, f"what window {root_hwnd:#x} shows")
+
+
+def seen_at(el: Element) -> tuple[str, Rect | None]:
+    """An element's name, and where it can be seen now, None if it can't. Raises when it is gone."""
+    e = el.info.element
+    r = e.CurrentBoundingRectangle
+    rect = Rect(r.left, r.top, r.right, r.bottom)
+    return e.CurrentName or "", None if rect.empty or e.CurrentIsOffscreen else rect
+
+
+def _in_time(read: Callable[[], object], timeout_s: float, what: str):
+    """The answer of read(), which runs on a thread of its own, so that an app that is slow to answer can't hold the
+    caller up."""
+    got = []
+
     def run() -> None:
         try:
-            got.append(look())
+            got.append(read())
         except Exception:  # said below, in the caller's thread
             pass
 
@@ -324,7 +377,7 @@ def shown_buttons(root_hwnd: int, focus: int = 0, timeout_s: float = 3.0) -> lis
     thread.start()
     thread.join(timeout_s)
     if not got:
-        raise RuntimeError(f"the buttons of window {root_hwnd:#x} could not be read, or not within {timeout_s:g} s")
+        raise RuntimeError(f"{what} could not be read, or not within {timeout_s:g} s")
     return got[0]
 
 
