@@ -7,6 +7,7 @@ approvals and the action log apply uniformly. Results are plain JSON-able dicts.
 from __future__ import annotations
 
 import json
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -331,14 +332,19 @@ class Service:
         def perform(_t, p):
             if lease_id in self._recordings:
                 raise ValueError("already recording this scope")
-            lease = self.gw.leases.active()
+            lease = self.gw.leases.check(lease_id, self.gw.registry.authenticate(token).name, human_ok=True)
             stamp = time.strftime("%Y%m%d-%H%M%S")
             safe = "".join(c for c in (name or lease.client) if c.isalnum() or c in "-_")[:40]
-            rec = Recording(lease.scope, self.recordings_dir / f"{stamp}-{safe}", fps=max(1, min(int(fps), 30)),
-                            lease_id=lease_id, client=lease.client,
-                            alive=lambda: (self.gw.leases.active() or _NoLease).id == lease_id)
+            self.recordings_dir.mkdir(parents=True, exist_ok=True)
+            folder = tempfile.mkdtemp(prefix=f"{stamp}-{safe}-", dir=self.recordings_dir)
+            rec = Recording(lease.scope, Path(folder), fps=max(1, min(int(fps), 30)),
+                            lease_id=lease_id, client=lease.client, alive=lambda: self.gw.leases.active() is lease)
             rec.start()
             self._recordings[lease_id] = rec
+            lease.meta["finish_recording"] = lambda: self.stop_recordings_for(lease_id)
+            if not rec.alive():  # revocation during startup, before the end callback was registered
+                self.stop_recordings_for(lease_id)
+                raise GatewayError("the session ended while the recording started")
             return {"recording": str(rec.dir), "fps": rec.fps, "size": rec.size}
 
         return self.gw.run(token, lease_id, "record_start", perform, read_only=True, params={"fps": fps})["result"]
@@ -347,27 +353,25 @@ class Service:
         """Stop recording and save the action timeline. Rendering is separate (render_recording),
         so it can run without holding up the desktop."""
         def perform(_t, p):
-            return self._finish_recording(lease_id)
+            finished = self.stop_recordings_for(lease_id)
+            if finished is None:
+                raise ValueError("not recording")
+            return finished
 
         return self.gw.run(token, lease_id, "record_stop", perform, read_only=True)["result"]
 
-    def _finish_recording(self, lease_id: str) -> dict:
+    def stop_recordings_for(self, lease_id: str) -> dict | None:
+        """Only one of stop, release or an asynchronous lease end can claim the recording."""
         from overshoulder.recorder import collect_actions
 
         rec = self._recordings.pop(lease_id, None)
         if rec is None:
-            raise ValueError("not recording")
+            return None
         meta = rec.stop()
         actions = collect_actions(self.gw.log.path, lease_id, meta["start"], meta["end"])
         (rec.dir / "actions.json").write_text(json.dumps(actions, indent=1), encoding="utf-8")
         return {"recording": str(rec.dir), "frames": meta["frames"], "actions": len(actions),
                 "error": meta.get("error")}
-
-    def stop_recordings_for(self, lease_id: str) -> dict | None:
-        """Called on release: stop a recording the agent forgot to stop. The caller renders it."""
-        if lease_id in self._recordings:
-            return self._finish_recording(lease_id)
-        return None
 
     def redact(self, token: str, lease_id: str, ref: str, style: str = "blur") -> dict:
         """While recording, hide an element in every frame of the tutorial: its rect, in the recorded
@@ -391,14 +395,17 @@ class Service:
 
     # -- tutorials (no desktop: callers run these without the desktop lock) ---------------------
 
-    def own_recording(self, token: str, recording: str) -> Path:
+    def own_recording(self, token: str, recording: str, session: str | None = None) -> Path:
         """One of the caller's recordings, by the name or path record_stop returned. Only its name is
         used, so nothing outside the recordings directory can be reached."""
         client = self.gw.registry.authenticate(token)
         name = Path(str(recording or "")).name
         rec = self.recordings_dir / name
-        live = next((r for r in self._recordings.values() if r.dir.name == name), None)
+        live = next((r for r in self._recordings.copy().values() if r.dir.name == name), None)
         if live is not None:
+            request = self.gw.leases.request(client, session)
+            if not request.lease_id or live.meta["lease"] != request.lease_id:
+                raise GatewayError("only the recording session may edit a live recording. Pass its session key")
             owner = live.meta.get("client")
         elif name and (rec / "meta.json").is_file():
             owner = json.loads((rec / "meta.json").read_text(encoding="utf-8")).get("client")
@@ -409,14 +416,14 @@ class Service:
         return rec
 
     def annotate(self, token: str, recording: str, op: str = "list", item: dict | None = None,
-                 item_id: str | None = None, changes: dict | None = None) -> dict:
+                 item_id: str | None = None, changes: dict | None = None, *, session: str | None = None) -> dict:
         """Read or edit a recording's annotation layer. list also returns the steps of its last render
         (ids, captions, targets in frame pixels) and the frame size, which is what items are placed by."""
         from overshoulder.layer import Layer
 
         if op not in LAYER_OPS:
             raise ValueError(f"op must be one of {LAYER_OPS}")
-        rec = self.own_recording(token, recording)
+        rec = self.own_recording(token, recording, session)
         layer = Layer.for_recording(rec)
         if op == "list":
             steps = rec / "tutorial" / "steps.json"
@@ -440,8 +447,7 @@ class Service:
         if bad:
             raise ValueError(f"unknown render options {sorted(bad)}; allowed: {RENDER_OPTIONS}")
         rec = self.own_recording(token, recording)
-        if any(r.dir.name == rec.name for r in self._recordings.values()):
-            raise ValueError("still recording; call record_stop first")
+
         with self._rendering_lock:
             if rec.name in self._rendering:
                 raise ValueError("this recording is already being rendered")
@@ -860,10 +866,6 @@ class Service:
         ms = int(time.time() * 1000) % 1000
         path = self.shots_dir / f"{time.strftime('%Y%m%d-%H%M%S')}-{ms:03d}-{kind}.png"
         return capture.save(img, path)
-
-
-class _NoLease:
-    id = None
 
 
 def _roots(scope) -> list[int]:

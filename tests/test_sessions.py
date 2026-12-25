@@ -1,6 +1,9 @@
 """Session ownership independently of MCP connection lifetime."""
 
 import sys
+import threading
+import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -93,3 +96,41 @@ def test_rotating_a_client_token_does_not_transfer_its_session(desk):
     new = svc.gw.registry.add(client.name, window="allow")
     with pytest.raises(E.LeaseInvalid):
         svc.gw.leases.request(svc.gw.registry.authenticate(new), start.session.key)
+
+
+def test_recordings_are_distinct_and_only_finished_ones_are_shared(desk, monkeypatch):
+    from overshoulder.recorder import Recording
+
+    svc, token, client, _ = desk
+    session = svc.gw.leases.request(client, None, start=True)
+    lease = svc.acquire(token, "window:16", request=session)["lease_id"]
+    stopped = threading.Event()
+
+    def fake_start(rec):
+        rec.size = (100, 100)
+        rec.meta.update(start=time.time(), size=rec.size)
+
+    original_stop = Recording.stop
+
+    def stop(rec):
+        meta = original_stop(rec)
+        stopped.set()
+        return meta
+
+    monkeypatch.setattr(Recording, "start", fake_start)
+    monkeypatch.setattr(Recording, "stop", stop)
+    monkeypatch.setattr(time, "strftime", lambda *args: "same-second")
+    first = svc.record_start(token, lease, name="demo")["recording"]
+    assert svc.own_recording(token, first, session.session.key) == Path(first)
+    with pytest.raises(E.GatewayError, match="recording session"):
+        svc.annotate(token, first)
+    svc.record_stop(token, lease)
+    assert svc.own_recording(token, first) == Path(first)
+    stopped.clear()
+    second = svc.record_start(token, lease, name="demo")["recording"]
+    assert first != second
+    assert not (Path(second) / "meta.json").exists()
+    svc.gw.panic()
+    assert stopped.wait(3)
+    assert not svc._recordings
+    assert svc.own_recording(token, second) == Path(second)

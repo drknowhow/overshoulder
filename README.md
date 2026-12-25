@@ -585,8 +585,8 @@ or throughout. Items from the [example](https://github.com/drknowhow/overshoulde
 Agents do the same over MCP. `redact(session, ref)` while recording hides an element's rectangle in every
 frame. `annotate(recording, op)` lists the steps and items, or adds, edits or removes items.
 `render(recording, ...)` renders again (`zoom`, `keys`, `gif`, `narrate`, `voice`, `pointer`, `mlt`). An
-agent can annotate and render finished recordings made by its client, including in earlier sessions.
-These tools work without a session key. From the command line:
+agent can annotate a running recording with its session key. After it stops, the same client can
+annotate and render it in a later session without the key. From the command line:
 
 ```powershell
 overshoulder annotate <dir> list

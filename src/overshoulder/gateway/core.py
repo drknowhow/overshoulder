@@ -674,6 +674,9 @@ class Gateway:
                        lease=lease_id)
 
     def _lease_ended(self, lease, reason: str) -> None:
+        # End callbacks run under the lease lock. Joining the encoder here would block panic.
+        if finish := lease.meta.pop("finish_recording", None):
+            threading.Thread(target=finish, name="finish-recording", daemon=True).start()
         rows = lease.meta.pop("rows", None)
         if rows:
             t = threading.Thread(target=self._learn, args=(lease.id, rows), name="overshoulder-learn", daemon=True)

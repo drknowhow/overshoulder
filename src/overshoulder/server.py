@@ -431,9 +431,11 @@ class Daemon:
 
         @mcp.tool()
         async def annotate(ctx: Context, recording: str, op: str = "list", item: dict | None = None,
-                           id: str | None = None, changes: dict | None = None) -> dict:
+                           id: str | None = None, changes: dict | None = None,
+                           session: str | None = None) -> dict:
             """Read or edit the annotation layer of one of your recordings (the name or path record_stop
-            returned); render() then applies it. op: "list" (the items, the steps of the last render with
+            returned). While recording, pass the owning session. After record_stop no key is needed.
+            render() then applies it. op: "list" (the items, the steps of the last render with
             their ids, captions and targets, and the frame size), "add" (item=), "edit" (id=, changes=;
             a null value removes a field) or "remove" (id=).
             Item kinds: box {rect, text?, color?}, arrow {tail, head}, text {at, text, size?},
@@ -447,7 +449,8 @@ class Daemon:
             silence), or audio: a sound file inside the recording directory. A speed item plays that
             part of the recording, or that step, factor times faster (a whole number, default 4); factor
             1 keeps it at normal speed where render's automatic speed-up would play it faster."""
-            return await offline(ctx, lambda token: d.svc.annotate(token, recording, op, item, id, changes))
+            return await offline(ctx, lambda token: d.svc.annotate(
+                token, recording, op, item, id, changes, session=session))
 
         @mcp.tool()
         async def render(ctx: Context, recording: str, zoom: str = "auto", keys: bool = True, gif: bool = True,
