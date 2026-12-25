@@ -169,13 +169,13 @@ def test_the_whole_screen_can_be_theirs(team):
         team.take("window:3")
 
 
-def test_one_that_waits_for_them_takes_nobodys_place(tmp_path):
+def test_one_that_waits_for_them_keeps_its_place(tmp_path):
+    """Or more agents than the person allows would work once they hand the window back."""
     team = Team(tmp_path, agents=1)
     take(team, "window:1")
-    with pytest.raises(E.LeaseBusy):
-        team.take("window:2")
     team.g.take_over("window:1")
-    assert team.take("window:2")
+    with pytest.raises(E.LeaseBusy, match="as many agents work already"):
+        team.take("window:2")
 
 
 def test_a_panic_ends_the_agents_but_the_window_stays_theirs(team):
@@ -262,7 +262,7 @@ def test_the_colour_tells_the_agents_apart():
     assert outline_colour({"state": "waits", "place": 1}, {}) == brand.PAUSED_AMBER
     assert outline_colour({"state": "stopped"}, {}) == brand.STOP_RED
     assert outline_colour({"place": 0}, {"paused": "panic"}) == brand.STOP_RED  # from a gateway of 0.1
-    assert not is_shown({"state": "yours"}) and is_shown({"state": "works"})
+    assert not is_shown({"outlined": False}) and is_shown({"state": "works"})
 
 
 def contrast(a, b):

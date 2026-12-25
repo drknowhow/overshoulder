@@ -24,7 +24,7 @@ from overshoulder.gateway.clients import default_home
 from overshoulder.gateway.core import Gateway, Target
 from overshoulder.gateway.errors import GatewayError, TargetStale
 from overshoulder.gateway.limits import black_out, capture_rects
-from overshoulder.gateway.onscreen import same_window
+from overshoulder.gateway.onscreen import in_the_way, same_window
 from overshoulder.osp import OspError, dec
 
 ACTIONS = ("click", "double_click", "right_click", "drag", "invoke", "toggle", "select", "set_value", "type",
@@ -88,8 +88,9 @@ class Service:
 
     def busy_windows(self, request):
         """A wait must not walk a peer's window, including an owned dialog reached from its parent, nor one that the
-        person has taken over."""
-        held = [a.scope.inner for a in self.gw.leases.all() if not (request and request.lease_id == a.id)]
+        person has taken over. The one it shares with a peer is its own, too."""
+        own = self.gw.leases.get(request.lease_id) if request else None
+        held = [a.scope.inner for a in self.gw.leases.all() if own is None or not in_the_way(own.scope, a.scope)]
         held += self.gw.taken.all().values()
         return (lambda hwnd: any(same_window(scope, hwnd) for scope in held)) if held else None
 
@@ -97,7 +98,7 @@ class Service:
                 request=None) -> list[dict]:
         client = self.gw.registry.authenticate(token)
         hidden = self.gw.hidden_for(client.name, request)
-        held = self.gw.leases.all()
+        held = sorted(self.gw.leases.all(), key=lambda a: a.watches)  # the one that acts there comes first
         return [{"hwnd": x.hwnd, "title": x.title, "process": x.process, "class": x.class_name,
                  "rect": [x.bounds.left, x.bounds.top, x.bounds.right, x.bounds.bottom],
                  "in_use": next((a.label for a in held if a.scope.inner.owns_window(x.hwnd)), None),
@@ -106,9 +107,10 @@ class Service:
                 if not hidden.denies(x.process) and not self.gw.taken.holds(x.hwnd)]
 
     def acquire(self, token: str, scope: str, ttl_s: float = 60, log_text: bool = False,
-                limits: dict | None = None, *, request=None) -> dict:
-        """limits: {"read_only", "no_typing", "deny_processes"} to narrow this session (gateway.limits)."""
-        out = self.gw.acquire(token, scope, ttl_s, log_text=log_text, limits=limits, request=request)
+                limits: dict | None = None, *, request=None, watch: bool = False) -> dict:
+        """limits: {"read_only", "no_typing", "deny_processes"} to narrow this session (gateway.limits). watch: only
+        look at a window, in which another agent may act meanwhile."""
+        out = self.gw.acquire(token, scope, ttl_s, log_text=log_text, limits=limits, request=request, watch=watch)
         for ended in [i for i in list(self._refs) if self.gw.leases.get(i) is None]:
             self._refs.pop(ended, None)
         self.refs(out["lease_id"]).known = None

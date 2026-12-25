@@ -20,13 +20,16 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from weakref import WeakSet
 
-from overshoulder.gateway.errors import LeaseBusy, LeaseInvalid, LeaseRevoked, Paused, TakenOver
+from overshoulder.gateway.errors import LeaseBusy, LeaseInvalid, LeaseRevoked, NotYourTurn, Paused, TakenOver
 
 DEFAULT_TTL_S = 60.0
 MAX_TTL_S = 600.0
 # A queued client that stops retrying loses its place, so an abandoned request cannot block everyone.
 QUEUE_STALE_S = 30.0
 TAKEN = "the person took over this window"
+PASSED = "another agent acts in this window now"
+IDLE_S = 120.0  # an agent that has done nothing for this long gives its turn to one that waits for the window
+KEPT = ("scope_spec", "log_text", "session_limits")  # what of Lease.meta goes on in the next lease of an agent
 HELD_S = 1800.0  # how long an agent keeps its place while the person has its window
 NOTICE_S = 300.0  # and how long it has to find out that they have handed it back
 # The watchdog's pause while the person uses the PC. It holds back only actions that need their real
@@ -89,6 +92,9 @@ class Lease:
     asking_since: float | None = None
     place: int = 0  # 0, 1, ...: which of the places it has, and with it its colour
     held: bool = False  # the person has taken its window over; it goes on when they hand it back
+    watches: bool = False  # it only looks at the window, in which another agent may act meanwhile
+    busy: bool = False  # it is doing a step
+    acted_at: float = 0.0  # when it did its last one, or last waited for the person
 
     @property
     def owner(self) -> str | Session:
@@ -101,15 +107,18 @@ class Lease:
 
 class LeaseManager:
     def __init__(self, clock: Callable[[], float] = time.monotonic, places: Callable[[], int] = lambda: 1,
-                 clash: Callable[[object, object], bool] = lambda a, b: True):
-        """places: how many agents may work at once. clash: whether two scopes can't be held side by side."""
-        self._clock, self._places, self._clash = clock, places, clash
+                 clash: Callable[[object, object], bool] = lambda a, b: True,
+                 shares: Callable[[object, object], bool] = lambda a, b: False):
+        """places: how many agents may work at once. clash: whether two scopes can't be held side by side. shares:
+        whether one agent may look at the first while another acts in the second."""
+        self._clock, self._places, self._clash, self._shares = clock, places, clash, shares
         self._lock = threading.RLock()
         self._leases: dict[str, Lease] = {}
         self._revoked: OrderedDict[str, str] = OrderedDict()
         self._queue: deque[str | Session] = deque()
         self._queue_seen: dict[str | Session, float] = {}
-        self._wants: dict[str | Session, object] = {}  # the scope that each one in the queue waits for
+        # The scope that each one in the queue waits for, and whether only to watch it.
+        self._wants: dict[str | Session, tuple[object, bool]] = {}
         self._numbers: dict[str, int] = {}
         self._pauses: dict[str, str] = {}  # kind -> reason
         self._panics = 0  # numbers the panics, so that a Yes lifts only the one it was asked about
@@ -171,7 +180,8 @@ class LeaseManager:
             agents = []
             for a in self.all():
                 now = a.asking_since if a.asking_since is not None else self._clock()
-                one = {"client": a.label, "place": a.place, "held": a.held, "scope": a.scope.describe(),
+                one = {"client": a.label, "place": a.place, "held": a.held, "watches": a.watches,
+                       "scope": a.scope.describe(),
                        "expires_in_s": round(a.expires_at - now, 1), "actions": a.actions}
                 try:
                     b = a.scope.bounds()
@@ -254,8 +264,7 @@ class LeaseManager:
                 raise LeaseRevoked("panic paused agents and cancelled this request. Start again after resume")
             if request.new or request.session is None:
                 return
-            if self.is_taken(request.lease_id):
-                raise TakenOver
+            self._check_ended(request.lease_id)
             # Only natural expiry of this exact generation leaves an existing wait alive.
             if waiting and request.session.expired_as == (request.lease_id or "queued"):
                 return
@@ -280,11 +289,38 @@ class LeaseManager:
                 if held:
                     held.asking -= 1
                     if not held.asking:
-                        held.expires_at += self._clock() - held.asking_since
+                        held.acted_at = self._clock()
+                        held.expires_at += held.acted_at - held.asking_since
                         held.asking_since = None
 
-    def check_turn(self, client: str, request: Request | None, scope=None) -> None:
-        """Queue before asking for approval, and check again when granting the lease."""
+    def touch(self, lease_id: str, busy: bool | None = None) -> None:
+        """This agent does something now, or waits for the person. busy: whether it is in a step from now on."""
+        with self._lock:
+            if a := self._leases.get(lease_id):
+                a.acted_at, a.busy = self._clock(), a.busy if busy is None else busy
+
+    def _bars(self, a: Lease, scope, watch: bool) -> bool:
+        """Whether this lease keeps another agent from that scope. One that only watches a window bars none that acts
+        there, nor the other way round. Nor does one that has been idle, if the two may share the window."""
+        if not self._clash(a.scope, scope):
+            return False
+        if not self._shares(a.scope, scope):
+            return True
+        return not (watch or a.watches or self._is_idle(a))
+
+    def who_waits(self, lease_id: str) -> list[str]:
+        """Those that wait for the turn in the window of this lease."""
+        with self._lock:
+            a = self.get(lease_id)
+            queued = [(who, *self._wants.get(who, (None, True))) for who in self._queue]
+            return [who.label if isinstance(who, Session) else who for who, scope, watch in queued
+                    if a and not watch and who != a.owner and self._clash(a.scope, scope)]
+
+    def _is_idle(self, a: Lease) -> bool:
+        return not a.busy and a.asking_since is None and self._clock() - a.acted_at >= IDLE_S
+
+    def check_turn(self, client: str, request: Request | None, scope=None, watch: bool = False) -> None:
+        """Queue before asking for approval, and check again when granting the lease. watch: only to look at it."""
         with self._lock:
             self._expire()
             self._check_paused(human_ok=True)
@@ -294,18 +330,22 @@ class LeaseManager:
                     raise LeaseInvalid("take_scope needs a session for this client")
             owner = request.session if request else client
             self.check_stopped(request, client)
-            others = [a for a in self._leases.values() if a.owner != owner and not a.held]  # those only wait
-            in_the_way = next((a for a in others if self._clash(a.scope, scope)), None)
+            others = [a for a in self._leases.values() if a.owner != owner]
+            working = [a for a in others if not a.held]  # one on hold keeps its place, but nobody from a window
+            in_the_way = next((a for a in working if self._bars(a, scope, watch)), None)
             free = self._places() - len(others)
             if in_the_way or free <= 0:
                 a = in_the_way or others[0]
                 hint = (". Another session of this client holds it. If it is yours, use its session key"
                         if a.client == client else "")
+                if in_the_way and self._shares(a.scope, scope):
+                    hint += ". With watch=true you can look at it meanwhile"
                 raise LeaseBusy(f"lease held by {a.label}{hint}" if in_the_way else
                                 f"as many agents work already as the person allows at once ({len(others)}){hint}",
-                                holder=a.label, position=self._position(owner, scope))
-            if self.of(owner) is not None:  # it changes its own window and keeps its place
-                return
+                                holder=a.label, position=self._position(owner, scope, watch))
+            own = self.of(owner)
+            if own is not None and (watch or not own.watches) and self._clash(own.scope, scope):
+                return  # it keeps its window
             holders = {a.owner for a in others}
             for head in self._queue:
                 if head == owner:
@@ -315,38 +355,55 @@ class LeaseManager:
                 if (isinstance(owner, Session) and isinstance(head, Session)
                         and head.client == client and not head.returned):
                     continue
-                wants = self._wants.get(head)
-                # A place is kept for one who can take it and has none yet.
-                free -= head not in holders and not any(self._clash(a.scope, wants) for a in others)
-                if free <= 0 or self._clash(wants, scope):
+                wants, watches = self._wants.get(head, (None, False))
+                # A place is kept for one who can take it and has none yet. One that has a place keeps it.
+                free -= own is None and head not in holders and not any(self._bars(a, wants, watches) for a in working)
+                if free <= 0 or self._clash(wants, scope) and not (
+                        (watch or watches) and self._shares(wants, scope)):
                     raise LeaseBusy("another session is first in the queue",
                                     holder=head.label if isinstance(head, Session) else head,
-                                    position=self._position(owner, scope))
+                                    position=self._position(owner, scope, watch))
 
     def acquire(self, client: str, scope, ttl_s: float = DEFAULT_TTL_S, *,
-                request: Request | None = None, renew: bool = False) -> Lease:
+                request: Request | None = None, renew: bool = False, watch: bool = False) -> Lease:
         ttl_s = max(1.0, min(float(ttl_s), MAX_TTL_S))
         with self._lock:
-            self.check_turn(client, request, scope)
+            self.check_turn(client, request, scope, watch)
             session = request.session if request else None
             self.leave_queue(session or client)
             now = self._clock()
             a = self.of(session or client)
-            if a and not a.held and (not request or renew):
+            if a and not a.held and a.watches == watch and (not request or renew):
                 a.scope, a.ttl_s, a.expires_at = scope, ttl_s, now + ttl_s
                 return a
+            for b in [b for b in self._leases.values() if not watch and b is not a and not b.held and not b.watches
+                      and self._clash(b.scope, scope)]:  # it has been idle, or check_turn() would have refused
+                self._next(b, PASSED, watches=True, expires_at=now + b.ttl_s)
             taken = {x.place for x in self._leases.values() if x is not a}
             place = a.place if a else next(n for n in range(len(taken) + 1) if n not in taken)
             if a:
-                self._end(a, "scope changed")
-            new = Lease(secrets.token_urlsafe(12), client, scope, ttl_s, now + ttl_s, now, session=session, place=place)
+                hands_over = watch and not a.watches and self._clash(a.scope, scope)
+                self._end(a, PASSED if hands_over else "scope changed")
+            new = Lease(secrets.token_urlsafe(12), client, scope, ttl_s, now + ttl_s, now, session=session, place=place,
+                        watches=watch, acted_at=now)
             self._leases[new.id] = new
             return new
 
-    def _position(self, client: str | Session, scope=None) -> int:
+    def _next(self, a: Lease, reason: str, **changes) -> Lease:
+        """End a lease, and with it all that it allowed or was asked, and give the agent another for the same window. It
+        has seen nothing of that yet."""
+        self._end(a, reason)
+        now = self._clock()
+        new = Lease(secrets.token_urlsafe(12), a.client, a.scope, a.ttl_s, **{
+            "expires_at": a.expires_at, "acquired_at": now, "acted_at": now, "session": a.session, "place": a.place,
+            "watches": a.watches, "meta": {**{k: a.meta[k] for k in KEPT if k in a.meta}, "unseen": True}, **changes})
+        self._leases[new.id] = new
+        return new
+
+    def _position(self, client: str | Session, scope=None, watch: bool = False) -> int:
         if client not in self._queue:
             self._queue.append(client)
-        self._wants[client] = scope
+        self._wants[client] = scope, watch
         self._queue_seen[client] = self._clock()
         return list(self._queue).index(client) + 1
 
@@ -355,10 +412,9 @@ class LeaseManager:
         HUMAN_PAUSE through, for work that does not touch the person's input."""
         with self._lock:
             self._expire()
+            self._check_ended(lease_id)
             if lease_id in self._revoked:
                 reason = self._revoked[lease_id]
-                if self.is_taken(lease_id):
-                    raise TakenOver
                 if reason == "expired":
                     raise LeaseInvalid("lease expired; acquire a new one")
                 if reason == "released":
@@ -380,15 +436,17 @@ class LeaseManager:
             a = self.get(lease_id)
             if a is None or a.held:
                 return None
-            self._end(a, TAKEN)
-            now = self._clock()
-            new = Lease(secrets.token_urlsafe(12), a.client, a.scope, a.ttl_s, now + HELD_S, now, session=a.session,
-                        place=a.place, held=True)
-            self._leases[new.id] = new
-            return new
+            return self._next(a, TAKEN, held=True, expires_at=self._clock() + HELD_S)
+
+    def _check_ended(self, lease_id: str | None) -> None:
+        """Raises if the person has ended this lease by taking its window over, or the turn has passed to another."""
+        match self._revoked.get(lease_id):
+            case str(reason) if reason == TAKEN:
+                raise TakenOver
+            case str(reason) if reason == PASSED:
+                raise NotYourTurn
 
     def is_taken(self, lease_id: str) -> bool:
-        """Whether the person has ended this lease by taking its window over."""
         return self._revoked.get(lease_id) == TAKEN
 
     def go_on(self, lease_id: str) -> None:
@@ -398,10 +456,11 @@ class LeaseManager:
             a = self.get(lease_id)
             if a is None or not a.held:
                 return
-            if any(self._clash(b.scope, a.scope) for b in self._leases.values() if b is not a and not b.held):
+            if any(self._bars(b, a.scope, a.watches) for b in self._leases.values() if b is not a and not b.held):
                 self._end(a, "another agent works there now; call take_scope again")
             else:
-                a.held, a.expires_at = False, self._clock() + max(a.ttl_s, NOTICE_S)
+                a.held, a.acted_at = False, self._clock()
+                a.expires_at = a.acted_at + max(a.ttl_s, NOTICE_S)
 
     def _check_paused(self, human_ok: bool) -> None:
         if (reason := self.paused_reason(human_ok)) is not None:

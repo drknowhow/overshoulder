@@ -87,14 +87,19 @@ def draw(view: View, scale: float = 1.0, hot: bool = False, pressed: bool = Fals
     def px(n: float) -> int:
         return round(n * scale)
 
-    colour, ink = {"works": (brand.agent_colour(view.place), "white"), "waits": (brand.PAUSED_AMBER, brand.INK),
+    own = (brand.agent_colour(view.place), "white")
+    colour, ink = {"works": own, "watches": own, "waits": (brand.PAUSED_AMBER, brand.INK),
                    "yours": ("white", brand.INK), "stopped": (brand.STOP_RED, brand.INK)}[view.kind]
     bold, plain = _font(px(FONT_PX), True), _font(px(FONT_PX), False)
     pointer = px(21) if view.kind == "works" else 0
-    who_w = px(12) + pointer + round(bold.getlength(view.name)) + px(13)
+    who_w = end = px(12) + pointer + round(bold.getlength(view.name)) + px(13)
+    fields = []  # of those that watch: name, colour, left and right
+    for name, at in view.others:
+        left, end = end + px(2), end + px(2) + 2 * px(12) + round(bold.getlength(name))
+        fields.append((name, brand.agent_colour(at), left, end))
     say_w = px(PAD) + round(plain.getlength(view.say)) + px(PAD)
     button_w = round(plain.getlength(view.button)) + 2 * px(13) if view.button else 0
-    width, height = who_w + say_w + (button_w and button_w + px(6)), px(HEIGHT)
+    width, height = end + say_w + (button_w and button_w + px(6)), px(HEIGHT)
     img = Image.new("RGB", (width, height), brand.INK)
     d = ImageDraw.Draw(img)
     d.rectangle((0, 0, who_w - 1, height), fill=colour)
@@ -103,10 +108,13 @@ def draw(view: View, scale: float = 1.0, hot: bool = False, pressed: bool = Fals
         _smooth(img, "white", (px(11), (height - px(17)) // 2), (px(13), px(18)), lambda m: m.polygon(shape, fill=255))
     middle = height // 2
     d.text((px(12) + pointer, middle), view.name, font=bold, fill=ink, anchor="lm")
-    d.text((who_w + px(PAD), middle), view.say, font=plain, fill="white", anchor="lm")
+    for name, theirs, left, right in fields:
+        d.rectangle((left, 0, right - 1, height), fill=theirs)
+        d.text((left + px(12), middle), name, font=bold, fill="white", anchor="lm")
+    d.text((end + px(PAD), middle), view.say, font=plain, fill="white", anchor="lm")
     if not view.button:
         return img, None
-    left, top = who_w + say_w, (height - px(BUTTON_H)) // 2
+    left, top = end + say_w, (height - px(BUTTON_H)) // 2
     button = Rect(left, top, left + button_w, top + px(BUTTON_H))
     face = "#cbd5e1" if pressed and hot else "#e2e8f0" if hot else "white"
     size, edge = (button.right - button.left, button.bottom - button.top), max(1, px(1))
