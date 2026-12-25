@@ -489,8 +489,8 @@ seconds unless you change it) is No. Set it up in `overshoulder settings` under 
 phone", then press "Send a test question" to check it. Two questions are asked at the PC alone:
 whether a panic is over, and changed settings.
 
-Your PC only makes outgoing requests; nothing on it listens for your phone. The phone is told what
-the agent wants to do, the program's name and when the question expires. The window's title and a
+Your PC only makes outgoing requests. The phone receives the agent's label, what it wants to do,
+the program's name and when the question expires. The window's title and a
 screenshot of the window are sent only if you tick those boxes. The log records which channel
 answered, as `approved_by`.
 

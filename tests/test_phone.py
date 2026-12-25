@@ -291,6 +291,8 @@ def test_titles_and_the_confirm_button_name_the_action():
     assert phone.headline(send) != phone.headline(delete)  # back-to-back questions don't look alike
     assert phone.headline(delete, confirm=True) == "Confirm click on 'Delete'?"
     assert phone.confirm_label(delete) == "Confirm Delete"
+    named = phone.make_question({**REQUEST, "client": "editor 2"}, s, 10)
+    assert "requested by editor 2" in phone.phone_text(named)
     long = q("type '" + "x" * 80 + "' into Search")
     assert len(phone.headline(long)) == len("Allow ") + phone.TITLE_MAX + 1 and phone.headline(long).endswith("...?")
     # names ntfy's button format could misread, or a phone could cut off, fall back to plain Confirm
