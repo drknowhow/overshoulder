@@ -166,6 +166,26 @@ class PersonActive(GatewayError):
     code = "person_active"
 
 
+class NotThere(GatewayError):
+    """A control or a window that a step waits for did not come in time, or more than one is meant."""
+    code = "not_there"
+
+
+class WindowOpened(GatewayError):
+    """A window opened that the agent has not announced, before a step was sent."""
+    code = "window_opened"
+
+    def __init__(self, titles: list[str]):
+        """titles: for the agent. They are not in the message, which goes to the log."""
+        super().__init__("a window opened that you have not announced, so nothing was sent. Look first")
+        self.titles = titles
+
+
+class SwitchedOff(GatewayError):
+    """The person has switched this part of Overshoulder off."""
+    code = "switched_off"
+
+
 class LookFirst(GatewayError):
     """The person has used the window since the agent last looked at it. Nothing was sent."""
     code = "look_first"

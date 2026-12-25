@@ -6,6 +6,7 @@ import contextlib
 import ctypes
 import sys
 import time
+import types
 
 import pytest
 
@@ -407,3 +408,13 @@ def test_an_approval_about_a_dialog_shows_the_dialog(app, agent):
     with pytest.raises(E.ApprovalDenied):
         s.act(token, lease, "invoke", ref=_ref(s, token, lease, name="Open", control_type="Button"))
     assert shown == [(app.hwnd["open"], w.frame_bounds(app.hwnd["open"]))]
+
+
+def test_a_full_cache_drops_the_oldest_refs_and_never_a_fresh_one():
+    cache = uia.ElementCache(limit=20)
+    info = types.SimpleNamespace()
+    refs = [cache.put(info, 1, 0, (n,)).ref for n in range(20)]
+    assert cache.put(info, 1, 0, (0,)).ref == refs[0]  # seen again, so it is not among the oldest
+    fresh = [cache.put(info, 1, 0, (100 + n,)).ref for n in range(5)]
+    assert all(cache.get(ref) for ref in [refs[0], *fresh])
+    assert cache.get(refs[1]) is None and cache.put(info, 1, 0, (1,)).ref not in refs

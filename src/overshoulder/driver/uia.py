@@ -79,22 +79,26 @@ class ElementCache:
         self._ids = ids or itertools.count(1)
         self.limit = limit
 
-    def put(self, info, root_hwnd: int, depth: int) -> Element:
+    def put(self, info, root_hwnd: int, depth: int, rid: tuple | None = None) -> Element:
+        """rid: its runtime id, if known. Otherwise its app is asked."""
         with self._lock:
-            try:
-                rid = tuple(info.runtime_id or ())
-            except Exception:
-                rid = ()
+            if rid is None:
+                try:
+                    rid = tuple(info.runtime_id or ())
+                except Exception:
+                    rid = ()
             if rid and rid in self._by_runtime:
-                el = self._by_ref[self._by_runtime[rid]]
+                ref = self._by_runtime[rid]
+                el = self._by_ref[ref] = self._by_ref.pop(ref)  # the last to go
                 el.info = info
                 # The items of an open menu are also listed in the window it belongs to; a click goes to the menu.
                 if not w.is_owned_by(el.root_hwnd, root_hwnd):
                     el.root_hwnd = root_hwnd
                 return el
-            if len(self._by_ref) >= self.limit:
-                self._by_ref.clear()
-                self._by_runtime.clear()
+            if len(self._by_ref) >= self.limit:  # the oldest go, never one that has just been given out
+                for old in list(self._by_ref)[:max(1, self.limit // 10)]:
+                    del self._by_ref[old]
+                self._by_runtime = {k: ref for k, ref in self._by_runtime.items() if ref in self._by_ref}
             ref = f"e{next(self._ids)}"
             el = Element(ref, info, root_hwnd, depth)
             self._by_ref[ref] = el
@@ -238,11 +242,12 @@ def _all_of(root_hwnd: int, kinds: tuple[str, ...], props: tuple[str, ...]) -> l
     return _all_that(root_hwnd, functools.reduce(ask.CreateOrCondition, of), props)
 
 
-def _all_that(root_hwnd: int, condition, props: tuple[str, ...]) -> list:
+def _all_that(root_hwnd: int, condition, props: tuple[str, ...], more: tuple[int, ...] = ()) -> list:
+    """more: further properties, by their numbers."""
     ask, ids = _iuia(), _uia_ids()
     read = ask.CreateCacheRequest()
-    for prop in props:
-        read.AddProperty(getattr(ids, f"UIA_{prop}PropertyId"))
+    for prop in (*(getattr(ids, f"UIA_{prop}PropertyId") for prop in props), *more):
+        read.AddProperty(prop)
     found = UIAElementInfo(root_hwnd).element.FindAllBuildCache(
         ids.TreeScope_Descendants, condition, read)
     return [found.GetElement(i) for i in range(found.Length if found else 0)]
@@ -352,6 +357,70 @@ def places(root_hwnd: int, timeout_s: float = 3.0) -> list[Place]:
         return out
 
     return _in_time(look, timeout_s, f"what window {root_hwnd:#x} shows")
+
+
+class Reading(NamedTuple):
+    """One control of a window as it was at one moment."""
+    key: tuple[int, ...]  # the same as long as the app keeps the control
+    kind: str  # its control type, as in describe()
+    name: str
+    rect: Rect
+    state: dict  # what it holds and how it stands: "value", "on", "selected", "open", "enabled"
+    auto_id: str
+    password: bool
+    element: object
+
+
+_SWITCH = {0: "off", 1: "on", 2: "partly"}
+_OPENED = {0: False, 1: True, 2: True}  # a control that never opens says 3
+
+
+def read_all(root_hwnd: int, timeout_s: float = 3.0) -> list[Reading]:
+    """Everything a window shows now, read in one call. Its dialogs are listed under it too. What a password field
+    holds is left out. Raises if it takes too long."""
+    def look() -> list[Reading]:
+        from pywinauto.uia_defines import IUIA
+        ask, ids, kinds = _iuia(), _uia_ids(), IUIA().known_control_type_ids
+        states = {"value": ids.UIA_ValueValuePropertyId, "amount": ids.UIA_RangeValueValuePropertyId,
+                  "on": ids.UIA_ToggleToggleStatePropertyId, "selected": ids.UIA_SelectionItemIsSelectedPropertyId,
+                  "open": ids.UIA_ExpandCollapseExpandCollapseStatePropertyId}
+        has = {"value": ids.UIA_IsValuePatternAvailablePropertyId,
+               "amount": ids.UIA_IsRangeValuePatternAvailablePropertyId,
+               "on": ids.UIA_IsTogglePatternAvailablePropertyId,
+               "selected": ids.UIA_IsSelectionItemPatternAvailablePropertyId,
+               "open": ids.UIA_IsExpandCollapsePatternAvailablePropertyId}
+        out = []
+        for e in _all_that(root_hwnd, ask.CreatePropertyCondition(ids.UIA_IsOffscreenPropertyId, False),
+                           ("RuntimeId", "Name", "ControlType", "BoundingRectangle", "IsEnabled", "IsPassword",
+                            "AutomationId"),
+                           (*states.values(), *has.values())):
+            r = e.CachedBoundingRectangle
+            password = bool(e.CachedIsPassword)
+            state = {} if e.CachedIsEnabled else {"enabled": False}
+            for what, prop in states.items():
+                if not e.GetCachedPropertyValue(has[what]) or password and what == "value":
+                    continue
+                now = e.GetCachedPropertyValue(prop)
+                if what == "on":
+                    state[what] = _SWITCH.get(now, "partly")
+                elif what == "open":
+                    if now in _OPENED:
+                        state[what] = _OPENED[now]
+                elif what == "amount":  # a slider; one that also has a text says that
+                    state.setdefault("value", now)
+                else:
+                    state[what] = now
+            out.append(Reading(tuple(e.GetCachedPropertyValue(ids.UIA_RuntimeIdPropertyId) or ()),
+                               kinds.get(e.CachedControlType, ""), e.CachedName or "",
+                               Rect(r.left, r.top, r.right, r.bottom), state, e.CachedAutomationId or "", password, e))
+        return out
+
+    return _in_time(look, timeout_s, f"what window {root_hwnd:#x} shows")
+
+
+def ref_of(cache: ElementCache, reading: Reading, root_hwnd: int) -> str:
+    """A ref for a control that read_all found, the one it has already if an agent has seen it."""
+    return cache.put(UIAElementInfo(reading.element), root_hwnd, 0, reading.key).ref
 
 
 def seen_at(el: Element) -> tuple[str, Rect | None]:

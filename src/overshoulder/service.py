@@ -11,20 +11,33 @@ import json
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
-from overshoulder import catalog, hints, learn, locate, notes, share, vision
+from overshoulder import catalog, changes, hints, learn, live, locate, notes, share, vision
 from overshoulder import scope as sc
 from overshoulder.actions import Ladder
 from overshoulder.driver import capture, ocr, uia
+from overshoulder.driver import input as inp
 from overshoulder.driver import windows as w
 from overshoulder.driver.display import enable_dpi_awareness
 from overshoulder.driver.windows import Rect
 from overshoulder.gateway import marks
 from overshoulder.gateway.clients import default_home
 from overshoulder.gateway.core import Gateway, Target
-from overshoulder.gateway.errors import GatewayError, TargetStale
+from overshoulder.gateway.errors import (
+    GatewayError,
+    LeaseRevoked,
+    LookFirst,
+    NeedsRealInput,
+    NotThere,
+    PatternUnsupported,
+    SwitchedOff,
+    TargetStale,
+    Unavailable,
+    WindowOpened,
+)
 from overshoulder.gateway.limits import capture_rects, masked
 from overshoulder.gateway.onscreen import in_the_way, plain, same_window
 from overshoulder.osp import OspError, dec
@@ -59,6 +72,9 @@ SPOT_PX = 40  # a mark at a place depends on at least so many pixels around it
 PIXELS_S = 1.0  # between two looks at them
 
 
+OF_SCREEN = "of the screen"  # in the info of a picture that was to be of a window
+
+
 class Refs:
     """What the refs of one lease stand for, and the profile its hints are read from. numbers: where the next ref of
     each kind gets its number. All leases count on together, so that a ref of one never names a control of another."""
@@ -66,6 +82,8 @@ class Refs:
     def __init__(self, numbers):
         self.cache, self.found = uia.ElementCache(ids=numbers[0]), locate.FoundCache(ids=numbers[1])
         self.known: tuple | None = None  # (app id, Profile or None)
+        self.last: changes.Look | None = None  # what the agent knows its window to show
+        self.slow: dict[int, float] = {}  # windows that took too long to read, and when they may be tried again
 
 
 class Service:
@@ -181,6 +199,7 @@ class Service:
         """text=True also reads the text on the scope's pixels with OCR, as t-refs under "texts"."""
         def perform(_t, p):
             scope = self._scope(lease_id)
+            self._remember(lease_id)  # before it is read, so that a change from now on is told
             out: dict = {"scope": scope.describe(), "bounds": _rect_list(scope.bounds())}
             if scope.kind != "window":
                 out["windows"] = [{"hwnd": x.hwnd, "title": x.title, "process": x.process}
@@ -214,6 +233,8 @@ class Service:
         before is checked where it was. Such hits carry "via": "profile"."""
         def perform(_t, p):
             scope = self._scope(lease_id)
+            if self.refs(lease_id).last is None:
+                self._remember(lease_id)
             if describe is not None:
                 return self._locate(lease_id, scope, describe)
             if text is not None:
@@ -330,6 +351,7 @@ class Service:
     def screenshot(self, token: str, lease_id: str) -> dict:
         def perform(_t, p):
             scope = self._scope(lease_id)
+            self._remember(lease_id)
             return {"path": str(self._shot(scope, "shot"))}
         return self.gw.run(token, lease_id, "screenshot", perform, read_only=True)["result"]
 
@@ -577,9 +599,10 @@ class Service:
     def act(self, token: str, lease_id: str, action: str, ref: str | None = None, x: int | None = None,
             y: int | None = None, text: str | None = None, combo: str | None = None,
             value: str | None = None, expect: dict | None = None, method: str = "auto",
-            to_ref: str | None = None, to_x: int | None = None, to_y: int | None = None) -> dict:
+            to_ref: str | None = None, to_x: int | None = None, to_y: int | None = None,
+            row: live.Row | None = None) -> dict:
         """Run one action. Target is an element ref from observe/find, or an x/y point in scope. A drag
-        goes from the target to to_ref or to_x/to_y.
+        goes from the target to to_ref or to_x/to_y. row: the one that this is a step of (steps()).
 
         method: "auto" (background first, the person's input only as a last resort), "background"
         (never the person's mouse or keyboard) or "input" (real input). The result says which ran.
@@ -609,6 +632,8 @@ class Service:
         if value is not None:
             params["value"] = value
         before: dict = {}
+        told: dict = {}  # what changed, for the agent only: the log doesn't keep what a window shows
+        seen: list[changes.Look] = []  # what the agent knows its window to show once it has the answer
         # Painted apps can be caught mid-repaint, which a pixel comparison would report as a change; these
         # comparisons wait for the scope's pixels to settle (locate.scope_pixels).
         settled = bool((expect or {}).get("text_appears")) or any(
@@ -617,6 +642,13 @@ class Service:
         def perform(t: Target | None, p: dict):
             scope = self._scope(lease_id)
             before["scope"] = (self._pixels(scope, settled), scope.bounds())
+            if self.refs(lease_id).last is None:
+                self._remember(lease_id, before["scope"][0])
+            if row is not None:
+                row.after, row.changes = None, {}
+                row.before = self._look(lease_id, before["scope"][0], live.QUICK_S, self.refs(lease_id).last)
+                self._all_announced(row, row.before)
+                p["gate"] = row.sends(p["gate"])
             dialog = scope.for_window(t.hwnd if t is not None else None)
             if dialog is not scope:  # the target is in a dialog, which the window's own picture never shows
                 before["dialog"] = (dialog, self._pixels(dialog, settled), dialog.bounds())
@@ -691,10 +723,265 @@ class Service:
                 verdict["readback"] = {k: (v[:200] if isinstance(v, str) else v) for k, v in readback.items()}
             if expect:
                 verdict.update(self._check_expect(expect, ref, lease_id, verdict, shots))
+            was = self.refs(lease_id).last if row is None else row.before
+            if was is not None and self._live():
+                try:
+                    now = self._look(lease_id, after, live.QUICK_S, was)
+                    if row is None:
+                        told.update(self._compared(lease_id, was, now, most=live.ACT_MOST))
+                        seen.append(now)
+                    else:
+                        row.after, row.changes = now, changes.compare(was, now)
+                except Exception as e:  # the action has been done all the same
+                    self.gw.log.note("changes_unread", error=type(e).__name__)
             return verdict
 
-        return self.gw.run(token, lease_id, action, perform, target=target, params=params, verify=verify,
-                           to_target=to_target)
+        out = self.gw.run(token, lease_id, action, perform, target=target, params=params, verify=verify,
+                          to_target=to_target)
+        if seen:
+            self.refs(lease_id).last = seen[0]
+        return {**out, "changes": told} if told else out
+
+    # -- following a window --------------------------------------------------------------------
+
+    def _live(self) -> bool:
+        return getattr(self.gw.settings_source(), "live", True)
+
+    def _need_live(self) -> None:
+        if not self._live():
+            raise SwitchedOff("the person has switched off following a window live on the settings page; use act and "
+                              "observe")
+
+    def _look(self, lease_id: str, picture=None, within_s: float = live.READ_S,
+              was: changes.Look | None = None) -> changes.Look:
+        """What the scope shows now. picture: one just taken of it, or False if none is needed. within_s: what all
+        windows together may take to be read. was: a look before, from which comes what can't be seen now."""
+        scope, refs, end = self._scope(lease_id), self.refs(lease_id), time.monotonic() + within_s
+        if scope is None:
+            raise LeaseRevoked("the lease has ended")
+
+        def read(hwnd: int) -> list[uia.Reading]:
+            now = time.monotonic()
+            if now >= end or now < refs.slow.get(hwnd, 0.0) or self.gw.checks.unreadable(hwnd) \
+                    or not self.gw.checks.answers(hwnd):
+                raise RuntimeError("not now")
+            try:
+                got = uia.read_all(hwnd, end - now)
+            except Exception:
+                refs.slow[hwnd] = time.monotonic() + live.SLOW_S
+                raise
+            refs.slow.pop(hwnd, None)
+            return got
+
+        if picture is None:
+            picture = self._snap(scope)
+        if picture and picture.info.get(OF_SCREEN):
+            picture = None
+        return changes.look(_roots(scope), read, w.title, picture or None, scope.bounds(), was)
+
+    def _remember(self, lease_id: str, picture=None) -> None:
+        """What the agent is about to see is what later changes are told from."""
+        if self._live():
+            try:
+                self.refs(lease_id).last = self._look(lease_id, picture, live.QUICK_S)
+            except (GatewayError, sc.ScopeError, OSError):  # it is closing; what it is needed for says so
+                pass
+
+    def _compared(self, lease_id: str, was: changes.Look, now: changes.Look, **how) -> dict:
+        """What changed, for the agent."""
+        out = changes.compare(was, now, lambda c, hwnd: uia.ref_of(self.refs(lease_id).cache, c, hwnd), **how)
+        if out and now.unread:
+            out["not_read"] = [now.windows[h] for h in now.windows if h in now.unread]
+        return out
+
+    def _wait(self, p: dict, seconds: float) -> None:
+        """Between two looks: others have the turn, and the person may stop this."""
+        p["rest"](seconds)
+        self._need_live()
+
+    def watch(self, token: str, lease_id: str, timeout_s: float = 20.0, picture: bool = False,
+              pixels: bool = True) -> dict:
+        """Wait until the scope shows something else than the agent last saw, and tell what. pixels: whether a change
+        counts that only the picture shows. picture: add a picture of the parts that changed."""
+        self._need_live()
+        return self._follow(token, lease_id, None, min(max(float(timeout_s), 0.0), live.WATCH_S), picture, pixels)
+
+    def _follow(self, token: str, lease_id: str, since: changes.Look | None, timeout_s: float, picture: bool = False,
+                pixels: bool = True) -> dict:
+        refs, seen = self.refs(lease_id), []
+
+        def perform(_t, p):
+            was = since or refs.last
+            if was is None:
+                raise LookFirst("you have not looked at this window yet. observe() it, then watch() tells what changes")
+
+            def look(before: changes.Look) -> changes.Look:
+                return self._look(lease_id, None if pixels or picture else False, was=before)
+
+            begun = time.monotonic()
+            now, calm = look(was), True
+            while True:
+                if changes.compare(was, now, areas=pixels):
+                    now, calm = self._settled(look, now, p, pixels)
+                    if changes.compare(was, now, areas=pixels):  # it may be as before, after a flash
+                        break
+                if time.monotonic() - begun >= timeout_s or p["next"]():
+                    break
+                self._wait(p, live.EVERY_S)
+                now = look(now)
+            told = self._compared(lease_id, was, now, areas=pixels)
+            out = {"changed": bool(told), "after_s": round(time.monotonic() - begun, 1), "changes": told}
+            if not calm:
+                out["still_changing"] = True
+            if picture and told and (shot := self._picture_of(was, now)):
+                out["picture"] = shot
+            seen.append(now)
+            return out
+
+        out = self.gw.run(token, lease_id, "watch", perform, read_only=True, params={"timeout_s": timeout_s})["result"]
+        refs.last = seen[0]  # not before the agent has the answer
+        return out
+
+    def _settled(self, look, now: changes.Look, p: dict, pixels: bool) -> tuple[changes.Look, bool]:
+        """The scope once it has stopped changing, or as it is after a while, and whether it has stopped."""
+        end = time.monotonic() + live.SETTLE_S
+        while time.monotonic() < end and not p["next"]():
+            self._wait(p, live.CALM_S)
+            was, now = now, look(now)
+            if not changes.compare(was, now, areas=pixels):
+                return now, True
+        return now, False
+
+    def _picture_of(self, was: changes.Look, now: changes.Look) -> dict | None:
+        """The parts of the scope's picture that changed, in one."""
+        areas = changes.changed_areas(was, now)
+        if not areas or now.picture is None:
+            return None
+        r = Rect(min(a.left for a in areas) - 24, min(a.top for a in areas) - 24, max(a.right for a in areas) + 24,
+                 max(a.bottom for a in areas) + 24).intersect(now.at)
+        x, y = now.at.left, now.at.top
+        path = self._shot_path("watch")
+        capture.save(now.picture.crop((r.left - x, r.top - y, r.right - x, r.bottom - y)), path)
+        return {"path": str(path), "rect": _rect_list(r)}
+
+    def steps(self, token: str, lease_id: str, steps: list[dict]) -> dict:
+        """Run several actions one after the other, each through act() with all its checks. The first that is refused,
+        fails or has an effect that its step doesn't announce (live.surprise) is the last."""
+        self._need_live()
+        steps = live.checked(steps, ACTIONS, METHODS)
+        done, clock, stopped = [], live.Clock(), None
+        with self.gw.one_step(lease_id):
+            refs = self.refs(lease_id)
+            if refs.last is None:
+                self.gw.run(token, lease_id, "seek", lambda _t, p: self._remember(lease_id), read_only=True)
+            start = refs.last
+            row = live.Row(start and start.windows)
+            for n, step in enumerate(steps, 1):
+                following, row.sent = steps[n] if n < len(steps) else None, False
+                try:
+                    self._need_live()
+                    call = {k: v for k, v in step.items() if k not in ("find", "opens", "wait_s")}
+                    if "find" in step:
+                        call["ref"] = self._seek(token, lease_id, step, clock, row)
+                    out = self.act(token, lease_id, **call, row=row)["verify"]
+                    said = {"step": n, "action": step["action"], "method": out.get("method"),
+                            "changed": bool(out.get("changed") or row.changes)}
+                    done.append(said)
+                    if "opens" in step and not out.get("window_closed"):
+                        self._until_open(token, lease_id, step, clock, row)
+                        said["changed"] = True
+                    elif following and live.surprise(step, [], out, row.changes) == live.NOTHING:
+                        self._late(token, lease_id, following, clock, row)  # a page may take a while to answer
+                        said["changed"] = bool(row.changes)
+                    if following and (why := live.surprise(step, row.opened(row.after), out, row.changes)):
+                        stopped = {"step": n + 1, "why": why}
+                        break
+                    row.go_on()
+                except WindowOpened as e:
+                    stopped = {"step": n, "why": live.opened_too(e.titles)}
+                    break
+                except Exception as e:
+                    if (error := refusal(e)) is None:
+                        raise
+                    stopped = {"step": n, "why": error["message"], "error": error}
+                    if row.sent and not isinstance(e, NeedsRealInput | PatternUnsupported | Unavailable):
+                        stopped["sent"] = True  # so it must not be sent again before a look
+                    break
+                with self.gw.turn.given():
+                    time.sleep(0.02)
+            out = {"ok": stopped is None, "done": len(done), "of": len(steps), "steps": done}
+            if stopped:
+                out["stopped"] = stopped
+            if start is not None:
+                try:
+                    self._need_live()
+                    out["changes"] = self._follow(token, lease_id, start, 0.0)["changes"]
+                except Exception as e:  # the window has closed, or is the person's now
+                    if (error := refusal(e)) is None:
+                        raise
+                    out["changes_unread"] = error
+            return out
+
+    @staticmethod
+    def _all_announced(row: live.Row, now: changes.Look) -> None:
+        if titles := row.opened(now):
+            raise WindowOpened(titles)
+
+    def _seek(self, token: str, lease_id: str, step: dict, clock: live.Clock, row: live.Row) -> str:
+        """A ref for the control that a step of a run is for, once it is there. No look of the agent's: it has not seen
+        what else is there."""
+        find, begun = step["find"], time.monotonic()
+        end = clock.until(step.get("wait_s", live.WAIT_S))
+
+        def perform(_t, p):
+            while True:
+                now = self._look(lease_id, False)
+                self._all_announced(row, now)
+                hit = live.the_one([(h, c) for h, of in now.controls.items() for c in of], find)
+                if not isinstance(hit, str):
+                    return uia.ref_of(self.refs(lease_id).cache, hit[1], hit[0])
+                if time.monotonic() >= end:
+                    raise NotThere(f"no control for {json.dumps(find, ensure_ascii=False)}: {hit}")
+                self._wait(p, live.EVERY_S)
+
+        try:
+            return self.gw.run(token, lease_id, "seek", perform, read_only=True, params={"find": find})["result"]
+        finally:
+            clock.waited(begun)
+
+    def _until(self, token: str, lease_id: str, wait_s: float, clock: live.Clock, row: live.Row,
+               came: Callable[[changes.Look], bool], late: str = "", params: dict | None = None) -> None:
+        """Look on until what the last step brings has come, which is part of what it changed then. late: why it fails
+        if it doesn't come, or empty if it needn't."""
+        begun, end = time.monotonic(), clock.until(wait_s)
+
+        def perform(_t, p):
+            now = row.after or row.before
+            while not came(now):
+                if time.monotonic() >= end:
+                    if late:
+                        raise NotThere(late)
+                    return
+                self._wait(p, live.EVERY_S)
+                now = self._look(lease_id, was=now)
+            row.after, row.changes = now, changes.compare(row.before, now)
+
+        try:
+            self.gw.run(token, lease_id, "seek", perform, read_only=True, params=params)
+        finally:
+            clock.waited(begun)
+
+    def _late(self, token: str, lease_id: str, following: dict, clock: live.Clock, row: live.Row) -> None:
+        """What a step changes after all, within the time that the one after it may wait."""
+        self._until(token, lease_id, following.get("wait_s", live.WAIT_S), clock, row,
+                    lambda now: bool(changes.compare(row.before, now)))
+
+    def _until_open(self, token: str, lease_id: str, step: dict, clock: live.Clock, row: live.Row) -> None:
+        """Wait for the window that a step says it opens."""
+        wanted = step["opens"]
+        self._until(token, lease_id, step.get("wait_s", live.WAIT_S), clock, row,
+                    lambda now: any(wanted.lower() in t.lower() for t in row.opened(now)),
+                    f"this step was sent, but no window with {wanted!r} in its title opened", {"opens": wanted})
 
     # -- helpers -------------------------------------------------------------------------------
 
@@ -891,8 +1178,9 @@ class Service:
 
     @staticmethod
     def _snap(scope):
-        """Pixels of the scope: the window's own (works when covered) or the screen rect. None when
-        there is nothing to capture, such as a window closing as it is read."""
+        """Pixels of the scope, for comparing: the window's own (works when covered) or the screen rect. None when
+        there is nothing to capture, such as a window closing as it is read. A picture of the screen in place of the
+        window's own shows whatever covers it, and is marked: _look, whose pictures an agent may get, leaves it out."""
         bounds = scope.bounds()
         if bounds.empty:
             return None
@@ -903,7 +1191,10 @@ class Service:
                 if img is not None:
                     return img
                 capture_rects(scope)  # refuses if it is just closing
-            return masked(scope, bounds, capture.grab)
+            img = masked(scope, bounds, capture.grab)
+            if img is not None and binding is not None:
+                img.info[OF_SCREEN] = True
+            return img
         except GatewayError:  # password fields can't be checked: no picture, so the comparison is skipped
             return None
 
@@ -970,9 +1261,20 @@ class Service:
                      else lambda b: capture.window_image(binding.hwnd, b))
         if img is None:
             raise GatewayError("could not capture the window's own pixels; try again")
+        return capture.save(img, self._shot_path(kind))
+
+    def _shot_path(self, kind: str) -> Path:
         ms = int(time.time() * 1000) % 1000
-        path = self.shots_dir / f"{time.strftime('%Y%m%d-%H%M%S')}-{ms:03d}-{kind}.png"
-        return capture.save(img, path)
+        return self.shots_dir / f"{time.strftime('%Y%m%d-%H%M%S')}-{ms:03d}-{kind}.png"
+
+
+def refusal(e: Exception) -> dict | None:
+    """What an agent is told of an exception that is an answer to it, or None if it is a fault of ours."""
+    if isinstance(e, GatewayError):
+        return {**e.to_dict(), "message": str(e)}
+    if isinstance(e, sc.ScopeError | inp.FocusLost | inp.KeysHeld | inp.InputError):
+        return {"code": getattr(e, "code", "error"), "message": str(e)}
+    return {"code": "bad_request", "message": str(e)} if isinstance(e, ValueError) else None
 
 
 def _roots(scope) -> list[int]:
