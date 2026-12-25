@@ -1,9 +1,10 @@
 """Acting on a window without the person's mouse, keyboard or foreground (see docs/SPIKE-phase2.md).
 
 Everything here talks to the target window's own thread: posted mouse and character messages,
-edit-control messages, and hotkeys whose modifiers are set in the target thread's key state. Nothing
-goes through SendInput, so the real cursor never moves and the person's foreground window keeps
-keyboard focus. `ForegroundGuard` puts the foreground back if an app grabs it anyway.
+edit-control messages, and hotkeys whose modifiers are set in the target thread's key state. None of
+that goes through SendInput, so the real cursor never moves and the person's foreground window keeps
+keyboard focus. If an app grabs the foreground anyway, `ForegroundGuard` puts the person's window back;
+for that it presses a key that no keyboard has.
 
 A message that went out cannot be taken back, so a failure here says which of two things happened:
 BackgroundUnsupported when nothing reached the window, and another method may be tried, or NoAnswer when
@@ -16,12 +17,17 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
+import logging
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from overshoulder.driver import input as inp
 from overshoulder.driver import windows as w
-from overshoulder.driver.input import last_input_tick
+from overshoulder.driver.person import PersonWatch, wait_answering
+
+log = logging.getLogger(__name__)
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
@@ -41,6 +47,13 @@ GA_ROOT = 2
 GWL_STYLE = -16
 ES_PASSWORD = 0x0020
 VK_SHIFT, VK_CONTROL, VK_MENU = 0x10, 0x11, 0x12
+VK_UNASSIGNED, HOTKEY_ID, WM_HOTKEY, PM_REMOVE = 0xE8, 0x4F40, 0x0312, 1
+FRONT_S = 0.1  # how long it is tried again to put a window in front
+GUARD_S = 2.0  # how long after an action its app may still come in front because of it
+GUARD_TRIES = 10  # an app that comes in front again more often than this is left there
+SHELL = frozenset({"explorer.exe", "startmenuexperiencehost.exe", "searchhost.exe", "searchapp.exe",
+                   "shellexperiencehost.exe"})
+FOLDER_WINDOWS = frozenset({"CabinetWClass", "ExploreWClass"})
 
 user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
 user32.PostMessageW.restype = wt.BOOL
@@ -392,16 +405,70 @@ class _MSG(ctypes.Structure):
 
 
 def _ensure_queue() -> None:
-    # AttachThreadInput fails for a thread that has no message queue yet; peeking creates one.
+    """A thread gets its message queue, which hotkeys and AttachThreadInput need, when it first looks."""
     user32.PeekMessageW(ctypes.byref(_MSG()), None, 0, 0, 0)
 
 
-def set_foreground(hwnd: int) -> bool:
-    """Give `hwnd` the foreground without synthetic input (shares input state with the current owner)."""
-    fg = user32.GetForegroundWindow()
-    if fg == hwnd:
-        return True
+_front_lock = threading.Lock()
+
+
+def _take_turn() -> bool:
+    """Windows lets the process that got the last input say which window is in front. So press a key that no
+    keyboard has, registered as our own hotkey. Joining the input of the window in front would do as well, but
+    then the person's keys wait, and get lost, for as long as that app is busy."""
     _ensure_queue()
+    ids = [HOTKEY_ID + mods for mods in range(16)  # whatever the person holds down meanwhile
+           if user32.RegisterHotKey(None, HOTKEY_ID + mods, mods, VK_UNASSIGNED)]
+    try:
+        inp.send([inp._key(VK_UNASSIGNED), inp._key(VK_UNASSIGNED, flags=inp.KEYEVENTF_KEYUP)])
+        end = time.monotonic() + 0.1
+        while time.monotonic() < end:
+            if user32.PeekMessageW(ctypes.byref(_MSG()), None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE):
+                return True
+            time.sleep(0.001)
+        return False
+    except inp.InputError:
+        return False
+    finally:
+        for i in ids:
+            user32.UnregisterHotKey(None, i)
+
+
+def comes_front(hwnd: int, timeout_s: float) -> bool:
+    end = time.monotonic() + timeout_s
+    while user32.GetForegroundWindow() != hwnd:  # no window at all until its app has noticed
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.001)
+    return True
+
+
+def set_foreground(hwnd: int) -> bool:
+    """Put a window in front, whatever the app that is there now is doing. One that is still on its way there can
+    undo it and leave no window in front at all, so one try is not enough."""
+    end = time.monotonic() + FRONT_S
+    if user32.GetForegroundWindow() == hwnd:
+        return True
+    if not wait_answering(lambda: _front_lock.acquire(blocking=False)):
+        return user32.GetForegroundWindow() == hwnd
+    try:
+        while user32.GetForegroundWindow() != hwnd:
+            if _take_turn():
+                user32.SetForegroundWindow(hwnd)
+                if comes_front(hwnd, 0.02):
+                    return True
+                if not answers(hwnd, timeout_s=0.02):
+                    return False  # its app is busy: the keyboard is its own already, and it shows that later
+            if time.monotonic() >= end:
+                fg = user32.GetForegroundWindow()
+                return bool(fg) and _ask(fg, WM_NULL, timeout_s=0.05) == 0 and _join_and_set(hwnd, fg)
+        return True
+    finally:
+        _front_lock.release()
+
+
+def _join_and_set(hwnd: int, fg: int) -> bool:
+    """The way without a hotkey: share the input state of the window in front, which must be answering."""
     fg_tid = thread_of(fg) if fg else 0
     # Attach the thread that owns hwnd first. Attaching an unrelated thread (ours) instead leaves the
     # previous owner unable to take posted keyboard input afterwards (measured on VS Code).
@@ -418,37 +485,141 @@ def set_foreground(hwnd: int) -> bool:
     return False
 
 
+def is_shell(hwnd: int) -> bool:
+    """A window the person changes windows with: the taskbar, Start, Alt+Tab, a notification. The folder
+    windows of the same program are not."""
+    return w.program_of(w.pid_of(hwnd)).lower() in SHELL and w.class_name(hwnd) not in FOLDER_WINDOWS
+
+
+def in_use(hwnd: int) -> bool:
+    """The window is still there to go back to: not closed, hidden, minimized or left on another desktop."""
+    return bool(hwnd) and w.is_shown(hwnd) and not user32.IsIconic(hwnd) and not w.is_cloaked(hwnd)
+
+
 @dataclass
 class GuardResult:
-    stolen: bool = False
-    restored: bool = False
-    person_active: bool = False
+    stolen: bool = False  # the app came in front by itself
+    restored: bool = False  # and the person's window is back there
 
 
 class ForegroundGuard:
-    """Remember the foreground; if an action hands it to the target, give it back.
+    """Keeps the person's window in front while an action works on another one.
 
-    It does not restore when the person used the mouse or keyboard during the action: then the
-    change may be theirs.
+    An app may come in front for what it was sent, also a moment after the action has returned, so the guard
+    goes on for GUARD_S after it. The person's window is put back at once if they are using the PC, and before
+    the next key they press is delivered. If they are not, that waits until the action is done: an app that is
+    taken from the front halfway may drop a click or a drag. When they went there themselves, it stays.
     """
 
-    def __init__(self, scope_owns: Callable[[int], bool]):
-        self.scope_owns = scope_owns
+    _last: ForegroundGuard | None = None
+
+    def __init__(self, hwnd: int, scope):
+        """hwnd: the window the action works on, 0 if unknown."""
+        self.hwnd, self.scope = hwnd, scope
         self.result = GuardResult()
+        self.theirs = 0  # the window the person works in
+        self._until = float("inf")
+        self._done = False  # the action, not the guard
+        self._lock = threading.Lock()
+        self._giving = 0  # the thread that is putting their window back
+        self._came = 0  # the app's window that was there instead
+        self._tries = 0
 
     def __enter__(self) -> ForegroundGuard:
-        self.fg = user32.GetForegroundWindow() or 0
-        self.tick = last_input_tick()
+        ForegroundGuard.end()
+        self.theirs = user32.GetForegroundWindow() or 0
+        self._tick = inp.last_input_tick()
+        self._watch = PersonWatch(on_press=self.look, mouse=False)
+        self._watch.__enter__()
+        self._thread = threading.Thread(target=self._run, name="foreground-guard", daemon=True)
+        ForegroundGuard._last = self
+        self._thread.start()
         return self
 
     def __exit__(self, *exc) -> None:
-        now = user32.GetForegroundWindow() or 0
-        if now == self.fg or not now or not self.scope_owns(root_of(now) or now):
+        self.look()
+        self._done, self._until = True, time.monotonic() + GUARD_S
+
+    @classmethod
+    def end(cls) -> None:
+        """Stop looking after the last action: another one begins, or wants its window in front."""
+        guard, cls._last = cls._last, None
+        if guard is not None:
+            guard.look(last=True)  # its thread ends by itself: a hook that waited for it here could hold it up
+
+    def _run(self) -> None:
+        try:
+            while time.monotonic() < self._until:
+                self._watch.look_for_press()
+                if self._done or inp.person_idle_s() < GUARD_S:
+                    self.look()
+                time.sleep(0.005)
+        finally:
+            self._watch.__exit__(None, None, None)
+
+    def look(self, last: bool = False) -> None:
+        """Put the person's window back if the app has come in front of it by itself. last: and never again."""
+        if self._giving == threading.get_ident():
             return
-        self.result.stolen = True
-        if last_input_tick() != self.tick:
-            self.result.person_active = True
+        mine = wait_answering(lambda: self._lock.acquire(blocking=False))
+        try:
+            if mine and time.monotonic() < self._until:
+                now = user32.GetForegroundWindow() or 0
+                if now == self.theirs:
+                    self.result.restored = 0 < self._tries <= GUARD_TRIES
+                elif now or self._came and answers(self.theirs, timeout_s=0.02):
+                    self._changed(now)
+        except Exception:  # the action it guards has its own result
+            log.exception("the guard of the person's window failed")
+        finally:
+            if last:
+                self._until = 0.0
+            if mine:
+                self._giving = 0
+                self._lock.release()
+
+    def _changed(self, now: int) -> None:
+        """now: the window in front, or 0 if the last try ended half way and left none there."""
+        came = now or self._came
+        self._watch.look_for_press()
+        if (not self._is_target(came) or self._is_target(self.theirs) or not in_use(self.theirs)
+                or self._went_to(came)):
+            self._moved_to(now)
             return
-        if self.fg and w.is_window(self.fg):
-            time.sleep(0.05)
-            self.result.restored = set_foreground(self.fg)
+        self.result.stolen, self._came = True, came
+        self._tries += bool(now)
+        if self._tries > GUARD_TRIES:  # it keeps coming: leave it, and say so
+            self.result.restored = False
+            self._moved_to(now)
+            return
+        self._giving = threading.get_ident()
+        self.result.restored = set_foreground(self.theirs)
+
+    def _in_scope(self, hwnd: int) -> bool:
+        """The agent's own window or a dialog of it. In a screen scope that is only the window acted on."""
+        return hwnd == self.hwnd or (getattr(self.scope, "binding", None) is not None
+                                     and self.scope.owns_window(root_of(hwnd) or hwnd))
+
+    def _is_target(self, hwnd: int) -> bool:
+        """The scope's own windows, and others of the same app unless the person works in that app too: then
+        nothing tells whose a new one is."""
+        app = w.app_pid(self.hwnd)
+        return self._in_scope(hwnd) or bool(app) and w.app_pid(hwnd) == app != w.app_pid(self.theirs)
+
+    def _went_to(self, now: int) -> bool:
+        """The person brought this window in front: with a key, by a press on the app, or by one on something
+        that opens windows, such as the taskbar or a folder. A press in the window they work in is not that,
+        unless what came is no window the agent had: a link or a button there may have opened it."""
+        watch, since = self._watch, time.monotonic() - GUARD_S
+        if not watch.ok:  # nothing tells what they pressed, so anything they did counts
+            return inp.last_input_tick() != self._tick
+        if watch.switched_at > since or is_shell(self.theirs):
+            return True
+        press = watch.pressed
+        return press is not None and (self._is_target(press.hwnd) or press.at > since and (
+            press.pid != w.pid_of(self.theirs) or press.program.lower() in SHELL or not self._in_scope(now)))
+
+    def _moved_to(self, hwnd: int) -> None:
+        self.theirs, self._came = hwnd, 0
+        if not is_shell(hwnd):  # they are there, and not on the way
+            self._watch.pressed, self._watch.switched_at = None, 0.0

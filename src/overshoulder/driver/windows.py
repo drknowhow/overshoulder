@@ -78,6 +78,11 @@ def is_window(hwnd: int) -> bool:
     return bool(user32.IsWindow(hwnd))
 
 
+def app_pid(hwnd: int) -> int:
+    """The process of the app a window shows: for a Store app not the one that frames all of them."""
+    return hosted_app_pid(hwnd) or pid_of(hwnd)
+
+
 def is_shown(hwnd: int) -> bool:
     """The window exists and is shown (it may still be covered, minimized or off screen)."""
     return bool(user32.IsWindow(hwnd) and user32.IsWindowVisible(hwnd))
@@ -164,6 +169,12 @@ def process_identity(pid: int) -> tuple[int, str] | None:
         kernel32.CloseHandle(h)
 
 
+def program_of(pid: int) -> str:
+    """The image file name of a process, such as "notepad.exe", or "" if it is gone or can't be read."""
+    ident = process_identity(pid) if pid else None
+    return ident[1].rsplit("\\", 1)[-1] if ident else ""
+
+
 def _enum_children(hwnd: int) -> list[int]:
     out: list[int] = []
 
@@ -206,10 +217,8 @@ def top_windows() -> list[WindowInfo]:
         if user32.IsWindowVisible(h) and not is_cloaked(h) and not user32.GetWindow(h, GW_OWNER):
             t = title(h)
             if t:
-                pid = hosted_app_pid(h) or pid_of(h)
-                ident = process_identity(pid)
-                exe = ident[1].rsplit("\\", 1)[-1] if ident and ident[1] else ""
-                out.append(WindowInfo(h, t, class_name(h), pid, exe, frame_bounds(h)))
+                pid = app_pid(h)
+                out.append(WindowInfo(h, t, class_name(h), pid, program_of(pid), frame_bounds(h)))
         return True
 
     user32.EnumWindows(_cb, 0)

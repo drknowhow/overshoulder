@@ -88,9 +88,15 @@ class Outcome:
     method: str = ""
     background: bool = True
     attempts: list[dict] = field(default_factory=list)
-    focus: dict = field(default_factory=dict)
+    guards: list = field(default_factory=list)  # one bg.ForegroundGuard for each thing sent
     note: str = ""
     extra: dict = field(default_factory=dict)
+
+    @property
+    def focus(self) -> dict:
+        """Whether the app came in front of the person's window, and whether that one is back."""
+        stolen = [g.result for g in self.guards if g.result.stolen]
+        return {"stolen": True, "restored": stolen[-1].restored} if stolen else {}
 
     def to_dict(self) -> dict:
         d = {"method": self.method, "background": self.background, "attempts": self.attempts}
@@ -114,17 +120,15 @@ class Ladder:
 
     # -- shared pieces ---------------------------------------------------------------------------
 
-    def _guarded(self, fn):
+    def _guarded(self, hwnd: int, fn):
         # Whether an app may take the foreground depends on Windows' state at that moment (which
         # process is in front, which one got the last input), so the same UIA call can bring an app
         # forward in one run and not the next. Nothing is refused for it: the guard puts the person's
         # window back and the outcome reports what happened.
-        with bg.ForegroundGuard(self._owns) as guard:
-            result = fn()
-        if guard.result.stolen:
-            self.out.focus = {"stolen": True, "restored": guard.result.restored,
-                              "person_active": guard.result.person_active}
-        return result
+        guard = bg.ForegroundGuard(hwnd, self.scope)
+        self.out.guards.append(guard)
+        with guard:
+            return fn()
 
     def _send(self, name: str, hwnd: int, fn):
         """Run one background method on a window, once, after the gateway's checks. _NotSent means that it
@@ -133,7 +137,7 @@ class Ladder:
             raise AppBusy(bg.ANSWER_S)
         self._gate()
         try:
-            result = self._guarded(fn)
+            result = self._guarded(hwnd, fn)
         except (GatewayError, ValueError):  # stopped on the way, or a value the control can't take
             raise
         except bg.NoAnswer as e:
@@ -367,7 +371,7 @@ class Ladder:
                 # The field must hold focus inside its window, or the keys would land in another field.
                 self._gate()
                 try:
-                    self._guarded(lambda: uia.focus(el))
+                    self._guarded(self._window(el), lambda: uia.focus(el))
                     time.sleep(0.15)
                 except Exception as e:  # not focusable through UIA; keys go to the window's own focus
                     self._attempt("uia_focus", False, type(e).__name__)

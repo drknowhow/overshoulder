@@ -222,7 +222,9 @@ refusal is logged.
   in a single-line field all need a one-time Yes from the person at the desk. So does an *OK* or *Yes*
   in a dialog whose text says one of those words ("Delete 3 files?"), and the first action in an Open
   or Save dialog that opens inside a window scope; context menus in such a dialog are refused. No
-  answer within 60 seconds is No. The same question can also go to your phone; see
+  answer within 60 seconds is No. The box never takes your keyboard, so what you type goes on into your
+  own window and can't answer it: only a mouse click can. A click that a program made, such as a
+  remote-control app, counts too, and the log says so. The same question can also go to your phone; see
   [Approvals on your phone](#approvals-on-your-phone).
 - **Narrowing.** A session can do less than its scope allows. `read_only` refuses every action but
   observing, screenshots and recording; `no_typing` refuses typing, `set_value` and hotkeys;
@@ -370,11 +372,18 @@ to a real mouse or keyboard, and `overshoulder settings` sets whether an agent m
 - **Never.** Those actions are refused with `needs_real_input`, and the agent has to ask you.
 - **Only while I'm idle** (the default). An agent may borrow them once you've left them alone for a
   few seconds (5 unless you change it). It brings its window forward, acts, then puts your cursor and
-  your window back. A menu or dialog it opened stays in front for its next step, for up to 30 seconds.
-  If you move while it works, it stops and leaves things as they are.
+  your window back. A menu or dialog it opened stays in front for its next step, for up to 30 seconds
+  or until you use the PC. If you use the mouse or keyboard while it works, it stops and puts your window
+  back in front, and a key you pressed arrives there. If you clicked on another window or switched to one
+  yourself, that one stays.
 - **Full control.** An agent may use them whenever it needs to.
 
 In every mode, touching the mouse or keyboard stops an agent that is using them.
+
+Some apps come in front by themselves when an agent works in them. During an action and for two seconds after
+it, Overshoulder then puts your window back, before the next key you press arrives anywhere. It leaves the app
+in front if you went there yourself: with a click on it, the taskbar, Alt+Tab or the Windows key. Only a key
+that you press in the very moment the app comes in front can still end up there.
 
 What works in the background depends on the app. Overshoulder tries, in order: a Win32 control's own
 message (`BM_CLICK`, `WM_SETTEXT`, `EM_REPLACESEL`), UI Automation, then messages posted to the window
@@ -618,6 +627,9 @@ pip install -e ".[dev]"
 pytest -q                                   # unit tests, CI runs these
 $env:OVERSHOULDER_DESKTOP_TESTS = "1"; pytest -q   # plus live tests that open real apps
 ```
+
+The live tests take the mouse and keyboard. CI runs those of `tests/test_desktop_focus.py` too, on its own
+desktop.
 
 Design notes: [docs/PLAN.md](https://github.com/drknowhow/overshoulder/blob/main/docs/PLAN.md), [docs/SPIKE-phase0.md](https://github.com/drknowhow/overshoulder/blob/main/docs/SPIKE-phase0.md),
 [docs/SPIKE-phase2.md](https://github.com/drknowhow/overshoulder/blob/main/docs/SPIKE-phase2.md).

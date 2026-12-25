@@ -32,6 +32,7 @@ MOUSEEVENTF_ABSOLUTE = 0x8000
 SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN = 76, 77, 78, 79
 
 VK_RETURN = 0x0D
+OURS = 0x4F564552  # what we write on every event we inject, so that input hooks can tell it from everyone else's
 
 
 class KEYBDINPUT(ctypes.Structure):
@@ -180,6 +181,8 @@ def send(events: Iterable[INPUT]) -> int:
         return 0
     _note_person_input()
     arr = (INPUT * len(events))(*events)
+    for e in arr:
+        (e.ki if e.type == INPUT_KEYBOARD else e.mi).dwExtraInfo = OURS
     sent = ctypes.windll.user32.SendInput(len(events), arr, ctypes.sizeof(INPUT))
     _mark_injected()
     if sent != len(events):

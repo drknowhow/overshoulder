@@ -77,7 +77,7 @@ def env(monkeypatch):
     monkeypatch.setattr(A, "LANDED_WAIT_S", 0.0)
 
     class NoGuard:
-        def __init__(self, owns):
+        def __init__(self, hwnd, scope):
             self.result = bg.GuardResult()
 
         def __enter__(self):
@@ -411,7 +411,7 @@ def test_landed_detection():
 
 def _stealing_guard(monkeypatch):
     class StealingGuard:
-        def __init__(self, owns):
+        def __init__(self, hwnd, scope):
             self.result = bg.GuardResult(stolen=True, restored=True)
 
         def __enter__(self):
@@ -429,7 +429,7 @@ def test_a_focus_steal_is_restored_and_reported_but_not_refused(env, monkeypatch
     monkeypatch.setattr(A.uia, "invoke", calls.hook("uia_invoke"))
     for _ in range(2):
         out = A.Ladder(FakeScope(), p, "background").pattern("uia_invoke", lambda: A.uia.invoke(None))
-        assert out.focus == {"stolen": True, "restored": True, "person_active": False}
+        assert out.to_dict()["focus"] == {"stolen": True, "restored": True}
     assert calls.count("uia_invoke") == 2
 
 

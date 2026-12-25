@@ -16,7 +16,8 @@ user32.GetForegroundWindow.restype = wt.HWND
 
 
 class InjectedCounter:
-    """Counts injected vs physical mouse/keyboard events with low-level hooks on their own thread."""
+    """Counts injected vs physical mouse/keyboard events with low-level hooks on their own thread. The key that
+    no keyboard has, with which a window is brought back in front, reaches no app and counts as neither."""
 
     def __init__(self):
         self.injected = 0
@@ -26,13 +27,17 @@ class InjectedCounter:
         ready.wait(5)
 
     def _run(self, ready):
-        from overshoulder.watchdog import HOOKPROC, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT
+        from overshoulder.driver.background import VK_UNASSIGNED
+        from overshoulder.driver.person import HOOKPROC, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT
 
         def make(struct, flag):
             @HOOKPROC
             def proc(n, wp, lp):
                 if n == 0:
-                    if ctypes.cast(lp, ctypes.POINTER(struct)).contents.flags & flag:
+                    event = ctypes.cast(lp, ctypes.POINTER(struct)).contents
+                    if getattr(event, "vkCode", 0) == VK_UNASSIGNED:
+                        pass
+                    elif event.flags & flag:
                         self.injected += 1
                     else:
                         self.physical += 1
@@ -168,9 +173,10 @@ def simulate_person(seconds: float):
 
 
 class Win32App:
-    """One of the off-screen test apps in win32app.py, its window handles and what it said happened to it."""
+    """One of the test apps in win32app.py, its window handles and what it said happened to it."""
 
     def __init__(self, *args):
+        self.on_desk = args[0] in ("letter", "jumper")
         self.proc = subprocess.Popen([sys.executable, str(Path(__file__).with_name("win32app.py")), *map(str, args)],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                                      creationflags=subprocess.CREATE_NO_WINDOW)
@@ -193,11 +199,20 @@ class Win32App:
         time.sleep(0.1)  # a second press would follow at once
         return self.pressed
 
+    def order(self, line: str) -> None:
+        self.proc.stdin.write(line + "\n")
+        self.proc.stdin.flush()
+
     def busy(self, seconds: float) -> None:
         """Keep the app's window thread busy, as a long calculation would."""
-        self.proc.stdin.write(f"busy {seconds}\n")
-        self.proc.stdin.flush()
+        self.order(f"busy {seconds}")
         time.sleep(0.2)
+
+    def text(self) -> str:
+        """What its text field holds."""
+        buf = ctypes.create_unicode_buffer(5000)
+        user32.SendMessageW(wt.HWND(self.hwnd["edit"]), 0x0D, 5000, buf)  # WM_GETTEXT
+        return buf.value
 
     def wait_idle(self) -> None:
         """Wait until its window thread has handled everything it was sent."""
@@ -214,4 +229,31 @@ class Win32App:
             self.proc.wait(6)
         except subprocess.TimeoutExpired:
             self.proc.kill()
-        assert exc_type or front not in self.hwnd.values(), "the test app took the foreground"
+        assert exc_type or self.on_desk or front not in self.hwnd.values(), "the test app took the foreground"
+
+
+class Hands:
+    """The person at the keyboard and mouse: a process of its own (hands.py), so nothing it does looks like ours."""
+
+    def __init__(self):
+        self.proc = subprocess.Popen([sys.executable, str(Path(__file__).with_name("hands.py"))],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                     creationflags=subprocess.CREATE_NO_WINDOW)
+
+    def start(self, **order) -> None:
+        self.proc.stdin.write(json.dumps(order) + "\n")
+        self.proc.stdin.flush()
+
+    def done(self) -> None:
+        assert self.proc.stdout.readline().strip() == "done"
+
+    def do(self, **order) -> None:
+        self.start(**order)
+        self.done()
+
+    def __enter__(self) -> "Hands":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.proc.stdin.close()
+        self.proc.wait(20)

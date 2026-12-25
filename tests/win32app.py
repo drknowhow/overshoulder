@@ -1,5 +1,6 @@
-"""Classic Win32 apps for tests: right of every monitor and never activated, so a run neither shows nor takes
-the focus from whoever is at the PC.
+"""Classic Win32 apps for tests. The first two stay right of every monitor and are never activated, so a run
+neither shows nor takes the focus from whoever is at the PC. The other two are on screen and do take it: for a
+desktop nobody is using (test_desktop_focus.py).
 
 win32app.py dialogs
     main window          "Bold", "Delete" (under the Open dialog), a combo box whose list is open over "Send"
@@ -12,8 +13,16 @@ win32app.py slow SECONDS
                          it; a web page, by its window class, that changes 0.8 s after a click on its left half
                          and never after one on its right half
 
+win32app.py letter
+    main window          one text field, for the person to write in
+
+win32app.py jumper
+    main window          "Jump" comes in front, "Hang" does and is busy for a second then, "Later" comes 0.7 s
+                         after it was pressed, "New" opens another window in front; a File menu; a text field
+
 It prints its window handles as one JSON line, then a line for each thing that happens to it ("pressed Slow",
-"text abc"), until stdin closes. A line "busy SECONDS" on stdin keeps its thread busy.
+"text abc", and in the jumper "key 0x41" for each key that reaches it), until stdin closes. A line "busy SECONDS"
+on stdin keeps its thread busy, and "front" brings it in front.
 """
 
 import ctypes
@@ -43,6 +52,13 @@ user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
 user32.InvalidateRect.argtypes = [wt.HWND, wt.LPVOID, wt.BOOL]
 user32.SetTimer.argtypes = [wt.HWND, ctypes.c_size_t, wt.UINT, wt.LPVOID]
 user32.KillTimer.argtypes = [wt.HWND, ctypes.c_size_t]
+user32.GetForegroundWindow.restype = wt.HWND
+user32.SetForegroundWindow.argtypes = [wt.HWND]
+user32.GetWindowThreadProcessId.argtypes = [wt.HWND, wt.LPVOID]
+user32.SetFocus.argtypes = [wt.HWND]
+user32.CreateMenu.restype = user32.CreatePopupMenu.restype = wt.HMENU
+user32.AppendMenuW.argtypes = [wt.HMENU, wt.UINT, ctypes.c_size_t, wt.LPCWSTR]
+user32.SetMenu.argtypes = [wt.HWND, wt.HMENU]
 user32.GetDC.argtypes = [wt.HWND]
 user32.GetDC.restype = wt.HDC
 user32.FillRect.argtypes = [wt.HDC, ctypes.POINTER(wt.RECT), wt.HANDLE]
@@ -52,7 +68,7 @@ WS_CHILD, WS_VISIBLE, WS_POPUP, WS_CAPTION = 0x40000000, 0x10000000, 0x80000000,
 WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, GWLP_WNDPROC = 0x08000000, 0x80, -4
 CBS_DROPDOWNLIST, CB_ADDSTRING, CB_SHOWDROPDOWN = 3, 0x143, 0x14F
 WM_COMMAND, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_TIMER, WM_APP, WM_QUIT = 0x111, 0x14, 0x201, 0x113, 0x8000, 0x12
-WM_CHAR, WM_SETTEXT, EM_REPLACESEL = 0x102, 0xC, 0xC2
+WM_CHAR, WM_SETTEXT, EM_REPLACESEL, WM_SETFOCUS = 0x102, 0xC, 0xC2, 7
 SW_SHOWNOACTIVATE, PM_REMOVE = 4, 1
 
 
@@ -101,9 +117,29 @@ def on_button(hwnd, msg, wp, lp):
     return 0
 
 
+def come_front(hwnd: int) -> None:
+    """Come in front whoever is there, by joining their input, as apps do that will not take no for an answer."""
+    me = ctypes.windll.kernel32.GetCurrentThreadId()
+    them = user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), None)
+    joined = user32.AttachThreadInput(me, them, True)
+    user32.SetForegroundWindow(hwnd)
+    if joined:
+        user32.AttachThreadInput(me, them, False)
+
+
+fields: dict[int, int] = {}  # window -> the text field its keys are for
+
+
 def main_proc(hwnd, msg, wp, lp):
     if msg == WM_APP:
         time.sleep(wp / 1000)
+        return 0
+    if msg == WM_APP + 1 or msg == WM_TIMER:
+        user32.KillTimer(hwnd, 1)
+        come_front(hwnd)
+        return 0
+    if msg == WM_SETFOCUS and hwnd in fields:
+        user32.SetFocus(fields[hwnd])
         return 0
     got = on_button(hwnd, msg, wp, lp)
     return user32.DefWindowProcW(hwnd, msg, wp, lp) if got is None else got
@@ -207,6 +243,42 @@ def slow(seconds: float) -> dict:
     return {"main": main, "edit": edit, "page": web}
 
 
+def on_desk(title, x) -> int:
+    """An ordinary window with a text field, behind the one in front."""
+    h = user32.CreateWindowExW(0, "OvershoulderWin32Test", title, 0x00CF0000, x, 60, 420, 320, None, None, None, None)
+    fields[h] = child(h, "Edit", "", 5, 50, 390, 180, 301, 0x4 | 0x40)  # several lines, and it scrolls
+    return h
+
+
+def letter() -> dict:
+    main = on_desk("Overshoulder letter test", 40)
+    show(main)
+    return {"main": main, "edit": fields[main]}
+
+
+def jumper() -> dict:
+    main = on_desk("Overshoulder jumper test", 520)
+
+    def hang(h):
+        come_front(h)
+        time.sleep(1.0)
+
+    def new(_h):
+        other = on_desk("Overshoulder jumper test 2", 560)
+        show(other)
+        come_front(other)
+
+    for i, (name, act) in enumerate((("Jump", come_front), ("Hang", hang), ("New", new),
+                                     ("Later", lambda h: user32.SetTimer(h, 1, 700, None)))):
+        child(main, "Button", name, 5 + 75 * i, 10, 70, 24, 101 + i, act=act)
+    menu, file = user32.CreateMenu(), user32.CreatePopupMenu()
+    user32.AppendMenuW(file, 0, 900, "Nothing")
+    user32.AppendMenuW(menu, 0x10, file, "File")
+    user32.SetMenu(main, menu)
+    show(main)
+    return {"main": main, "edit": fields[main]}
+
+
 def pump(going) -> bool:
     """Handle messages while going(). False once the app is to end."""
     msg = wt.MSG()
@@ -214,6 +286,8 @@ def pump(going) -> bool:
         if user32.GetMessageW(ctypes.byref(msg), None, 0, 0) <= 0:
             user32.PostQuitMessage(0)  # for the loop outside this one
             return False
+        if msg.message in (0x100, 0x104) and sys.argv[1] == "jumper":  # WM_KEYDOWN, WM_SYSKEYDOWN
+            say(f"key {msg.wParam:#x}")
         user32.TranslateMessage(ctypes.byref(msg))
         user32.DispatchMessageW(ctypes.byref(msg))
     return True
@@ -223,12 +297,15 @@ def orders(main: int, thread: int) -> None:
     for line in sys.stdin:
         if line.startswith("busy "):
             user32.PostMessageW(main, WM_APP, int(float(line.split()[1]) * 1000), 0)
+        elif line.startswith("front"):
+            user32.PostMessageW(main, WM_APP + 1, 0, 0)
     user32.PostThreadMessageW(thread, WM_QUIT, 0, 0)
 
 
 if __name__ == "__main__":
     register("OvershoulderWin32Test", main_proc)
-    windows = dialogs() if sys.argv[1] == "dialogs" else slow(float(sys.argv[2]))
+    windows = {"dialogs": dialogs, "slow": slow, "letter": letter,
+               "jumper": jumper}[sys.argv[1]](*map(float, sys.argv[2:]))
     threading.Thread(target=orders, args=(windows["main"], ctypes.windll.kernel32.GetCurrentThreadId()),
                      daemon=True).start()
     say(json.dumps(windows))

@@ -44,7 +44,7 @@ only-include = ["src", "tests", "README.md", "LICENSE", "pyproject.toml"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
-  "desktop: needs an interactive Windows desktop session (skipped in CI unless OVERSHOULDER_DESKTOP_TESTS=1)",
+  "desktop: needs an interactive Windows desktop session (skipped unless OVERSHOULDER_DESKTOP_TESTS=1)",
 ]
 
 [tool.ruff]

@@ -27,6 +27,7 @@ from overshoulder.driver import background as bg
 from overshoulder.driver import input as inp
 from overshoulder.driver import uia
 from overshoulder.driver import windows as w
+from overshoulder.driver.person import PersonWatch, wait_answering
 from overshoulder.driver.windows import Rect
 from overshoulder.gateway import policy
 from overshoulder.gateway.clients import ClientRegistry, default_home
@@ -103,7 +104,6 @@ def _scope_focus(scope) -> dict | None:
     the focused field cannot be read from outside; then it is False only if the scope has no password
     field at all, else None (unknown, which the password rule treats as a password field).
     """
-    from overshoulder.driver import background as bg
     binding = getattr(scope, "binding", None)
     if binding is None:  # screen scope: the system focus is the scope's focus
         return uia.focused_info()
@@ -170,30 +170,37 @@ def _foreground_checked(scope, not_elevated: Callable[[int], None]) -> int:
 
 
 def _desk_state():
-    from overshoulder.driver import background as bg
+    bg.ForegroundGuard.end()  # the last action's app may have come in front; this is about the person's window
     return bg.cursor_pos(), w.foreground()
 
 
 def _restore_desk(state) -> dict:
-    """Put the person's cursor and foreground window back; says which of the two are back."""
-    from overshoulder.driver import background as bg
-    (x, y), fg = state
-    inp.move_cursor(x, y)
-    back = {"cursor": bg.cursor_pos() == (x, y), "foreground": False}
+    """Put the person's cursor and foreground window back; says which of the two are back. A cursor of None
+    is one they have moved themselves."""
+    cursor, fg = state
+    back = {"cursor": False, "foreground": False}
+    if cursor is not None:
+        inp.move_cursor(*cursor)
+        back["cursor"] = bg.cursor_pos() == cursor
     if fg and w.is_window(fg):
         back["foreground"] = bg.set_foreground(fg)
     return back
 
 
 def _bring_forward(hwnd: int) -> bool:
-    from overshoulder.driver import background as bg
-    return bg.set_foreground(hwnd)
+    bg.ForegroundGuard.end()
+    return bg.set_foreground(hwnd) or bg.comes_front(hwnd, 0.5)
+
+
+def _hold_front(scope, hwnd: int) -> None:
+    """For a moment after a borrow, keep the app it was for from coming in front of the person's window."""
+    with bg.ForegroundGuard(hwnd, scope):
+        pass
 
 
 def _left_open(scope, front: int) -> bool:
     """After a borrowed action: did it open a menu, or another window of the scope's app, that the
     agent's next step needs in front? Giving the foreground back would close a menu."""
-    from overshoulder.driver import background as bg
     fg = w.foreground()
     top = (bg.root_of(fg) or fg) if fg else 0
     try:
@@ -204,9 +211,8 @@ def _left_open(scope, front: int) -> bool:
     return bool(front) and bg.in_menu_mode(front)
 
 
-def _person_watch():
-    from overshoulder.driver.person import PersonWatch
-    return PersonWatch()
+def _person_watch(on_press: Callable[[], None] | None = None):
+    return PersonWatch(on_press)
 
 
 @dataclass
@@ -234,10 +240,8 @@ class Checks:
     file_dialog: Callable[[int], bool] = _is_file_dialog
     # A PNG of the scope around a rect with the rect drawn, for an approval about a vision box.
     picture: Callable[[Any, Rect], bytes] = _picture
-    root_of: Callable[[int], int] = lambda h: __import__(
-        "overshoulder.driver.background", fromlist=["root_of"]).root_of(h)
-    is_password_window: Callable[[int], bool] = lambda h: __import__(
-        "overshoulder.driver.background", fromlist=["is_password_edit"]).is_password_edit(h)
+    root_of: Callable[[int], int] = lambda h: bg.root_of(h)
+    is_password_window: Callable[[int], bool] = lambda h: bg.is_password_edit(h)
     # Whether the app behind a window takes messages now, rather than being busy or hung.
     answers: Callable[[int], bool] = lambda h: bg.answers(h)
     # Seconds since the person last touched the mouse or keyboard (our own SendInput not counted).
@@ -248,7 +252,8 @@ class Checks:
     bring_forward: Callable[[int], bool] = _bring_forward
     desk_state: Callable[[], Any] = _desk_state
     restore_desk: Callable[[Any], dict] = _restore_desk
-    person_watch: Callable[[], Any] = _person_watch
+    hold_front: Callable[[Any, int], None] = _hold_front
+    person_watch: Callable[..., Any] = _person_watch
     left_open: Callable[[Any, int], bool] = _left_open
     # Narrowing: the program names a window belongs to, a pid's program, and the window under a point.
     window_processes: Callable[[int], list[str]] = PROCESS_NAMES.of_window
@@ -264,8 +269,9 @@ class Checks:
 
 TEXT_PARAMS = ("text", "value")
 # How long a borrowed window may stay in front for the agent's next step (a menu or dialog it opened)
-# before the person's window is put back anyway.
+# before the person's window is put back anyway. It goes back at once when they use the PC.
 KEEP_MAX_S = 30.0
+OPENS_S = 0.15  # an app takes a moment to open the menu or dialog that a click asked for
 
 
 class Borrow:
@@ -274,8 +280,9 @@ class Borrow:
     By the time it exists the input mode has been checked, the gateway has waited for the person as
     that mode asks, and the scope's window is in front. Inside it, call check() right before SendInput
     and abort() between keys: abort() stops on any pause, or on the person touching the mouse or
-    keyboard. Leaving it in "borrow" mode puts the person's cursor and foreground window back, unless
-    they used the PC meanwhile; then the screen is theirs and is left alone. `report` says what happened.
+    keyboard. Leaving it in "borrow" mode puts the person's cursor and foreground window back. If they used
+    the PC meanwhile, the cursor stays where they moved it, and so does the window if they went to one
+    themselves. `report` says what happened.
     """
 
     def __init__(self, gw: Gateway, scope, action: str, target: Target | None, lease_id: str, client: str,
@@ -285,29 +292,60 @@ class Borrow:
         self.lease_id, self.client, self.saved = lease_id, client, saved
         self.front = 0  # the scope window in front while borrowing
         self.report: dict = {"mode": mode, "waited_s": round(waited_s, 2)}
-        self.watch = gw.checks.person_watch()
+        self._over = threading.Event()
+        self.watch = gw.checks.person_watch(self._hold)
         self.watch.__enter__()
 
     def __enter__(self) -> Borrow:
         return self
 
+    def _hold(self) -> None:
+        """A key they press. The agent stops for it, and it waits here until their own window is back to get it."""
+        if self.saved is not None and not self.watch.moved and not wait_answering(self._over.is_set):
+            self._over.set()  # that takes too long, so this one goes on, and so do the next
+
     def __exit__(self, *exc) -> bool:
         try:
-            acted = self.person_acted()
+            self._end()
         finally:
+            self._over.set()
             self.watch.__exit__(None, None, None)
-        self.report["person_active"] = acted
+        return False
+
+    def _end(self) -> None:
+        opened = self.saved is not None and self._opened_something()
+        acted = self.report["person_active"] = self.person_acted()
         if self.saved is None:
-            return False
-        if acted:
-            self.report["restored"] = False
-        elif self.gw.checks.left_open(self.scope, self.front):
+            return
+        if acted:  # what they type is for their own window, unless they pressed on one or switched
+            went = self.watch.pressed is not None or bool(self.watch.switched_at)
+            self.report["restored"] = False if went else self.give_back(moved=self.watch.moved)
+        elif opened:
             # A menu or dialog the agent opened: it goes when the agent's next step is done.
-            self.gw._kept[self.lease_id] = (self.saved, time.monotonic())
+            self.gw._keep(self)
             self.report["kept_in_front"] = True
         else:
-            self.report["restored"] = self.gw._restore(self.saved)
+            self.report["restored"] = self.give_back()
+
+    def _opened_something(self) -> bool:
+        end = time.monotonic() + OPENS_S
+        while not self.person_acted():
+            if self.gw.checks.left_open(self.scope, self.front):
+                return True
+            if time.monotonic() >= end:
+                break
+            time.sleep(0.01)
         return False
+
+    def give_back(self, moved: bool = False) -> dict:
+        """Put the person's window back in front, and their cursor in its place unless they moved it."""
+        cursor, window = self.saved
+        try:
+            back = self.gw.checks.restore_desk((None if moved else cursor, window))
+            self.gw.checks.hold_front(self.scope, self.front)
+            return back
+        except Exception as e:  # report it; the action itself already happened
+            return {"error": str(e)}
 
     def person_acted(self) -> bool:
         return bool(self.watch.seen) or self.gw.leases.human_paused()
@@ -350,9 +388,10 @@ class Gateway:
         self.settings_source = settings_source or _current_settings
         # Where the agent last acted (screen pixels), shown on screen by the watchdog as its pointer.
         self.pointer: dict | None = None
-        # Borrow mode: the person's cursor and window, kept while a menu or dialog an agent opened stays in
-        # front for its next step. lease id -> (saved desk state, monotonic time it was kept).
-        self._kept: dict[str, tuple[Any, float]] = {}
+        # Borrow mode: a menu or dialog an agent opened stays in front for its next step, and what it borrowed
+        # from the person goes back later. lease id -> (the borrow, monotonic time it was kept).
+        self._kept: dict[str, tuple[Borrow, float]] = {}
+        self._returning = threading.Lock()  # held while one of them is given back
         # App profiles (learn.py): a lease's action rows are kept with it and learned from when it ends.
         self.profiles = profiles or ProfileStore(default_home())
         self._learners: list[threading.Thread] = []
@@ -590,7 +629,6 @@ class Gateway:
             client = self.registry.authenticate(token)
             client_name = client.name
             lease = self.leases.check(lease_id, client.name, human_ok=True)
-            self._expire_kept()
             if not lease.meta.get("log_text"):
                 logged_params = _redact_text(logged_params)
             scope = lease.scope
@@ -953,8 +991,10 @@ class Gateway:
         if kept is not None and s.input_mode == "borrow" and self._untouched_since(kept[1]):
             # The agent's window is still in front from its last step and the person has not touched
             # anything since: carry on, and later give back the window they had before.
-            waited, saved = 0.0, kept[0]
+            waited, saved = 0.0, kept[0].saved
         else:
+            if kept is not None:
+                kept[0].give_back(moved=True)
             waited = self._wait_for_person(s, lease_id, client)
             saved = self.checks.desk_state() if s.input_mode == "borrow" else None
         b = Borrow(self, scope, action, target, lease_id, client, s.input_mode, saved, waited, to_target)
@@ -976,24 +1016,39 @@ class Gateway:
         # Strict: with a coarse clock no time may have passed, and idle 0 then means "just touched".
         return self.checks.person_idle_s() > time.monotonic() - t
 
-    def _restore(self, saved) -> dict:
+    def _keep(self, b: Borrow) -> None:
+        """Leave what the agent opened in front for its next step. The person's window goes back when they do
+        anything, when the lease ends, or after KEEP_MAX_S."""
+        kept = self._kept[b.lease_id] = (b, time.monotonic())
+        # A key they press is delivered when this has returned, so it reaches their own window. The watch opens
+        # here, before that of the borrow ends, so that none slips in between.
+        watch = self.checks.person_watch(lambda: self._give_back(b.lease_id, watch.moved))
+        watch.__enter__()
+        threading.Thread(target=self._watch_kept, args=(b.lease_id, kept, watch), name="kept-window",
+                         daemon=True).start()
+
+    def _watch_kept(self, lease_id: str, kept: tuple[Borrow, float], watch) -> None:
         try:
-            return self.checks.restore_desk(saved)
-        except Exception as e:  # report it; the action itself already happened
-            return {"error": str(e)}
+            while self._kept.get(lease_id) is kept:
+                held = self.leases.active()
+                if (watch.seen or not watch.ok or held is None or held.id != lease_id
+                        or time.monotonic() - kept[1] > KEEP_MAX_S):
+                    self._give_back(lease_id, watch.moved)
+                time.sleep(0.02)
+        finally:
+            watch.__exit__(None, None, None)
 
-    def _give_back(self, lease_id: str) -> None:
-        """Put back the person's window kept for this lease, unless they have taken over since."""
-        kept = self._kept.pop(lease_id, None)
-        if kept is not None and self._untouched_since(kept[1]):
-            self._restore(kept[0])
-
-    def _expire_kept(self) -> None:
-        """Give back kept windows whose lease is gone or that have been kept too long."""
-        active = self.leases.active()
-        for lease_id, (_, t) in list(self._kept.items()):
-            if active is None or active.id != lease_id or time.monotonic() - t > KEEP_MAX_S:
-                self._give_back(lease_id)
+    def _give_back(self, lease_id: str, moved: bool = False) -> None:
+        """Put back what a kept borrow of this lease took from the person. Whoever comes while that goes on waits
+        until it is done: it may be a key they press."""
+        mine = wait_answering(lambda: self._returning.acquire(blocking=False))
+        try:
+            kept = self._kept.pop(lease_id, None)
+            if kept is not None:
+                kept[0].give_back(moved)
+        finally:
+            if mine:
+                self._returning.release()
 
     def _wait_for_person(self, s, lease_id: str, client: str) -> float:
         """Wait until the person's input may be used: no human-input pause and, in "borrow" mode, idle

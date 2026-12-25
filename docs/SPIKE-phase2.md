@@ -67,7 +67,7 @@ So the driver needs a ladder per action, checked live rather than chosen from a 
 **Focus guard:** after every background attempt, if the target took the foreground (Calculator's
 Invoke does), put the previous foreground window straight back, without synthetic input, and report
 it in the action's result. If the person typed or moved the mouse meanwhile, leave the foreground
-where it is.
+where it is. (Since 0.1.1 it goes back while they type too, see Corrections.)
 
 ## Corrections from building the ladder (2026-10-21)
 
@@ -113,6 +113,24 @@ empty message sent after it shows when the app has taken it: a quick button, one
 that closes its window all answered within 0.06 s. The second click for Chromium is gone too. In the action
 logs four clicks were sent twice for it, and nothing shows that any of them needed it; the driver now
 watches the page for 1.5 s instead of 0.25 s. An app that does not answer for 10 s is not sent anything more.
+
+**The person's window comes back while they type (0.1.1, 2026-12-24).** The guard left the app in front when
+the person had touched anything, so their next keys went into it. It also looked only once, right after the
+action, and an app that came later stayed. Its way of giving the foreground back was to join the input of the
+window in front, which waits for that app: 2.5 s with a busy one, and the keys pressed meanwhile were lost.
+Measured on GitHub's Windows runner (build 26100) with 100 keys 10 ms apart, from a process that had sent no
+input of its own: a plain `SetForegroundWindow` is refused, and so is `SwitchToThisWindow`; pressing a key that
+no keyboard has, registered as our own hotkey, gives the right to it in 2 to 5 ms, busy app or not. The guard
+now does that at once and again in a keyboard hook, before the next key is delivered, for the action and two
+seconds after it. `tests/test_desktop_focus.py` types through all of this on every change.
+
+Two things went wrong on the way there. Windows shows the guard's own key to every hook first, ours too, so a
+hook that waits for the guard has to go on answering (`person.wait_answering`); when it did not, both waited
+0.1 s and the person's key went to the app. And an app that shows a new window in front shares the input of the
+person's app for the 12 to 17 ms that takes. A window put in front meanwhile can end up with none there, and all
+further keys went nowhere, so it is now tried again. After that, 120 jumps while 15,600 keys were typed 15 ms
+apart cost 3 keys, each pressed within a thousandth of a second of a jump. Such a key is on its way already,
+and no hook can hold it. The other keys waited 68 ms at most.
 
 **Not covered here, for later steps:** launching apps (UWP apps always come to the front at launch);
 games and DirectX canvases (expected to need real input); browser pages in Chrome itself
