@@ -2,7 +2,6 @@
 person's own screen stays as it is."""
 
 import sys
-from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -33,16 +32,16 @@ def windows_says(monkeypatch):
     """What Windows says of a window: who hides it, whether it is on the desktop in view, and the name of its own."""
     says = SimpleNamespace(cloak=w.BY_SHELL, in_view=False, name="Agents", asked=0)
 
-    @contextmanager
-    def manager():
+    def create(*_, **__):
         says.asked += 1
         if says.name is None:
             raise OSError("no such service")
-        yield SimpleNamespace(IsWindowOnCurrentVirtualDesktop=lambda h: says.in_view,
-                              GetWindowDesktopId=lambda h: "{1}")
+        return SimpleNamespace(IsWindowOnCurrentVirtualDesktop=lambda h: says.in_view,
+                               GetWindowDesktopId=lambda h: "{1}")
 
+    import comtypes
+    monkeypatch.setattr(comtypes, "CoCreateInstance", create)
     monkeypatch.setattr(w, "cloak", lambda hwnd: says.cloak)
-    monkeypatch.setattr(desktops, "_manager", manager)
     monkeypatch.setattr(desktops, "_name", lambda desktop: says.name)
     return says
 
@@ -69,9 +68,31 @@ def test_if_windows_does_not_say_a_hidden_window_counts_as_elsewhere_but_is_not_
 
 
 def test_the_real_service_answers():
-    with desktops._manager() as manager, pytest.raises(desktops.COMError):
-        manager.GetWindowDesktopId(0)  # there is no such window
+    assert desktops._ask(lambda manager: isinstance(manager, desktops._interface()), unsaid=None)
+    assert desktops._ask(lambda manager: manager.GetWindowDesktopId(0), unsaid="no such window") == "no such window"
     assert desktops._name("{00000000-0000-0000-0000-000000000000}") == ""
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_com_ends_after_its_object_is_let_go_of(monkeypatch, fails):
+    import comtypes
+    steps = []
+
+    class Manager:
+        def __del__(self):
+            steps.append("released")
+
+    def question(manager):
+        steps.append("asked")
+        if fails:
+            raise OSError("the service is gone")
+        return "said"
+
+    monkeypatch.setattr(comtypes, "CoInitializeEx", lambda mode: steps.append("begun"))
+    monkeypatch.setattr(comtypes, "CoUninitialize", lambda: steps.append("ended"))
+    monkeypatch.setattr(comtypes, "CoCreateInstance", lambda *_, **__: Manager())
+    assert desktops._ask(question, unsaid="not said") == ("not said" if fails else "said")
+    assert steps == ["begun", "asked", "released", "ended"]
 
 
 # -- finding them -------------------------------------------------------------------------------
@@ -104,6 +125,26 @@ def test_a_wait_sees_them_too(three):
         waits.Waiter([{"kind": "window_closes", "title_re": "Done"}], st.Settings(agents_desktop=False))
     with pytest.raises(waits.WaitError, match="no window"):
         waits.Waiter([{"kind": "window_closes", "title_re": f"App {OTHER}"}], st.Settings())
+
+
+def test_a_wait_tells_nothing_more_of_a_window_that_the_agent_may_not_see_by_now(three, monkeypatch):
+    monkeypatch.setattr(w, "is_window", lambda hwnd: hwnd not in gone)
+    monkeypatch.setattr(w, "title", lambda hwnd: "Another title")
+    gone = set()
+    title, closes = ([{"kind": kind, "title_re": f"App {THERE}"}] for kind in ("title_changes", "window_closes"))
+    for left in (st.Settings(agents_desktop=False), st.Settings(wait_processes=["other.exe"]), "hidden"):
+        settings, hidden = (st.Settings(), frozenset({"app.exe"})) if left == "hidden" else (left, frozenset())
+        waiter = waits.Waiter(title, st.Settings())
+        seen = waiter.check()
+        assert seen.hwnd == THERE and waiter.may_tell(seen)
+        waiter.refresh(settings, hidden)
+        assert waiter.check() is None and not waiter.may_tell(seen)
+    waiter = waits.Waiter(closes, st.Settings())
+    gone.add(THERE)
+    seen = waiter.check()
+    assert "window closed" in seen.detail and waiter.may_tell(seen)
+    waiter.refresh(st.Settings(), frozenset({"app.exe"}))
+    assert waiter.check() is None and not waiter.may_tell(seen)
 
 
 def test_the_dialogs_of_a_window_there_are_its_own(monkeypatch):
@@ -162,6 +203,67 @@ def test_a_browser_there_is_left_alone_until_it_is_back(away):
     assert e.value.code == "other_desktop" and not sent
     away.away = False
     assert away.click(lease)["ok"]
+
+
+@pytest.mark.parametrize("check", ["abort", "gate"])
+def test_a_browser_that_is_moved_there_in_the_middle_of_a_step_gets_nothing_more(away, check):
+    away.away, away.browser, sent = False, True, []
+
+    def perform(_, p):
+        p[check]()
+        sent.append("one")
+        away.away = True  # as while the person is asked, or between two letters
+        p[check]()
+        sent.append("two")
+
+    with pytest.raises(E.OtherDesktop):
+        away.click(away.take("window:16"), perform)
+    assert sent == ["one"]
+
+
+def test_a_window_that_is_moved_there_while_the_agent_waits_for_the_mouse_does_not_come_in_front(away, monkeypatch):
+    away.away, front, done = False, [], []
+    away.settings.input_mode = "borrow"
+    monkeypatch.setattr(away.g, "_wait_for_person", lambda *_: setattr(away, "away", True) or 0.0)
+    monkeypatch.setattr(away.g, "_bring_scope_forward", lambda *_: front.append(1))
+    with pytest.raises(E.NeedsRealInput, match="another desktop"):
+        away.click(away.take("window:16"), borrow(done, "click"))
+    assert not front and not done
+
+
+def test_the_mouse_stops_when_its_window_is_moved_there(away):
+    away.away, away.settings.input_mode, sent = False, "full", []
+
+    def perform(_, p):
+        with p["borrow"]() as b:
+            b.check()
+            away.away = True
+            b.abort()
+            sent.append(1)
+
+    with pytest.raises(E.NeedsRealInput, match="another desktop"):
+        away.click(away.take("window:16"), perform)
+    assert not sent
+
+
+def test_a_screen_does_not_show_a_window_that_was_moved_there(away):
+    """An agent may still know a control of it from before."""
+    away.away, screen = False, away.take("screen:all")
+    assert away.click(screen, window=16)["ok"]
+    away.away = True
+    with pytest.raises(E.OtherDesktop, match="screen"):
+        away.click(screen, window=16)
+
+
+@pytest.mark.parametrize("action", ["unmark", "record_stop"])
+def test_what_an_agent_began_it_can_end_wherever_the_window_is(away, action):
+    away.away, away.browser = False, True
+    lease = away.take("window:16")
+    away.away = True
+    with away.g.turn:
+        assert away.g.run(away.token, lease, action, lambda t, p: {}, read_only=True)["ok"]
+        with pytest.raises(E.OtherDesktop):
+            away.g.run(away.token, lease, "observe", lambda t, p: {}, read_only=True)
 
 
 def test_a_browser_is_moved_there_while_an_agent_waits_for_something_in_it(away):
@@ -225,6 +327,19 @@ def app(request, tmp_path):
             "wpf": lambda: WpfApp(tmp_path, "Go", "asks")}[request.param]
     with make() as app:
         yield app
+
+
+def test_a_window_that_closes_during_the_walk_takes_no_other_along(monkeypatch):
+    from overshoulder.driver import uia
+
+    def info(hwnd):
+        if hwnd == 2:
+            raise OSError("it has closed")
+        return SimpleNamespace(element=SimpleNamespace(CurrentNativeWindowHandle=hwnd), children=lambda: [])
+
+    monkeypatch.setattr(uia, "UIAElementInfo", info)
+    kids = uia._children(info(9), {9: [1, 2, 3], 3: [4]})
+    assert [k.element.CurrentNativeWindowHandle for k in kids] == [1, 3]
 
 
 def test_a_window_there_tells_as_much_as_in_view(app, monkeypatch):

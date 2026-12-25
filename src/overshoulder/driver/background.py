@@ -1059,6 +1059,9 @@ class ForegroundGuard:
         """now: the window in front, or 0 for none. Then one is on its way there, or the last try ended half way."""
         came = now or self._came
         self._watch.look_for_press()
+        if self._elsewhere and now and self._is_target(now) and w.is_cloaked(now) and not in_use(self.theirs) \
+                and not self._is_target(self.theirs):
+            self.theirs = user32.GetShellWindow()  # theirs has closed, and the empty desktop keeps their screen here
         if not now and self._opened_something():
             return  # what that is, is judged when it is there
         if (self._is_target(self.theirs) or not in_use(self.theirs)
@@ -1135,8 +1138,8 @@ class ForegroundGuard:
         typed_on = self._typed - MARGIN_S
         if watch.switched_at > max(since, typed_on) or self._opened_with_enter() or self._opened_in_folder(now):
             return True
-        if is_shell(self.theirs) and not self._typing():  # they may take their time to choose
-            return True
+        if is_shell(self.theirs) and not self._typing() and not (self._elsewhere and inp.person_idle_s() >= GUARD_S):
+            return True  # they may take their time to choose; to another desktop they go with what they do just then
         press = watch.pressed
         return press is not None and press.at > typed_on and (self._is_target(press.hwnd) or press.at > since and (
             press.pid != w.pid_of(self.theirs) or press.program.lower() in SHELL or not self._in_scope(now)))

@@ -7,13 +7,13 @@ import ctypes
 import ctypes.wintypes as wt
 import winreg
 from _ctypes import COMError  # comtypes itself only when it is needed: before pywinauto it would set COM to STA
-from contextlib import contextmanager
 from functools import cache
 
 from overshoulder.driver import windows as w
 
 NAME = "Agents"
 _NAMES = r"Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops\Desktops"
+RPC_E_CHANGED_MODE = -2147417850
 
 
 @cache
@@ -30,22 +30,31 @@ def _interface():
     return IVirtualDesktopManager
 
 
-@contextmanager
-def _manager():
+def _ask(question, unsaid):
+    """The answer of Windows' desktop manager to a question, a function that gets the manager, or unsaid."""
     import comtypes
     try:
         comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
         entered = True
-    except OSError:  # this thread has its mode already
+    except OSError as e:
+        if e.winerror != RPC_E_CHANGED_MODE:  # this thread has its mode already, and COM with it
+            raise
         entered = False
     try:
-        manager = comtypes.CoCreateInstance(comtypes.GUID("{AA509086-5CA9-4C25-8F95-589D3C07B48A}"),
-                                            interface=_interface())
-        yield manager
-        del manager
+        return _answer(question, unsaid)
     finally:
         if entered:
             comtypes.CoUninitialize()
+
+
+def _answer(question, unsaid):
+    """Apart from _ask, so that nothing holds the manager any more when COM ends there."""
+    import comtypes
+    try:
+        return question(comtypes.CoCreateInstance(comtypes.GUID("{AA509086-5CA9-4C25-8F95-589D3C07B48A}"),
+                                                  interface=_interface()))
+    except (OSError, COMError):
+        return unsaid
 
 
 def _name(desktop) -> str:
@@ -62,19 +71,12 @@ def elsewhere(hwnd: int) -> bool:
     one."""
     if w.cloak(hwnd) != w.BY_SHELL:  # which it does with all of those
         return False
-    try:
-        with _manager() as manager:
-            return not manager.IsWindowOnCurrentVirtualDesktop(hwnd)
-    except (OSError, COMError):
-        return True
+    return _ask(lambda manager: not manager.IsWindowOnCurrentVirtualDesktop(hwnd), unsaid=True)
 
 
 def is_for_agents(hwnd: int) -> bool:
     """Whether a window is on the desktop named "Agents" while another one is in view."""
     if not elsewhere(hwnd):
         return False
-    try:
-        with _manager() as manager:
-            return _name(manager.GetWindowDesktopId(hwnd)).strip().casefold() == NAME.casefold()
-    except (OSError, COMError):
-        return False
+    return _ask(lambda manager: _name(manager.GetWindowDesktopId(hwnd)).strip().casefold() == NAME.casefold(),
+                unsaid=False)

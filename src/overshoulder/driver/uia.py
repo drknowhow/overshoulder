@@ -15,6 +15,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Iterator
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -148,7 +149,7 @@ def _windows_apart(window: int) -> list[int]:
     if not w.is_cloaked(window):
         return []
     dialogs = [h for h, _ in w.owned_windows(window)]
-    return [*dialogs, *(h for top in (window, *dialogs) for h in w.windows_inside(top))]
+    return dialogs + [h for top in (window, *dialogs) for inside in w.windows_inside(top).values() for h in inside]
 
 
 def _find_all(window: int, condition, read=None, itself: bool = False) -> list:
@@ -167,7 +168,7 @@ def _find_all(window: int, condition, read=None, itself: bool = False) -> list:
                 continue
             raise
         for e in (found.GetElement(i) for i in range(found.Length if found else 0)):
-            if apart and (key := tuple(e.GetRuntimeId() or ())):  # an item of a .NET menu or list has none
+            if apart and (key := _runtime_id(e, read)):  # an item of a .NET menu or list has none
                 if key in seen:
                     continue
                 seen.add(key)
@@ -175,13 +176,22 @@ def _find_all(window: int, condition, read=None, itself: bool = False) -> list:
     return out
 
 
-def _children(info, apart: bool) -> list:
-    """What UI Automation lists right below an element. apart: with the windows inside it that it leaves out."""
+def _runtime_id(element, read) -> tuple[int, ...]:
+    ids = element.GetRuntimeId() if read is None else element.GetCachedPropertyValue(_uia_ids().UIA_RuntimeIdPropertyId)
+    return tuple(ids or ())
+
+
+def _children(info, inside: dict[int, list[int]]) -> list:
+    """What UI Automation lists right below an element. inside: the windows in each window, if it leaves them out."""
     kids = info.children()
-    if not apart or not (own := info.element.CurrentNativeWindowHandle):
+    if not inside or not (own := info.element.CurrentNativeWindowHandle):
         return kids
-    listed = {k.element.CurrentNativeWindowHandle for k in kids}
-    return [UIAElementInfo(h) for h in w.windows_inside(own, direct=True) if h not in listed] + kids
+    listed, apart = {k.element.CurrentNativeWindowHandle for k in kids}, []
+    for h in inside.get(own, ()):
+        if h not in listed:
+            with suppress(Exception):  # it has just closed
+                apart.append(UIAElementInfo(h))
+    return apart + kids
 
 
 def walk(cache: ElementCache, root_hwnd: int, max_nodes: int = 400, max_depth: int = 25,
@@ -191,14 +201,14 @@ def walk(cache: ElementCache, root_hwnd: int, max_nodes: int = 400, max_depth: i
     own). A list opened by a combo box has no owner, so it stays with the window whose combo box it is."""
     root = UIAElementInfo(root_hwnd)
     out: list[Element] = [cache.put(root, root_hwnd, 0)]
-    frontier, apart = [(root, 0)], w.is_cloaked(root_hwnd)
+    frontier, inside = [(root, 0)], w.windows_inside(root_hwnd) if w.is_cloaked(root_hwnd) else {}
     while frontier and len(out) < max_nodes:
         nxt = []
         for info, depth in frontier:
             if depth >= max_depth:
                 continue
             try:
-                kids = _children(info, apart)
+                kids = _children(info, inside)
             except Exception:
                 continue
             for k in kids:
@@ -285,7 +295,7 @@ def _all_that(root_hwnd: int, condition, props: tuple[str, ...], more: tuple[int
     """more: further properties, by their numbers."""
     ask, ids = _iuia(), _uia_ids()
     read = ask.CreateCacheRequest()
-    for prop in (*(getattr(ids, f"UIA_{prop}PropertyId") for prop in props), *more):
+    for prop in ({getattr(ids, f"UIA_{prop}PropertyId") for prop in (*props, "RuntimeId")} | {*more}):
         read.AddProperty(prop)
     return _find_all(root_hwnd, condition, read)
 

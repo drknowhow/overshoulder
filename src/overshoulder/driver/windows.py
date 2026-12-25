@@ -242,10 +242,13 @@ def _enum_children(hwnd: int) -> list[int]:
     return out
 
 
-def windows_inside(hwnd: int, direct: bool = False) -> list[int]:
-    """The windows inside a window that are not hidden, at any depth. direct: only those right in it."""
-    return [h for h in _enum_children(hwnd) if user32.IsWindowVisible(h)
-            and (not direct or user32.GetAncestor(h, GA_PARENT) == hwnd)]
+def windows_inside(hwnd: int) -> dict[int, list[int]]:
+    """The windows inside a window that are not hidden, at any depth, by the window that each is right in."""
+    out: dict[int, list[int]] = {}
+    for h in _enum_children(hwnd):
+        if user32.IsWindowVisible(h):
+            out.setdefault(user32.GetAncestor(h, GA_PARENT), []).append(h)
+    return out
 
 
 def hosted_app_pid(hwnd: int) -> int | None:
