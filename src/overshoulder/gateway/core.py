@@ -742,6 +742,7 @@ class Gateway:
             def still() -> None:
                 if self.taken.refuses(inner):  # another agent had it meanwhile, and they took it from that one
                     raise TakenOver
+                self._touch_waiting()
                 self.leases.check_turn(client.name, request, scope, watch)
 
             grant, lim = allowed()
@@ -764,6 +765,7 @@ class Gateway:
             _, lim = allowed()  # the person may have changed that while they were asked
             presence = Presence(scope, self.checks.persons_window, self.checks.person_idle_s)
             end = self._watch_for(presence)  # before the last lease ends, so that nothing falls in between
+            self._touch_waiting()
             try:
                 lease = self.leases.acquire(client.name, scope, ttl_s, request=request, renew=same, watch=watch)
             except BaseException:
@@ -777,9 +779,17 @@ class Gateway:
                 self._follow(lease, presence, end)
             lease.meta["log_text"] = bool(log_text)
             lease.meta["session_limits"] = session
-            if lease is not held and (self.taken.had(scope) or held is not None and held.watches
+            others = [a for a in self.leases.all() if a is not lease and not a.held and in_the_way(a.scope, scope)]
+            if lease is not held and (others or self.taken.had(scope) or held is not None
+                                      and (held.watches or held.meta.get("unseen"))
                                       and in_the_way(held.scope, scope)):
                 lease.meta["unseen"] = True  # what they or another agent did there, this one may not have seen
+            if self.taken.refuses(inner):  # they took it just now, and take_over() may not have found this lease
+                if request and request.new:  # it gets no key to come back with
+                    self.leases.release(lease.id, client.name)
+                else:
+                    self._hold([lease])
+                raise TakenOver
         except GatewayError as e:
             self.log.write("lease_refused", client=agent.label if agent else getattr(client, "name", None),
                            scope=scope_spec,
@@ -836,10 +846,7 @@ class Gateway:
         """What the badges on the person's screen say now."""
         taken = self.taken.all()
         self._let_held_go_on()
-        paused, stopped = self.leases.paused_reason(human_ok=True), self.leases.stopped()
-        for a in self.leases.all():
-            if state_of(a, stopped, paused)[0] in ("waits", "stopped"):
-                self.leases.touch(a.id)  # to wait for the person is not to be idle
+        paused, stopped = self._touch_waiting()
         if not getattr(self.settings_source(), "show_badge", True):
             return views((), taken, [], None, (), "")
         at, ended = self._just_stopped
@@ -847,6 +854,14 @@ class Gateway:
         just = ended if "panic" in pauses and time.monotonic() - at < STOPPED_S else ()
         return views(self.leases.all(), taken, stopped, paused, just, self.leases.hotkey,
                      marks=lambda lease_id: len(self.marks.of(lease_id)))
+
+    def _touch_waiting(self) -> tuple[str | None, list[str]]:
+        """To wait for the person is not to be idle. Returns why agents are paused, and which are stopped."""
+        paused, stopped = self.leases.paused_reason(human_ok=True), self.leases.stopped()
+        for a in self.leases.all():
+            if state_of(a, stopped, paused)[0] in ("waits", "stopped"):
+                self.leases.touch(a.id)
+        return paused, stopped
 
     def badge_pressed(self, view: View, by_program: bool = False) -> None:
         """The person has pressed a button on a badge."""
@@ -908,22 +923,26 @@ class Gateway:
 
     def take_over(self, key: str) -> bool:
         """The person has this window for themselves from now on. What its agents are just doing stops."""
-        working = [a for a in self.leases.all() if not a.held]
-        first = next((a for a in working if Taken.key(a.scope) == key), None)
+        first = next((a for a in self.leases.all() if not a.held and Taken.key(a.scope) == key), None)
         if first is None:
             return False
         self.taken.add(first.scope.inner)
+        # Looked up after that: an agent that comes later finds the window taken.
+        self._hold([a for a in self.leases.all() if not a.held and in_the_way(a.scope, first.scope)], self.taken.keep)
+        return True
+
+    def _hold(self, leases: list, stopped: Callable[[], None] = lambda: None) -> None:
+        """These agents stop and keep their places until the person hands the window back. stopped() is called once they
+        have stopped."""
         held = []
-        for a in working:
-            if in_the_way(a.scope, first.scope):
-                self._kept.pop(a.id, None)  # what it had open in front stays there: the person is there now
-                held.append(self.leases.hold(a.id))  # this stops it; all that takes a while comes after
-        self.taken.keep()
+        for a in leases:
+            self._kept.pop(a.id, None)  # what it had open in front stays there: the person is there now
+            held.append(self.leases.hold(a.id))  # this stops it; all that takes a while comes after
+        stopped()
         for new in held:
             if new is not None:  # or it has just ended by itself
                 presence = Presence(new.scope, self.checks.persons_window, self.checks.person_idle_s)
                 self._follow(new, presence, self._watch_for(presence))
-        return True
 
     def hand_back(self, key: str) -> bool:
         """Agents may have this window again. The one that had it has to look at it first, as has one with the whole
