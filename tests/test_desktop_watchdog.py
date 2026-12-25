@@ -2,6 +2,7 @@
 has its panic key. CI runs this file on every change."""
 
 import ctypes
+import ctypes.wintypes as wt
 import json
 import os
 import socket
@@ -88,3 +89,30 @@ def test_agents_wait_while_another_program_holds_the_panic_key(programs):
     finally:
         user32.UnregisterHotKey(None, 1)
     programs.until(lambda: programs.paused() is None, 5)
+
+
+DRAG = """import sys
+from overshoulder.driver import input as inp
+print("ready", flush=True)
+inp.drag(200, 300, 600, 300, steps=1000)"""
+
+
+def test_the_watchdog_lets_go_of_a_drag_whose_program_died(programs):
+    """The person's next move of the mouse would drag something."""
+    user32, at = ctypes.windll.user32, wt.POINT()
+    programs.start("watchdog", "--hotkey", KEY)
+    programs.until(lambda: programs.paused() is None, 30)
+    drag = subprocess.Popen([sys.executable, "-c", DRAG], stdout=subprocess.PIPE)
+    try:
+        assert drag.stdout.readline().strip() == b"ready"
+        programs.until(lambda: user32.GetAsyncKeyState(0x01) & 0x8000, 5)
+        time.sleep(0.5)
+        drag.kill()
+        drag.wait()
+        assert user32.GetAsyncKeyState(0x01) & 0x8000  # Windows does not let go of it
+        assert 1 < programs.until(lambda: not user32.GetAsyncKeyState(0x01) & 0x8000, 5)
+        user32.GetCursorPos(ctypes.byref(at))
+        assert abs(at.x - 200) <= 1 and abs(at.y - 300) <= 1
+    finally:
+        drag.kill()
+        user32.mouse_event(0x0004, 0, 0, 0, 0)
