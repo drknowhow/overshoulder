@@ -83,6 +83,8 @@ def test_second_session_of_one_client_cannot_redirect_the_first(daemon):
     second = call(port, token, "take_scope", {"scope": "window:32"})
     assert not second["ok"] and second["error"]["code"] == "lease_busy"
     assert second["session"] != first["session"]
+    assert first["label"] == second["error"]["holder"] == "mcp-test 1"
+    assert second["label"] == d.gw.leases.status()["queue"][0] == "mcp-test 2"
     assert d.gw.leases.active().scope.owns_window(16)
     assert call(port, token, "release_scope", {"session": first["session"]})["released"]
     assert call(port, token, "take_scope", {"scope": "window:32", "session": second["session"]})["ok"]

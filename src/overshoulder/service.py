@@ -396,7 +396,8 @@ class Service:
 
     # -- tutorials (no desktop: callers run these without the desktop lock) ---------------------
 
-    def own_recording(self, token: str, recording: str, session: str | None = None) -> Path:
+    def own_recording(self, token: str, recording: str, session: str | None = None, *,
+                      rendering: bool = False) -> Path:
         """One of the caller's recordings, by the name or path record_stop returned. Only its name is
         used, so nothing outside the recordings directory can be reached."""
         client = self.gw.registry.authenticate(token)
@@ -404,7 +405,9 @@ class Service:
         rec = self.recordings_dir / name
         live = next((r for r in self._recordings.copy().values() if r.dir.name == name), None)
         if live is not None:
-            request = self.gw.leases.request(client, session)
+            if rendering:
+                raise ValueError("still recording. Call record_stop first")
+            request = self.gw.leases.request(client, session, pin_queue=False)
             if not request.lease_id or live.meta["lease"] != request.lease_id:
                 raise GatewayError("only the recording session may edit a live recording. Pass its session key")
             owner = live.meta.get("client")
@@ -447,7 +450,7 @@ class Service:
         bad = set(options) - set(RENDER_OPTIONS)
         if bad:
             raise ValueError(f"unknown render options {sorted(bad)}; allowed: {RENDER_OPTIONS}")
-        rec = self.own_recording(token, recording)
+        rec = self.own_recording(token, recording, rendering=True)
 
         with self._rendering_lock:
             if rec.name in self._rendering:

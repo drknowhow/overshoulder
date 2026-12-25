@@ -285,6 +285,8 @@ class Daemon:
                              deny_processes: list[str] | None = None, session: str | None = None) -> dict:
             """Lease a scope: "window:<hwnd>", "screen:<n>" or "screen:all". Save session, including on lease_busy.
             Pass it to retry, change scope, or use any scoped tool. Omit only to start a new session.
+            Your label identifies you in the queue and on busy windows. Changing scope stops a recording.
+            You can still call render(recording) with the name from record_start.
             log_text records typed text in the action log (needed for tutorial captions; off by default). To narrow the
             session: read_only refuses every act (observe, find, screenshot and recording still work),
             no_typing refuses type/set_value/hotkey, deny_processes (e.g. ["chrome.exe"]) takes those
@@ -295,12 +297,12 @@ class Daemon:
             limits = {"read_only": read_only, "no_typing": no_typing, "deny_processes": deny_processes or []}
 
             def go(token, request):
-                key = request.session.key
+                identity = {"session": request.session.key, "label": request.session.label}
                 try:
                     out = d.svc.acquire(token, scope, ttl_s, log_text=log_text, limits=limits, request=request)
                 except LeaseBusy as e:
-                    return {"ok": False, "error": e.to_dict(), "session": key}
-                return {"ok": True, "session": key, **{k: v for k, v in out.items() if k != "lease_id"}}
+                    return {"ok": False, "error": e.to_dict(), **identity}
+                return {"ok": True, **identity, **{k: v for k, v in out.items() if k != "lease_id"}}
 
             return await authed(ctx, session, go, start=session is None)
 
@@ -405,7 +407,8 @@ class Daemon:
         async def record_start(ctx: Context, session: str, fps: int = 10, name: str = "") -> dict:
             """Start a clean recording of your scope (no overlays; the cursor and step callouts are drawn
             later). For readable captions, take the scope with log_text=true. Stops on record_stop or
-            when the scope is released or revoked."""
+            when the scope changes, expires, is released or is revoked. Save the recording name from
+            record_start so you can still call render(recording) afterwards."""
             return await scoped(ctx, session, lambda token, lease: d.svc.record_start(token, lease, fps, name))
 
         @mcp.tool()

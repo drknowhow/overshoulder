@@ -186,6 +186,8 @@ def test_recordings_are_distinct_and_only_finished_ones_are_shared(desk, monkeyp
     monkeypatch.setattr(time, "strftime", lambda *args: "same-second")
     first = svc.record_start(token, lease, name="demo")["recording"]
     assert svc.own_recording(token, first, session.session.key) == Path(first)
+    with pytest.raises(ValueError, match="record_stop"):
+        svc.render_recording(token, first)
     with pytest.raises(E.GatewayError, match="recording session"):
         svc.annotate(token, first)
     svc.record_stop(token, lease)

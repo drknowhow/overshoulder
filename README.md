@@ -111,12 +111,14 @@ Then ask the agent something like "take the Notepad window as your scope and typ
 ### Keep the session key
 
 Call `take_scope(scope="window:123")` to start. Save the returned `session` even if you get
-`lease_busy`. One session drives at a time. Retry with that key within 30 seconds to keep your
+`lease_busy`. Your `label` identifies you in the queue and on busy windows. One session drives
+at a time. Retry with that key within 30 seconds to keep your
 place. A second call without it starts a separate session, even from the same client.
 
 Pass the key as `session` to `observe`, `find`, `read`, `act`, `screenshot`, `profile`, `record_start`,
 `record_stop`, `redact` and `release_scope`. Reuse it after reconnecting. To change windows, call
-`take_scope` with the key and get fresh refs. Any limits you added stay in force. Release ends
+`take_scope` with the key and get fresh refs. Any limits you added stay in force. Changing scope
+stops a recording. You can still call `render(recording)` with the name from `record_start`. Release ends
 the session or leaves the queue. After expiry, panic or a gateway restart, start again.
 
 `windows`, `wait_for` and `status` accept the key but work without one. Without it you are an
