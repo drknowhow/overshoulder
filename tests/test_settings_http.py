@@ -24,11 +24,16 @@ def _http(method, url, data=None, headers=None, cookie=None):
     if cookie:
         h["Cookie"] = cookie
     req = urllib.request.Request(url, data=data, method=method, headers=h)
-    try:
-        r = urllib.request.build_opener(_NoRedirect).open(req, timeout=5)
-        return r.status, dict(r.headers), r.read().decode()
-    except urllib.error.HTTPError as e:
-        return e.code, dict(e.headers), e.read().decode()
+    # A body that is refused unread closes the connection, and now and then Windows drops the answer with it.
+    for tries_left in range(5 if "Content-Length" in h else 0, -1, -1):
+        try:
+            r = urllib.request.build_opener(_NoRedirect).open(req, timeout=5)
+            return r.status, dict(r.headers), r.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers), e.read().decode()
+        except OSError:
+            if not tries_left:
+                raise
 
 
 def test_settings_page_needs_a_one_time_link_and_saves(daemon):  # noqa: F811

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "overshoulder"
-version = "0.1.0"
+version = "0.1.1"
 description = "Your agent works in its window. Your desk stays yours. An MCP server that lets AI agents see, operate and record Windows apps."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -44,7 +44,7 @@ only-include = ["src", "tests", "README.md", "LICENSE", "pyproject.toml"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
-  "desktop: needs an interactive Windows desktop session (skipped in CI unless OVERSHOULDER_DESKTOP_TESTS=1)",
+  "desktop: needs an interactive Windows desktop session (skipped unless OVERSHOULDER_DESKTOP_TESTS=1)",
 ]
 
 [tool.ruff]

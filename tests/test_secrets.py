@@ -84,11 +84,13 @@ def _white(w_, h_):
 
 def test_every_locate_capture_paints_the_field_black(monkeypatch):
     from overshoulder.driver import capture
-    monkeypatch.setattr(capture, "window_image", lambda hwnd, rect=None: _white(rect.width, rect.height))
+    for way in ("window_image", "printed_image"):
+        monkeypatch.setattr(capture, way, lambda hwnd, rect=None: _white(rect.width, rect.height))
     monkeypatch.setattr(capture, "grab", lambda rect: _white(rect.width, rect.height))
     for s in (window_scope(), screen_scope({0x10: [FIELD]}, [(0x10, Rect(0, 0, 100, 100))])):
-        img = locate._capture(s, s.bounds())
-        assert img.getpixel((15, 15)) == BLACK and img.getpixel((50, 50)) == WHITE, s.inner.kind
+        for printed in (False, True):
+            img = locate._capture(s, s.bounds(), printed)
+            assert img.getpixel((15, 15)) == BLACK and img.getpixel((50, 50)) == WHITE, s.inner.kind
 
 
 def test_the_screenshot_tool_and_comparisons_paint_the_field_black(monkeypatch, tmp_path):

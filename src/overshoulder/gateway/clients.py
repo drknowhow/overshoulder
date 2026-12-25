@@ -45,22 +45,32 @@ class Client:
 GRANTS_V = 2
 
 
+def _stamp(path: Path) -> tuple | None:
+    """Tells one save from the next. Each is a new file with a number of its own, which counts when two of them
+    fall into one tick of the clock."""
+    try:
+        s = path.stat()
+    except FileNotFoundError:
+        return None
+    return s.st_ino, s.st_mtime_ns, s.st_size
+
+
 class ClientRegistry:
     def __init__(self, path: Path | None = None):
         self.path = path or default_home() / "clients.json"
         self._clients: dict[str, Client] = {}
-        self._mtime: float | None = None
+        self._stamp: tuple | None = None
         self.load()
 
     def load(self) -> None:
-        if self.path.exists():
+        stamp = _stamp(self.path)  # before reading: what is saved from here on is a change
+        if stamp:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-            self._clients = {c["name"]: Client(**c) for c in data.get("clients", [])}
-            self._mtime = self.path.stat().st_mtime
+            self._clients, self._stamp = {c["name"]: Client(**c) for c in data.get("clients", [])}, stamp
             if self._ask_old_grants():
                 self.save()
         else:
-            self._clients, self._mtime = {}, None
+            self._clients, self._stamp = {}, None
 
     def _ask_old_grants(self) -> bool:
         """Clients made before new clients defaulted to window="approve" got window="allow" without the
@@ -79,8 +89,7 @@ class ClientRegistry:
 
     def _reload_if_changed(self) -> None:
         # Another process (the CLI) may rotate or remove a token while the gateway runs.
-        mtime = self.path.stat().st_mtime if self.path.exists() else None
-        if mtime != self._mtime:
+        if _stamp(self.path) != self._stamp:
             self.load()
 
     def save(self) -> None:
@@ -88,8 +97,8 @@ class ClientRegistry:
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps({"clients": [asdict(c) for c in self._clients.values()]}, indent=2),
                        encoding="utf-8")
+        self._stamp = _stamp(tmp)
         tmp.replace(self.path)
-        self._mtime = self.path.stat().st_mtime
 
     def add(self, name: str, window: str = "approve", screen: str = "approve", limits: dict | None = None) -> str:
         """Create or rotate a client; returns the plaintext token (shown once, never stored). Rotating keeps
@@ -196,6 +205,6 @@ class ClientRegistry:
     @staticmethod
     def grant_for(client: Client, scope_kind: str) -> str:
         grant = getattr(client, scope_kind, "deny")
-        if grant == "deny":
+        if grant not in ("allow", "approve"):  # an unknown word grants nothing: guard.py counts on that
             raise NotGranted(f"client {client.name!r} may not take {scope_kind} scopes")
         return grant

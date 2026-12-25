@@ -32,6 +32,13 @@ class WaitError(ValueError):
     code = "wait_refused"
 
 
+class NotNow(Exception):
+    """From authorize(): no look at the desktop this time, but the wait goes on."""
+
+
+BUSY_S = 0.25  # an app that takes longer to answer is left for the next poll
+
+
 def _norm(path: str) -> str:
     import os
     return os.path.normcase(os.path.abspath(path))
@@ -94,10 +101,12 @@ def _match_windows(cond: dict, allowed: list[str], hidden=frozenset()):
 
 def _elements(win_hwnd: int, cond: dict):
     from overshoulder.driver import uia
+    from overshoulder.driver import windows as w
     cache = uia.ElementCache()
     els = []
     for root in uia.roots_for_window(win_hwnd):
-        els += uia.walk(cache, root, max_nodes=3000)
+        if root == win_hwnd or w.pid_of(root) == w.pid_of(win_hwnd):  # another program's dialog may be a hidden one's
+            els += uia.walk(cache, root, max_nodes=3000)
     return uia.find(els, cond.get("name"), cond.get("name_re"), cond.get("control_type"), cond.get("auto_id"))
 
 
@@ -191,7 +200,11 @@ class Waiter:
                 return f"file changed: {p}"
             return None
         # element and text kinds look inside matching windows
+        from overshoulder.driver import background as bg
+        from overshoulder.driver import uia
         for win in _match_windows(c, allowed, self.hidden):
+            if uia.unreadable(win.hwnd) or not bg.answers(win.hwnd, BUSY_S):
+                continue  # reading a busy app would hold the desktop until it is back; look again next poll
             try:
                 hits = _elements(win.hwnd, c)
             except Exception:
@@ -201,7 +214,6 @@ class Waiter:
             if kind == "element_gone" and not hits:
                 return f"element gone from {win.title!r}"
             if kind == "text_contains":
-                from overshoulder.driver import uia
                 for el in hits or []:
                     try:
                         got = uia.read(el)
@@ -222,23 +234,29 @@ def wait(conditions: list[dict], settings: Settings, timeout_s: float | None = N
     and released while sleeping, so a long wait does not hold up other callers.
     authorize: called before the first look and every later one; returns the settings, hidden programs
     and (optionally) the client's file wait folders that apply now, or raises to end the wait (a removed
-    token, a panic). The timeout stays the one from the settings the wait started with."""
+    token, a panic), or NotNow to skip the look. The timeout stays the one from the settings the wait started
+    with."""
     lock = lock or contextlib.nullcontext()
-    roots = None
-    with lock:
-        if authorize is not None:
-            settings, hidden, *rest = authorize()
-            roots = rest[0] if rest else None
-        waiter = Waiter(conditions, settings, hidden, roots)
+    waiter = fired = None
     limit = settings.max_wait_minutes * 60
     timeout_s = limit if timeout_s is None else min(float(timeout_s), limit)
     t0 = time.monotonic()
     period = settings.poll_interval_ms / 1000
     while True:
-        with lock:
-            if authorize is not None:
-                waiter.refresh(*authorize())
-            fired = waiter.check()
+        try:
+            with lock:
+                if waiter is None:
+                    roots = None
+                    if authorize is not None:
+                        settings, hidden, *rest = authorize()
+                        roots = rest[0] if rest else None
+                    waiter = Waiter(conditions, settings, hidden, roots)
+                    continue
+                if authorize is not None:
+                    waiter.refresh(*authorize())
+                fired = waiter.check()
+        except NotNow:
+            pass
         if fired:
             if settings.beep_on_detect:
                 import winsound

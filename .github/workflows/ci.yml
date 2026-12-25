@@ -18,3 +18,17 @@ jobs:
       - run: python -m pip install -e ".[dev]"
       - run: python -m ruff check .
       - run: python -m pytest -q -rs
+
+  # On the runner's own desktop: types while an agent works in another app and sees that every key arrives,
+  # and ends the watchdog to see that agents stop.
+  desktop:
+    runs-on: windows-latest
+    env:
+      OVERSHOULDER_DESKTOP_TESTS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e ".[dev]"
+      - run: python -m pytest -q -rs tests/test_desktop_focus.py tests/test_desktop_watchdog.py

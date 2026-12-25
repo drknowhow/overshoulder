@@ -307,6 +307,21 @@ def test_a_title_that_is_not_ascii_is_sent_as_an_encoded_word(ntfy):
     assert title.startswith("=?UTF-8?B?") and "Envoyé" in base64.b64decode(title[10:-2]).decode()
 
 
+@pytest.mark.parametrize("where", ["title", "reason", "process"])
+def test_a_question_with_half_an_emoji_in_it_reaches_the_phone(ntfy, monkeypatch, where):
+    """Apps cut names in the middle of one. Unsent, the question would get no answer, which is No."""
+    from overshoulder.driver import windows as w
+    half = "Party \ud83c"
+    monkeypatch.setattr(w, "title", lambda h: half if where == "title" else "Mail")
+    s = ntfy_settings(ntfy.base, share_title=True)
+    q = phone.make_question({**REQUEST, **({where: half} if where != "title" else {})}, s, 10)
+    t, out, stop = ask_async(phone.Ntfy(s), q)
+    question = ntfy.wait_question(s.ntfy_topic)
+    stop.set()
+    t.join(5)
+    assert "Party ?" in question["message"]
+
+
 def test_an_unreachable_ntfy_server_is_an_error_not_an_answer():
     s = ntfy_settings("http://127.0.0.1:9")
     ch = phone.Ntfy(s)
@@ -462,6 +477,13 @@ def test_settings_approver_asks_the_desk_and_the_phone_channels_switched_on(monk
     ntfy.allow_and_confirm(s.ntfy_topic)
     t.join(5)
     assert result["ok"] is True and a.last["by"] == "ntfy" and seen == ["your phone (ntfy)"]
+
+
+def test_a_panic_is_lifted_at_the_pc_and_not_from_the_phone(monkeypatch, ntfy):
+    """What an answer on the phone needs is in a file that a program in the same account can read."""
+    monkeypatch.setattr(approvals, "DesktopBox", lambda also="": Fake("desktop", also == "", after=0.3))
+    a = approvals.SettingsApprover(load=lambda: ntfy_settings(ntfy.base, timeout_s=10))
+    assert a.approve({**REQUEST, "kind": "resume"}) and a.last["by"] == "desktop" and not ntfy.messages
 
 
 # -- the gateway --------------------------------------------------------------------------------------

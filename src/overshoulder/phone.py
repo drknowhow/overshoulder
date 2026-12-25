@@ -136,6 +136,12 @@ class Question:
     screenshot: bytes | None = None  # PNG, only when the person shares screenshots
 
 
+def _whole(text: object) -> str:
+    """The text without half characters: apps cut names in the middle of an emoji, and such a question could not be
+    sent."""
+    return str(text).encode("utf-8", "replace").decode("utf-8")
+
+
 def make_question(request: dict, s: PhoneSettings, timeout_s: float, now: float | None = None) -> Question:
     hwnd = int(request.get("hwnd") or 0)
     title, shot = "", None
@@ -149,9 +155,10 @@ def make_question(request: dict, s: PhoneSettings, timeout_s: float, now: float 
         shot = _thumbnail(request["picture"])  # the scope around a vision box, with the box drawn
     elif hwnd and s.share_screenshot:
         shot = _screenshot(hwnd)
-    return Question(id=secrets.token_urlsafe(16), reason=str(request.get("reason") or "an action"),
-                    process=str(request.get("process") or ""),
-                    expires_at=(now or time.time()) + timeout_s, request=request, title=title, screenshot=shot)
+    return Question(id=secrets.token_urlsafe(16), reason=_whole(request.get("reason") or "an action"),
+                    process=_whole(request.get("process") or ""),
+                    expires_at=(now or time.time()) + timeout_s, request=request, title=_whole(title),
+                    screenshot=shot)
 
 
 def _thumbnail(png: bytes) -> bytes | None:

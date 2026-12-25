@@ -14,6 +14,7 @@ import json
 import logging
 import secrets
 import threading
+import time
 from pathlib import Path
 from urllib.parse import quote
 
@@ -29,7 +30,7 @@ from overshoulder.driver import input as inp
 from overshoulder.gateway.clients import default_home
 from overshoulder.gateway.core import Gateway
 from overshoulder.gateway.errors import GatewayError, Paused, Unauthorized
-from overshoulder.gateway.lease import HUMAN_PAUSE
+from overshoulder.gateway.lease import BEAT_S
 from overshoulder.narrate import NarrationError
 from overshoulder.scope import ScopeError
 from overshoulder.service import ACTIONS, Service
@@ -43,15 +44,17 @@ DEFAULT_PORT = 47621
 INSTRUCTIONS = """Overshoulder lets you see and operate desktop apps on this Windows PC, one scope at a time.
 1. windows() lists candidate windows; take_scope("window:<hwnd>") leases one (or "screen:1"/"screen:all",
    which a person must approve). Only one agent drives at a time; if busy you get your queue position.
-2. observe() returns the scope's UI elements with refs (e1, e2...). find() filters them. Apps that draw
-   their own buttons (games, canvases, some older apps) show no elements for them: find(text="Save")
-   reads the screen with OCR and returns t-refs (t1, t2...) with source "ocr", and observe(text=true)
-   lists all the text it reads. For an icon with no text, find(describe="the gear icon") asks a vision
-   model, if the person has turned one on, and returns a v-ref (v1...) with source "vision" and whether
-   something on screen confirms it; an action on an unconfirmed v-ref asks the person first. t- and
-   v-refs take click, double_click, right_click and drag, and go stale when the pixels under them change.
-3. act(action, ref=... | x=..,y=..) runs one action and verifies it. Prefer refs and invoke/set_value
-   over coordinates. Actions: """ + ", ".join(ACTIONS) + """. A drag also takes the drop point:
+2. observe() returns the scope's UI elements with refs (e1, e2...), an open dialog's first. find()
+   filters them. Apps that draw their own buttons (games, canvases, some older apps) show no elements
+   for them: find(text="Save") reads the screen with OCR and returns t-refs (t1, t2...) with source
+   "ocr", and observe(text=true) lists all the text it reads. For an icon with no text,
+   find(describe="the gear icon") asks a vision model, if the person has turned one on, and returns a
+   v-ref (v1...) with source "vision" and whether something on screen confirms it; an action on an
+   unconfirmed v-ref asks the person first. t- and v-refs take click, double_click, right_click and
+   drag, and go stale when the pixels under them change.
+3. act(action, ref=... | x=..,y=..) runs one action and verifies it; dialog_closed means that the
+   dialog it was in has closed. Prefer refs and invoke/set_value over coordinates.
+   Actions: """ + ", ".join(ACTIONS) + """. A drag also takes the drop point:
    to_ref or to_x/to_y. For a t-ref, v-ref or x/y target the result also says how much changed in
    the target's own area ("area"); expect={"text_appears": "Saved"} checks with OCR that the words
    showed up, and expect={"area_changed": true} that the target's area changed.
@@ -62,6 +65,11 @@ INSTRUCTIONS = """Overshoulder lets you see and operate desktop apps on this Win
    input waits (up to ~20 s) for them to stop; person_active or paused after that means they are still
    busy, so retry later. If they start using the mouse or keyboard during such an action, it stops. A
    person can press the panic key at any time; after a panic only they can resume.
+   Three are about the app: no_answer means your action was sent once and may have worked, so look first
+   (observe, screenshot, wait_for) and never just repeat it; the same goes for any result whose verify
+   says changed: false. app_busy means the app is not answering and nothing was sent: wait, look again.
+   If it says that a dialog may be open, only the person can answer that one: ask them. unavailable
+   means that the person couldn't do it now either, and it was not done: deal with what it names first.
 6. You work beside the person: act() reaches the window through UI Automation and messages to the
    window itself, so their cursor and the app they are using stay theirs. They choose how much you may
    use their real mouse and keyboard (status() shows input_mode): "never", "borrow" (only after they
@@ -99,6 +107,16 @@ def ensure_operator_key() -> str:
     return p.read_text(encoding="utf-8").strip()
 
 
+def _sendable(x):
+    """The same answer with half characters replaced. Apps cut names in the middle of an emoji, and no answer could
+    be sent with one in it, not even that a click is done."""
+    if isinstance(x, str):
+        return x.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+    if isinstance(x, dict):
+        return {_sendable(k): _sendable(v) for k, v in x.items()}
+    return [_sendable(v) for v in x] if isinstance(x, (list, tuple)) else x
+
+
 class Daemon:
     def __init__(self, service: Service | None = None, port: int = DEFAULT_PORT):
         self.svc = service or Service(Gateway(approver=SettingsApprover()))
@@ -131,7 +149,8 @@ class Daemon:
             return box.last.get("answer")
 
         g = ConfigGuard({"settings": st.settings_path(), "phone": phone.phone_path(), "clients": gw.registry.path},
-                        ask or ask_box, gw.pause, lambda r: gw.resume(only_if=r), gw.log.write,
+                        ask or ask_box, lambda r: gw.pause(r, "config"), lambda r: gw.unpause("config"),
+                        gw.log.note,
                         saved=gw.registry.path.parent / "accepted-config.json")
         gw.config_guard = g
         g.check()  # changes made while the gateway was stopped pause agents before any of them can act
@@ -149,6 +168,13 @@ class Daemon:
 
     def stop(self) -> None:
         self._stop.set()
+
+    def person_status(self) -> dict:
+        """The gateway's status for the person, whose pauses also say what to do about them. Agents get
+        gw.status()."""
+        leases = self.gw.leases
+        return _sendable({**self.gw.status(), "paused": leases.paused_reason(for_person=True),
+                          "pauses": leases.pauses(for_person=True)})
 
     # -- auth and lease plumbing ---------------------------------------------------------------
 
@@ -200,12 +226,12 @@ class Daemon:
         async def authed(ctx: Context, fn):
             """Run fn(token) with the caller's token; auth failures come back as {"ok": false}."""
             headers = ctx.headers
-            return await asyncio.to_thread(d.call, lambda: fn(d.token_from_headers(headers)))
+            return _sendable(await asyncio.to_thread(d.call, lambda: fn(d.token_from_headers(headers))))
 
         async def offline(ctx: Context, fn):
             """authed without the desktop lock, for work that never touches the desktop."""
             headers = ctx.headers
-            return await asyncio.to_thread(d.guard, lambda: fn(d.token_from_headers(headers)))
+            return _sendable(await asyncio.to_thread(d.guard, lambda: fn(d.token_from_headers(headers))))
 
         def failed(out) -> bool:
             return isinstance(out, dict) and out.get("ok") is False
@@ -418,12 +444,14 @@ class Daemon:
             file {path, event: exists|modified|gone}. For long waits, prefer running
             `overshoulder wait` as a background command if your host supports that."""
             from overshoulder import settings as st
-            from overshoulder.waits import WaitError, wait
+            from overshoulder.waits import NotNow, WaitError, wait
 
             def go(token):
                 client = d.gw.registry.authenticate(token)
+                silent_since = None  # when this wait first saw no working panic key
 
                 def authorize():
+                    nonlocal silent_since
                     # Before every look: a removed token, a panic or a limit the person adds ends or
                     # narrows the wait at once, not when it times out.
                     try:
@@ -432,9 +460,19 @@ class Daemon:
                         raise WaitError(str(e)) from e
                     if d.gw.registry.authenticate(token).name != client.name:
                         raise WaitError("the client's token changed during the wait")
-                    paused = d.gw.leases.paused_reason()
-                    if paused and paused != HUMAN_PAUSE:
-                        raise WaitError(f"agents are paused ({paused}), so the wait stopped")
+                    pauses = d.gw.leases.pauses()
+                    pauses.pop("human", None)
+                    if list(pauses) == ["watchdog"]:
+                        # When the PC wakes from sleep, the watchdog's last sign of life is old and the next one is
+                        # a moment away. Only a silence that lasts ends the wait.
+                        now = time.monotonic()
+                        silent_since = now if silent_since is None else silent_since
+                        if now - silent_since <= BEAT_S:
+                            raise NotNow
+                    else:
+                        silent_since = None
+                    if pauses:
+                        raise WaitError(f"agents are paused ({next(iter(pauses.values()))}), so the wait stopped")
                     return (st.load_or_default(), d.gw.hidden_for(client.name).deny_processes,
                             d.gw.registry.wait_roots_for(d.gw.registry.get(client.name)))
 
@@ -467,8 +505,9 @@ class Daemon:
         async def op_status(request: Request):
             if not operator_ok(request):
                 return JSONResponse({"error": "forbidden"}, status_code=403)
-            # For the person only: the agent's own status tool doesn't carry it.
-            return JSONResponse({**d.gw.status(), "agent_box": d.box_watch.status()})
+            # For the person only: the agent's own status tool doesn't carry these.
+            return JSONResponse({**d.person_status(), "version": __version__, "panic_key": d.gw.leases.hotkey,
+                                 "agent_box": d.box_watch.status()})
 
         @mcp.custom_route("/operator/{verb}", methods=["POST"])
         async def op_verb(request: Request):
@@ -495,12 +534,17 @@ class Daemon:
                 only_if = body.get("only_if")
                 # A panic asks the person first, which blocks until they answer.
                 lifted = await asyncio.to_thread(d.gw.resume, only_if if isinstance(only_if, str) else None)
-                return JSONResponse({"ok": lifted, "status": d.gw.status()})
+                return JSONResponse({"ok": lifted, "status": d.person_status()})
             elif verb == "protect":
                 try:
                     d.gw.protect_pid(int(body["pid"]))
                 except (KeyError, TypeError, ValueError):
                     return JSONResponse({"error": "protect needs a whole-number pid"}, status_code=400)
+            elif verb == "beat":
+                try:
+                    d.gw.beat(str(body["hotkey"])[:40], body["held"] is True, float(body["age_s"]), int(body["pid"]))
+                except (KeyError, TypeError, ValueError):
+                    return JSONResponse({"error": "beat needs hotkey, held, age_s and pid"}, status_code=400)
             elif verb == "settings_link":
                 token = d.settings_sessions.new_link()
                 nxt = str(body.get("next") or "")
@@ -508,22 +552,22 @@ class Daemon:
                 return JSONResponse({"url": f"http://127.0.0.1:{d.port_ref['port']}/settings?t={token}{tail}"})
             else:
                 return JSONResponse({"error": f"unknown verb {verb}"}, status_code=404)
-            return JSONResponse({"ok": True, "status": d.gw.status()})
+            return JSONResponse({"ok": True, "status": d.person_status()})
 
         settings_routes(mcp, d.port_ref, d.settings_sessions, d.gw.registry, str(default_home() / "logs"),
                         profiles=d.gw.profiles, cat=d.svc.catalog, config_guard=lambda: d.gw.config_guard,
-                        agent_box=d.box_watch.status)
+                        agent_box=d.box_watch.status, panic_key=d.gw.leases.panic_key)
         return mcp
 
 
 class _QuietStatusPolls(logging.Filter):
-    """Drops uvicorn's access line for each answered /operator/status poll. The watchdog polls every
-    250 ms, which put ~22 MB a day into serve.log; refusals and every other request still log."""
+    """Drops uvicorn's access line for each answered beat of the watchdog. It sends one every 250 ms,
+    which put ~22 MB a day into serve.log; refusals and every other request still log."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         args = record.args  # uvicorn: (client, method, path with query, http version, status code)
-        return not (isinstance(args, tuple) and len(args) == 5 and args[2] == "/operator/status"
-                    and args[4] == 200)
+        return not (isinstance(args, tuple) and len(args) == 5
+                    and args[2] in ("/operator/status", "/operator/beat") and args[4] == 200)
 
 
 def quiet_status_polls() -> None:
@@ -575,15 +619,27 @@ def serve(port: int = DEFAULT_PORT, listen_wsl: bool = False) -> None:
     import socket
 
     import uvicorn
+
+    from overshoulder.wslbridge import BOX_HOSTNAME, BOX_LOOPBACK, WslBridge
+    hosts, socks = ["127.0.0.1", BOX_LOOPBACK], []
+    try:  # first, and kept from here on: a second gateway must end before it asks the person anything
+        for h in hosts:
+            socks.append(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+            socks[-1].setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            socks[-1].bind((h, port))
+    except OSError as e:
+        for s in socks:
+            s.close()
+        raise SystemExit(f"Overshoulder can't start: port {port} is taken ({e.strerror}), probably by an Overshoulder "
+                         "that still runs. End that one first") from e
     quiet_status_polls()  # on the logger, which uvicorn's own logging setup leaves in place
     daemon = Daemon(port=port)
+    daemon.gw.leases.need_watchdog()
     daemon.start_config_guard()
     daemon.box_watch.start(daemon._stop)  # at start, then daily
     mcp = daemon.build()
     from overshoulder.catalog import start_weekly_check
     start_weekly_check(daemon.svc.catalog, daemon.gw.settings_source)  # does nothing while the setting is off
-    from overshoulder.wslbridge import BOX_HOSTNAME, BOX_LOOPBACK, WslBridge
-    hosts = ["127.0.0.1", BOX_LOOPBACK]
     security = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
         allowed_hosts=[f"{h}:{port}" for h in (*hosts, "localhost", BOX_HOSTNAME)], allowed_origins=[])
@@ -593,11 +649,5 @@ def serve(port: int = DEFAULT_PORT, listen_wsl: bool = False) -> None:
     guard = daemon.gw.config_guard
     WslBridge(port, lambda: listen_wsl or bool(guard.accepted("settings").get("listen_wsl")), wsl_host_address,
               allowed_hosts=security.allowed_hosts, record=daemon.gw.log.write).start(daemon._stop)
-    socks = []
-    for h in hosts:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        s.bind((h, port))
-        socks.append(s)
     server = uvicorn.Server(uvicorn.Config(app, log_level=mcp.settings.log_level.lower()))
     asyncio.run(server.serve(sockets=socks))

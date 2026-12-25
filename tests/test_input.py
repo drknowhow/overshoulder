@@ -111,6 +111,62 @@ def test_person_idle_time_does_not_count_our_own_injected_input(monkeypatch):
     assert inp.person_idle_s() == 0.5
 
 
+def test_our_own_input_is_never_the_persons_while_it_is_being_sent(monkeypatch):
+    """Another thread may ask how long they have been away between SendInput and the note that it was us."""
+    clock, idle = {"now": 100_000, "last": 40_000}, []
+    monkeypatch.setattr(inp, "_tick_now", lambda: clock["now"])
+    monkeypatch.setattr(inp, "last_input_tick", lambda: clock["last"])
+    monkeypatch.setattr(inp, "_ticks", {"injected": None, "person": None})
+
+    def sent(*a):
+        clock["last"] = clock["now"]
+        idle.append(inp.person_idle_s())
+        return 1
+
+    monkeypatch.setattr(inp.ctypes.windll.user32, "SendInput", sent)
+    monkeypatch.setattr(inp.ctypes.windll.user32, "SetCursorPos", sent)
+    inp.send([inp._key(0xE8)])
+    clock["now"] += 1000
+    inp.move_cursor(1, 2)
+    assert idle == [60.0, 61.0]
+
+
+@pytest.mark.parametrize("days", [1, 24, 25, 40, 49])
+def test_the_idle_time_is_right_however_long_the_gateway_runs(monkeypatch, days):
+    """Windows' tick clock starts anew every 49.7 days."""
+    clock = {"now": 6_000, "last": 1_000}
+    monkeypatch.setattr(inp, "_tick_now", lambda: clock["now"])
+    monkeypatch.setattr(inp, "last_input_tick", lambda: clock["last"])
+    monkeypatch.setattr(inp, "_ticks", {"injected": None, "person": None})
+    inp._note_person_input()
+    inp._mark_injected()  # an action with their mouse, and background work ever since
+    clock["last"], clock["now"] = 6_000, (6_000 + days * 86_400_000) % 2**32
+    assert inp.person_idle_s() == pytest.approx(days * 86_400, abs=5)
+    clock["last"] = (clock["now"] - 500) % 2**32
+    assert inp.person_idle_s() == 0.5
+
+
+@pytest.mark.parametrize("last, after", [(1000, False), (1050, False), (1051, True), (990, False)])
+@pytest.mark.parametrize("shift", [0, 2**32 - 1020])  # and across the wrap of the clock
+def test_input_after_a_key(monkeypatch, last, after, shift):
+    monkeypatch.setattr(inp, "last_input_tick", lambda: (last + shift) % 2**32)
+    monkeypatch.setattr(inp, "_ticks", {"injected": None, "person": None})
+    assert inp.person_input_after((1000 + shift) % 2**32) is after
+
+
+def test_input_of_ours_after_a_key_is_not_theirs(monkeypatch):
+    last = [1000]
+    monkeypatch.setattr(inp, "last_input_tick", lambda: last[0])
+    monkeypatch.setattr(inp, "_tick_now", lambda: 5000)
+    monkeypatch.setattr(inp, "_ticks", {"injected": None, "person": None})
+    inp._note_person_input()
+    inp._mark_injected()
+    last[0] = 5000
+    assert not inp.person_input_after(1000)
+    last[0] = 5100
+    assert inp.person_input_after(1000)
+
+
 def test_tick_differences_survive_the_32_bit_wrap():
     assert inp._ms_after(5, 2**32 - 5) == 10
     assert inp._ms_after(2**32 - 5, 5) == -10

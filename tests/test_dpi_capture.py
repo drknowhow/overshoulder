@@ -29,8 +29,8 @@ def test_a_window_drawn_at_96_dpi_on_a_125_percent_monitor_is_captured_at_80_per
 
 
 def test_stretching_keeps_the_corners_where_they_are_on_screen():
-    img = Image.new("RGBA", (8, 4), (255, 255, 255, 255))
-    img.putpixel((7, 3), (0, 160, 0, 255))
+    img = Image.new("RGBA", (8, 4), (255, 255, 255, 0))  # GDI leaves the transparency at 0
+    img.putpixel((7, 3), (0, 160, 0, 0))
     out = stretch_bgra(img.tobytes("raw", "BGRA"), (8, 4), (10, 5))
     big = Image.frombuffer("RGBA", (10, 5), out, "raw", "BGRA", 0, 1)
     assert big.getpixel((9, 4))[1] > big.getpixel((9, 4))[0]

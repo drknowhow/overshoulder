@@ -1,0 +1,350 @@
+"""Live, on a desktop nobody is using: the person writes a letter while an agent works in another app. Whatever that
+app does, their keys must arrive in the letter, and only their own hands may take them out of it.
+
+CI runs this file on every change. At a desk it takes the mouse and keyboard for about a minute."""
+
+import contextlib
+import ctypes
+import json
+import os.path
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import pytest
+
+pytestmark = [pytest.mark.desktop,
+              pytest.mark.skipif(sys.platform != "win32", reason="Windows-only driver")]
+
+from bghelpers import Hands, NetApp, Win32App, cursor, live_service  # noqa: E402
+
+from overshoulder import approvals, phone  # noqa: E402
+from overshoulder import settings as st  # noqa: E402
+from overshoulder.driver import background as bg  # noqa: E402
+from overshoulder.driver import input as inp  # noqa: E402
+from overshoulder.driver import windows as w  # noqa: E402
+from overshoulder.gateway.errors import GatewayError  # noqa: E402
+
+LETTER = "the quick brown fox jumps over the lazy dog and types on without looking up " * 3
+
+
+def without_one(text, written):
+    """text with one letter left out of it, where the two part."""
+    i = len(os.path.commonprefix([text, written]))
+    return text[:i] + text[i + 1:]
+
+
+class Desk:
+    """The letter in front, the agent's app beside it, the person's hands, and an agent."""
+
+    def __init__(self, letter, app, hands, svc, token):
+        self.letter, self.app, self.hands, self.svc, self.token = letter, app, hands, svc, token
+        self.lease = svc.acquire(token, f"window:{app.hwnd['main']}")["lease_id"]
+        self.back()
+
+    def work_in(self, app):
+        """Take another window for the agent."""
+        self.svc.release(self.token, self.lease)
+        self.lease = self.svc.acquire(self.token, f"window:{app.hwnd['main']}")["lease_id"]
+
+    def ref(self, name):
+        [ref] = [f["ref"] for f in self.svc.find(self.token, self.lease, name=name) if f["name"] == name]
+        return ref
+
+    def back(self):
+        self.letter.order("front")
+        self.until_front(self.letter)
+
+    def until_front(self, app, timeout=5.0):
+        end = time.time() + timeout
+        while w.foreground() != app.hwnd["main"] and time.time() < end:
+            time.sleep(0.005)
+        assert self.front() == app.hwnd["main"], f"{w.title(w.foreground())!r} is in front"
+
+    @staticmethod
+    def front():
+        return w.foreground()
+
+    def act(self, action, name=None, **kw):
+        if name:
+            kw["ref"] = self.svc.find(self.token, self.lease, name=name, control_type="Button")[0]["ref"]
+        return self.svc.act(self.token, self.lease, action, **kw)
+
+    def assert_all_arrived(self, text=LETTER, but_one=False):
+        """but_one: except one key that Windows was delivering at the very moment the app came in front."""
+        time.sleep(0.3)
+        written, strays = self.letter.text(), [x for x in self.app.said if x.startswith("key ")]
+        if but_one and written != text:
+            text, strays = without_one(text, written), strays[1:]
+        assert (written, strays) == (text, [])
+        assert self.front() == self.letter.hwnd["main"]
+
+
+@pytest.fixture
+def desk(tmp_path):
+    svc = live_service(tmp_path, settings_source=lambda: st.Settings(input_mode="borrow", borrow_idle_s=0.5))
+    with Win32App("letter") as letter, Win32App("jumper") as app, Hands() as hands:
+        d = Desk(letter, app, hands, svc, svc.gw.registry.add("agent", window="allow"))
+        yield d
+        svc.release(d.token, d.lease)
+
+
+@pytest.mark.parametrize("button", ["Jump", "Hang", "New", "Later"])
+def test_their_keys_do_not_go_to_an_app_that_jumps_in_front(desk, button):
+    text = LETTER.replace(" ", "")  # a space that got there would press the button again
+    desk.hands.start(type=text, gap=0.015)
+    time.sleep(0.4)
+    desk.act("invoke", button)
+    desk.hands.done()
+    assert desk.app.pressed == [button]
+    desk.assert_all_arrived(text, but_one=True)
+
+
+def test_text_for_a_field_of_a_net_app_arrives_there_while_they_type(desk, tmp_path):
+    """The app needs no place in front for it. In 0.1.0 it took that place and kept it."""
+    with NetApp(tmp_path) as net:
+        desk.work_in(net)
+        ref = desk.ref("Name")
+        desk.hands.start(type=LETTER, gap=0.015)
+        time.sleep(0.4)
+        for _ in range(3):
+            desk.act("type", ref=ref, text="fifty ")  # an "f" that goes to the form presses "Fails"
+        desk.hands.done()
+        [field] = [h for h in w._enum_children(net.hwnd["main"]) if ".edit." in w.class_name(h).lower()]
+        assert (bg.text_in(field), net.pressed) == ("fifty " * 3, [])
+        desk.assert_all_arrived()
+
+
+@pytest.mark.parametrize("theirs", ["used before", "held"])
+def test_their_keys_are_no_part_of_an_agents_shortcut(desk, theirs):
+    """Ctrl and Home go to the start of the text. With their Shift they would mark it all, for the next text to replace.
+    Without the Ctrl they go to the start of the line, as in 0.1.0 when the person had used theirs before."""
+    edit = ctypes.wintypes.HWND(desk.app.hwnd["edit"])
+    ctypes.windll.user32.SendMessageW(edit, 0x0C, 0, "one\r\ntwo")  # WM_SETTEXT
+    ctypes.windll.user32.SendMessageW(edit, 0xB1, 8, 8)  # EM_SETSEL: to its end
+    if theirs == "held":
+        desk.hands.start(keys=["shift"], hold=2.0)
+        time.sleep(0.5)
+    else:
+        desk.hands.do(keys=["ctrl", "end"], hold=0.05)
+    desk.act("hotkey", combo="ctrl+home")
+    if theirs == "held":
+        desk.hands.done()
+    desk.act("type", text="now ")
+    assert desk.app.text() == "now one\r\ntwo"
+    assert desk.front() == desk.letter.hwnd["main"]
+
+
+@pytest.mark.parametrize("held", ["ctrl", "shift"])
+def test_a_click_of_an_agent_is_none_with_the_key_they_hold(desk, tmp_path, held):
+    """Such a click opens another window in a browser, or marks more of a list."""
+    with NetApp(tmp_path, "keys") as net:
+        desk.work_in(net)
+        x, y = w.window_rect(net.hwnd["done"]).center()
+        for n, target in enumerate(({"x": x, "y": y}, {"ref": desk.ref("Done")}), 1):
+            desk.hands.start(keys=[held], hold=2.0)
+            time.sleep(0.5)
+            desk.act("click", **target)
+            desk.hands.done()
+            assert net.wait_pressed(n) == ["Done"] * n
+
+
+def test_a_radio_button_is_pressed_once_after_a_click_of_theirs(desk, tmp_path):
+    """It presses itself when it gets the focus, unless the mouse button is down, and theirs has just gone up."""
+    with NetApp(tmp_path) as net:
+        desk.work_in(net)
+        x, y = w.window_rect(desk.letter.hwnd["edit"]).center()
+        for n, name in enumerate(("Choice", "Plain choice"), 1):
+            desk.hands.do(click=[x, y])
+            desk.act("invoke", ref=desk.ref(name))
+            assert net.wait_pressed(n) == ["Choice", "Plain choice"][:n]
+
+
+def test_an_agents_shortcut_takes_no_keys_from_them_in_another_window_of_its_app(desk):
+    """Both windows have one key state, so what the person types would become shortcuts too."""
+    desk.act("invoke", "New")
+    other = next(x.hwnd for x in w.top_windows() if x.title == "Overshoulder jumper test 2")
+    desk.hands.do(click=[*w.window_rect(other).center()])
+    assert desk.front() == other
+    desk.hands.start(type=LETTER, gap=0.015)
+    for _ in range(8):
+        time.sleep(0.2)
+        with contextlib.suppress(bg.BackgroundUnsupported):
+            bg.post_hotkey(desk.app.hwnd["edit"], "ctrl+home")
+    desk.hands.done()
+    time.sleep(0.3)
+    [desk.app.hwnd["edit"]] = w._enum_children(other)
+    assert desk.app.text() == LETTER
+
+
+@pytest.mark.parametrize("first", ["focus", "click"])
+def test_the_next_text_goes_to_the_control_that_had_the_focus_in_an_app_that_came_in_front(desk, tmp_path, first):
+    """It comes there with the focus, and has none any more when their window is back. The first field of the form gets
+    it before the one that was clicked."""
+    with NetApp(tmp_path, "on desk") as net:
+        desk.back()
+        desk.work_in(net)
+        for name, letters in (("Fruits", "af"), ("Name", "ff")):
+            desk.act(first, ref=desk.ref(name))
+            for letter in letters:
+                desk.act("type", text=letter)
+        [field] = [h for h in w._enum_children(net.hwnd["main"]) if ".edit." in w.class_name(h).lower()]
+        assert (bg.text_in(field), net.pressed, net.said[-1]) == ("ff", [], "chose fig")
+        time.sleep(0.3)
+        assert desk.front() == desk.letter.hwnd["main"]
+
+
+def test_no_key_answers_a_question(desk):
+    """It opens while they type, and "y", Enter and the space bar are among what they type. A click on it that is
+    not on a button changes nothing about that."""
+    stop, got = threading.Event(), []
+    req = {"client": "agent", "reason": "click on 'Delete'"}
+    q = phone.Question("id", req["reason"], "", time.time() + 30, req)
+    text = "yes yes\nno\n" * 20
+    desk.hands.start(type=text, gap=0.015)
+    time.sleep(0.4)
+    asked = threading.Thread(target=lambda: got.append(approvals.DesktopBox().ask(q, stop)))
+    asked.start()
+    time.sleep(0.6)
+    box = next(x.hwnd for x in w.top_windows() if x.title == approvals.BOX_TITLE)
+    with Hands() as mouse:
+        r = w.window_rect(box)
+        mouse.do(click=[r.left + 40, r.top + 60])
+    desk.hands.done()
+    stop.set()
+    asked.join(5)
+    assert got == [None]
+    desk.assert_all_arrived(text.replace("\n", "\r\n"))
+
+
+def test_a_click_answers_it_and_takes_no_keyboard(desk):
+    from overshoulder import askbox
+    box, got = askbox._Box("Overshoulder test question", "agent asks to:\n\n    click on 'Delete'", None), []
+    asked = threading.Thread(target=lambda: got.append(box.run(threading.Event(), time.time() + 30)))
+    asked.start()
+    time.sleep(0.5)
+    desk.hands.start(type=LETTER, gap=0.015)
+
+    def middle_of_yes():
+        r, p = box.buttons[askbox.YES], ctypes.wintypes.POINT()
+        ctypes.windll.user32.ClientToScreen(ctypes.wintypes.HWND(box.hwnd), ctypes.byref(p))
+        return [p.x + (r.left + r.right) // 2, p.y + (r.top + r.bottom) // 2]
+
+    with Hands() as mouse:
+        before = w.window_rect(box.hwnd)
+        x, y = before.left + 150, before.top + 15  # its title bar
+        mouse.do(drag=[x, y, x + 60, y + 90])
+        after = w.window_rect(box.hwnd)
+        assert (after.left - before.left, after.top - before.top) == (60, 90)
+        mouse.do(click=middle_of_yes())  # too soon after it moved
+        time.sleep(askbox.WAKE_S + 0.2)
+        inp.click(*middle_of_yes())  # by an agent, if the gateway ever let one
+        time.sleep(0.3)
+        assert not got
+        mouse.do(click=middle_of_yes())
+    asked.join(5)
+    assert got == [(True, True)]  # clicked, and by a program: that is what these hands are
+    desk.hands.done()
+    desk.assert_all_arrived()
+
+
+def test_a_window_they_go_to_themselves_stays_in_front(desk):
+    for go in (lambda x, y: desk.hands.do(click=[x + 200, y + 200]),  # into it
+               lambda x, y: desk.hands.do(keys=["alt", "tab"], hold=0.3),
+               lambda x, y: desk.hands.do(keys=["alt", "tab"], hold=3.0)):  # they take their time to choose
+        desk.act("invoke", "Later")
+        r = w.window_rect(desk.app.hwnd["main"])
+        go(r.left, r.top)
+        desk.until_front(desk.app)
+        time.sleep(1.5)
+        assert desk.front() == desk.app.hwnd["main"]
+        desk.back()
+        time.sleep(2.5)
+
+
+def test_when_they_come_back_every_key_is_theirs(desk):
+    """The agent types with the person's own keyboard, borrowed while they were still."""
+    def come_back():
+        while "agent" not in desk.app.text():
+            time.sleep(0.05)
+        desk.hands.start(type="hello there", gap=0.05)
+
+    time.sleep(0.6)
+    r = w.window_rect(desk.app.hwnd["main"])
+    desk.act("click", x=r.left + 200, y=r.top + 200, method="input")
+    back = threading.Thread(target=come_back, daemon=True)
+    back.start()
+    with pytest.raises(GatewayError, match="started using"):
+        desk.act("type", text="agent " * 200, method="input")
+    back.join(5)
+    desk.hands.done()
+    time.sleep(0.3)
+    agents = desk.app.text()
+    assert desk.front() == desk.letter.hwnd["main"]
+    assert desk.letter.text() == "hello there", agents
+    assert "agent" in agents and ("agent " * 200).startswith(agents)
+
+
+def test_a_menu_left_open_for_the_agent_goes_when_they_type(desk):
+    time.sleep(0.6)
+    r = w.window_rect(desk.app.hwnd["main"])
+    at = cursor()
+    out = desk.act("click", x=r.left + 25, y=r.top + 42, method="input")  # the File menu
+    assert out["result"]["borrow"].get("kept_in_front"), out
+    assert desk.front() == desk.app.hwnd["main"]
+    desk.hands.do(type=LETTER, gap=0.015)
+    desk.assert_all_arrived()
+    assert cursor() == at
+
+
+def test_the_letter_of_a_menu_item_asks_as_a_click_on_it_does(desk):
+    time.sleep(0.6)
+    r = w.window_rect(desk.app.hwnd["main"])
+    desk.act("click", x=r.left + 25, y=r.top + 42, method="input")  # the File menu
+    with pytest.raises(GatewayError, match="not approved.*'Delete everything'"):
+        desk.act("hotkey", combo="d")
+    assert desk.app.pressed == []
+    desk.act("hotkey", combo="n")
+    assert desk.app.wait_pressed() == ["Nothing"]
+
+
+def test_the_outline_and_the_agents_pointer_take_no_keyboard(desk, monkeypatch):
+    """The real watchdog, asking a gateway that moves its scope and pointer about."""
+    asked = [0]
+
+    class Gateway(BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked[0] += 1
+            x = 100 + asked[0] % 7 * 40
+            self.answer({"active": {"bounds": [x, 100, x + 300, 400]} if asked[0] % 4 else None, "paused": None,
+                         "pointer": {"x": x, "y": 200, "at": time.time()}})
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("content-length") or 0))
+            self.answer({"ok": True})
+
+        def answer(self, d):
+            body = json.dumps(d).encode()
+            self.send_response(200)
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Gateway)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    code = f"from overshoulder import watchdog; watchdog.run({server.server_port}, 'ctrl+alt+shift+f11')"
+    dog, typed = subprocess.Popen([sys.executable, "-c", code]), ""
+    try:
+        while asked[0] < 12 and len(typed) < 10 * len(LETTER):
+            desk.hands.do(type=LETTER, gap=0.015)
+            typed += LETTER
+        assert asked[0] >= 12, "the watchdog did not run"
+        desk.assert_all_arrived(typed)
+    finally:
+        dog.kill()
+        server.shutdown()

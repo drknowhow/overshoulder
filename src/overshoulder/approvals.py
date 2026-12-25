@@ -1,18 +1,15 @@
 """Approval prompts: the box on the desk, and the person's phone when they set one up.
 
-The box is a topmost Yes/No message box owned by the Overshoulder process, which the gateway never lets
-an agent click or type into. A question about a box a vision model drew comes with a picture of it
-(request["picture"]); then the box is a small window of this process that shows the picture above the
-same Yes/No. With phone channels on (phone.py), every channel is asked at once: the first answer wins,
-the other prompts are closed, and no answer before the deadline is "No".
+The box (askbox.py) is a window of the Overshoulder process, which the gateway never lets an agent click or
+type into. It takes a mouse click and leaves the keyboard where it is. A question about a box a vision model
+drew comes with a picture of it (request["picture"]), shown under the text. With phone channels on
+(phone.py), every channel is asked at once: the first answer wins, the other prompts are closed, and no
+answer before the deadline is "No".
 """
 
 from __future__ import annotations
 
 import ctypes
-import ctypes.wintypes as wt
-import gc
-import io
 import json
 import logging
 import queue
@@ -20,42 +17,29 @@ import threading
 import time
 from collections.abc import Callable
 
-from overshoulder import phone
+from overshoulder import askbox, phone
 from overshoulder.driver import windows as w
 
 log = logging.getLogger(__name__)
 
-MB_YESNO = 0x04
 MB_ICONWARNING = 0x30
-MB_DEFBUTTON2 = 0x100
-MB_SYSTEMMODAL = 0x1000
-MB_SETFOREGROUND = 0x10000
-MB_TOPMOST = 0x40000
-IDYES = 6
-IDNO = 7
-WM_COMMAND = 0x0111
 
 BOX_TITLE = "Overshoulder: approve agent action?"
 
-_user32 = ctypes.windll.user32
-_kernel32 = ctypes.windll.kernel32
-_MessageBoxTimeoutW = _user32.MessageBoxTimeoutW
-_MessageBoxTimeoutW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint,
-                                ctypes.c_ushort, ctypes.c_uint]
-_MessageBoxTimeoutW.restype = ctypes.c_int
-_EnumThreadWndProc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
-_user32.EnumThreadWindows.argtypes = [wt.DWORD, _EnumThreadWndProc, wt.LPARAM]
-_user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+
+def _short(text: object, limit: int = 200) -> str:
+    """On one line, and cut where it gets long: words from an app must not pass for lines of the question, nor
+    push the rest of it off the screen."""
+    s = " ".join(str(text).split())
+    return s if len(s) <= limit else f"{s[:limit]}... ({len(s)} characters)"
 
 
 def _summary(request: dict, also: str = "") -> str:
-    lines = [f"{request.get('client', 'An agent')} asks to:", "", f"    {request.get('reason', '?')}", ""]
-    if request.get("target"):
-        t = request["target"]
-        # The name is whatever the app calls the control, so a hostile page can name a Pay button "Close";
-        # it is quoted as the app's words, and the picture (when there is one) shows the control itself.
-        named = f"{t['name']!r} (the app's name for it)" if t.get("name") else t.get("kind", "")
-        lines.append(f"Target: {named} {t.get('control_type', '')}".rstrip())
+    # Changed settings come as one change a line, with a count of any left out (guard.py): a Yes accepts them all.
+    # A line has room for every program that is denied by default.
+    reason, changes = str(request.get("reason", "?")), request.get("kind") == "config"
+    said = [_short(s, 600) for s in reason.split("\n")] if changes else [_short(reason, 400)]
+    lines = [f"{request.get('client', 'An agent')} asks to:", "", *(f"    {s}" for s in said), ""]
     if request.get("process"):
         lines.append(f"Program: {request['process']}")
     if request.get("hwnd"):
@@ -64,29 +48,23 @@ def _summary(request: dict, also: str = "") -> str:
         except Exception:  # the window may have closed; the question still stands
             title = ""
         if title:
-            lines.append(f"Window: {title[:120]}")
+            lines.append(f"Window: {_short(title, 120)}")
+    if request.get("target"):
+        t = request["target"]
+        # The name is whatever the app calls the control, so a hostile page can name a Pay button "Close";
+        # it is quoted as the app's words, and the picture (when there is one) shows the control itself.
+        named = f"{_short(t['name'], 120)!r} (the app's name for it)" if t.get("name") else t.get("kind", "")
+        lines.append(f"Target: {named} {t.get('control_type', '')}".rstrip())
     if request.get("scope"):
-        lines.append(f"Scope: {json.dumps(request['scope'])[:200]}")
+        lines.append(f"Scope: {_short(json.dumps(request['scope']))}")
     if also:
         lines += ["", f"Also asked on {also}; the first answer counts."]
     lines += ["", "Allow this once?"]
     return "\n".join(lines)
 
 
-def _thread_windows(tid: int) -> list[int]:
-    found: list[int] = []
-
-    @_EnumThreadWndProc
-    def cb(h, _):
-        found.append(h)
-        return True
-
-    _user32.EnumThreadWindows(tid, cb, 0)
-    return found
-
-
 class DesktopBox:
-    """The Yes/No box on the desk, which closes itself when another channel answers first."""
+    """The Yes/No box on the desk (askbox.py), which closes itself when another channel answers first."""
 
     name = "desktop"
 
@@ -95,90 +73,12 @@ class DesktopBox:
         self.last_error = ""
 
     def ask(self, q: phone.Question, stop: threading.Event) -> bool | None:
-        if q.request.get("picture"):
-            try:
-                return self._ask_with_picture(q, stop)
-            finally:
-                gc.collect()  # Tk objects must be freed on the thread that made them, never on another
-        tid = _kernel32.GetCurrentThreadId()
-        shown = threading.Event()
-        threading.Thread(target=self._close_on_stop, args=(stop, shown, tid), daemon=True).start()
-        flags = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND | MB_SYSTEMMODAL
-        ms = max(1, int((q.expires_at - time.time()) * 1000))
-        try:
-            answer = _MessageBoxTimeoutW(None, _summary(q.request, self.also), BOX_TITLE, flags, 0, ms)
-        finally:
-            shown.set()
-        if stop.is_set():
-            return None  # closed because another channel answered
-        return {IDYES: True, IDNO: False}.get(answer)  # anything else is the timeout
-
-    def _ask_with_picture(self, q: phone.Question, stop: threading.Event) -> bool | None:
-        """The same question in a window that shows request["picture"]. No is the default button, and
-        closing the window or Escape is No. Runs a Tk loop on this channel's own thread."""
-        import tkinter as tk
-
-        from PIL import Image, ImageTk
-
-        answer: dict = {}
-        root = tk.Tk()
-        root.title(BOX_TITLE)
-        root.attributes("-topmost", True)
-        root.resizable(False, False)
-
-        def done(value: bool | None) -> None:
-            answer.setdefault("value", value)
-            root.quit()
-
-        img = Image.open(io.BytesIO(q.request["picture"]))
-        img.thumbnail((900, 600))
-        photo = ImageTk.PhotoImage(img, master=root)
-        tk.Label(root, text=_summary(q.request, self.also), justify="left", anchor="w", padx=14, pady=10,
-                 wraplength=max(img.width, 560)).pack(fill="x")
-        tk.Label(root, image=photo, borderwidth=1, relief="solid").pack(padx=14)
-        buttons = tk.Frame(root)
-        buttons.pack(pady=12)
-        tk.Button(buttons, text="Yes", width=12, command=lambda: done(True)).pack(side="left", padx=6)
-        no = tk.Button(buttons, text="No", width=12, command=lambda: done(False), default="active")
-        no.pack(side="left", padx=6)
-        root.protocol("WM_DELETE_WINDOW", lambda: done(False))
-        root.bind("<Escape>", lambda _e: done(False))
-
-        def on_return(_e) -> None:  # Enter presses the focused button, which starts as No
-            focused = root.focus_get()
-            if isinstance(focused, tk.Button):
-                focused.invoke()
-            else:
-                done(False)
-
-        root.bind("<Return>", on_return)
-
-        def watch() -> None:
-            if stop.is_set() or time.time() >= q.expires_at:
-                done(None)
-            else:
-                root.after(100, watch)
-
-        root.after(100, watch)
-        root.lift()
-        root.focus_force()
-        no.focus_set()
-        try:
-            root.mainloop()
-        finally:
-            root.destroy()
-            del photo
-        if stop.is_set():
-            return None  # closed because another channel answered
-        return answer.get("value")
-
-    @staticmethod
-    def _close_on_stop(stop: threading.Event, done: threading.Event, tid: int) -> None:
-        while not done.is_set():
-            if stop.wait(0.1):
-                for h in _thread_windows(tid):
-                    _user32.PostMessageW(h, WM_COMMAND, IDNO, 0)
-                done.wait(0.2)
+        ctypes.windll.user32.MessageBeep(MB_ICONWARNING)
+        answer, by_program = askbox.ask(BOX_TITLE, _summary(q.request, self.also), q.request.get("picture"), stop,
+                                        q.expires_at)
+        if by_program and answer is not None:  # the log tells it from the person's own mouse
+            self.name = "desktop (clicked by a program)"
+        return answer
 
 
 class ApproverChain:
@@ -246,7 +146,8 @@ class MessageBoxApprover(ApproverChain):
 
 class SettingsApprover(ApproverChain):
     """The box on the desk plus whatever phone channels the person has set up, read at every question
-    so a change on the settings page applies to the next one."""
+    so a change on the settings page applies to the next one. Whether a panic ends is asked on the desk
+    alone: what the phone needs to answer is in a file that a program in the same account can read."""
 
     def __init__(self, load: Callable[[], phone.PhoneSettings] = phone.load):
         self._load = load
@@ -256,7 +157,7 @@ class SettingsApprover(ApproverChain):
 
     def approve(self, request: dict) -> bool:
         with self._lock:
-            self._settings = self._load()
+            self._settings = phone.PhoneSettings() if request.get("kind") == "resume" else self._load()
             return self._ask(request)
 
     def _make_channels(self) -> list:

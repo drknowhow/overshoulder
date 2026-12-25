@@ -7,18 +7,29 @@ refuse a target that moved or vanished.
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.wintypes as wt
+import functools
 import itertools
 import re
 import threading
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import NamedTuple
 
+from overshoulder.driver import background as bg
 from overshoulder.driver import windows as w
+from overshoulder.driver.background import NoAnswer
 from overshoulder.driver.windows import Rect
 
 try:  # pywinauto is Windows-only; import lazily-safe for type checkers on other platforms
+    from _ctypes import COMError  # not from comtypes: imported before pywinauto, it would set COM to STA
+
+    from pywinauto.uia_defines import NoPatternInterfaceError
     from pywinauto.uia_element_info import UIAElementInfo
 except ImportError:  # pragma: no cover
-    UIAElementInfo = None
+    COMError, NoPatternInterfaceError, UIAElementInfo = OSError, OSError, None
 
 
 def _rect(info) -> Rect:
@@ -65,6 +76,9 @@ class ElementCache:
             if rid and rid in self._by_runtime:
                 el = self._by_ref[self._by_runtime[rid]]
                 el.info = info
+                # The items of an open menu are also listed in the window it belongs to; a click goes to the menu.
+                if not w.is_owned_by(el.root_hwnd, root_hwnd):
+                    el.root_hwnd = root_hwnd
                 return el
             if len(self._by_ref) >= self.limit:
                 self._by_ref.clear()
@@ -107,14 +121,16 @@ def describe(el: Element) -> dict:
 
 
 def roots_for_window(hwnd: int) -> list[int]:
-    """The scope window plus top-level dialogs/popups it owns, topmost first."""
-    owned = [x.hwnd for x in w.top_windows() if x.hwnd != hwnd and w.root_owner(x.hwnd) == hwnd]
-    return [*owned, hwnd]
+    """The dialogs and popups a window owns, topmost first, then the window itself. Each is walked by itself,
+    so every element is known by the window it is in."""
+    return [*(h for h, _ in w.owned_windows(hwnd)), hwnd]
 
 
 def walk(cache: ElementCache, root_hwnd: int, max_nodes: int = 400, max_depth: int = 25,
          only_named: bool = False) -> list[Element]:
-    """Breadth-first walk under a top-level window, skipping offscreen elements."""
+    """Breadth-first walk under a top-level window, skipping offscreen elements. UI Automation lists a
+    window's dialogs under it too; those are left out here (roots_for_window gives them as windows of their
+    own). A list opened by a combo box has no owner, so it stays with the window whose combo box it is."""
     root = UIAElementInfo(root_hwnd)
     out: list[Element] = [cache.put(root, root_hwnd, 0)]
     frontier = [(root, 0)]
@@ -131,6 +147,9 @@ def walk(cache: ElementCache, root_hwnd: int, max_nodes: int = 400, max_depth: i
                 try:
                     if k.element.CurrentIsOffscreen:
                         continue
+                    native = k.element.CurrentNativeWindowHandle
+                    if native and w.is_owned_by(native, root_hwnd):
+                        continue
                 except Exception:
                     continue
                 el = cache.put(k, root_hwnd, depth + 1)
@@ -145,10 +164,27 @@ def walk(cache: ElementCache, root_hwnd: int, max_nodes: int = 400, max_depth: i
     return out
 
 
+def window_of(el: Element, at: tuple[int, int] | None = None) -> int:
+    """The top-level window that shows an element (at a point, or its centre), 0 if nothing says, -1 if none does.
+    The list that a combo box opens is a window of its own, though it is walked with the window the box is in. So is
+    the open menu of a WinForms app, whose items name the menu bar as theirs but lie outside it."""
+    try:
+        return _shown_by(el.info.element, at or _rect(el.info).center())
+    except Exception:
+        return 0
+
+
+def _shown_by(element, at: tuple[int, int]) -> int:
+    home = _handle_at(_iuia(), element)
+    if home and not w.window_rect(home).contains(*at):
+        return w.menu_at(home, *at) or -1
+    return w.user32.GetAncestor(home, w.GA_ROOT) or home
+
+
 def by_automation_id(cache: ElementCache, root_hwnd: int, auto_id: str) -> list[Element]:
     """Elements under a top-level window with this automation id, found by UI Automation's own FindAll
-    instead of a walk, which reads each element over COM. Offscreen ones are skipped, as walk skips them.
-    Their depth is not counted (1)."""
+    instead of a walk, which reads each element over COM. Offscreen ones and those in a dialog of the window
+    are skipped, as walk skips them. Their depth is not counted (1)."""
     from pywinauto.uia_defines import IUIA
     iuia = IUIA()
     cond = iuia.iuia.CreatePropertyCondition(iuia.UIA_dll.UIA_AutomationIdPropertyId, auto_id)
@@ -159,10 +195,143 @@ def by_automation_id(cache: ElementCache, root_hwnd: int, auto_id: str) -> list[
         try:
             if e.CurrentIsOffscreen:
                 continue
+            top = _top_window_of(iuia.iuia, e)
+            if not top or w.is_owned_by(top, root_hwnd):
+                continue
         except Exception:
             continue
         out.append(cache.put(UIAElementInfo(e), root_hwnd, 1))
     return out
+
+
+def items_shown_in(menu: int, window: int) -> list:
+    """The items of an open menu (their UI Automation infos) that are listed under the menu bar of its window
+    instead, as in WinForms, which calls those outside the bar offscreen."""
+    from pywinauto.uia_defines import IUIA
+    iuia = IUIA()
+    cond = iuia.iuia.CreatePropertyCondition(iuia.UIA_dll.UIA_ControlTypePropertyId,
+                                             iuia.UIA_dll.UIA_MenuItemControlTypeId)
+    found = UIAElementInfo(window).element.FindAll(iuia.tree_scope["descendants"], cond)
+    infos = [UIAElementInfo(found.GetElement(i)) for i in range(found.Length if found else 0)]
+    shown = w.window_rect(menu)
+    return [i for i in infos if not _rect(i).empty and shown.contains(*_rect(i).center())]
+
+
+def _all_of(root_hwnd: int, kinds: tuple[str, ...], props: tuple[str, ...]) -> list:
+    """Every element of a window, or those of these control types, found and read in one call, however many there
+    are. Its dialogs are listed under it too."""
+    ask, ids = _iuia(), _uia_ids()
+    of = [ask.CreatePropertyCondition(ids.UIA_ControlTypePropertyId, getattr(ids, f"UIA_{kind}ControlTypeId"))
+          for kind in kinds] or [ask.CreateTrueCondition()]
+    read = ask.CreateCacheRequest()
+    for prop in props:
+        read.AddProperty(getattr(ids, f"UIA_{prop}PropertyId"))
+    found = UIAElementInfo(root_hwnd).element.FindAllBuildCache(
+        ids.TreeScope_Descendants, functools.reduce(ask.CreateOrCondition, of), read)
+    return [found.GetElement(i) for i in range(found.Length if found else 0)]
+
+
+def _kind(element) -> str:
+    """The control type of an element from _all_of, in small letters."""
+    from pywinauto.uia_defines import IUIA
+    return IUIA().known_control_type_ids.get(element.CachedControlType, "").lower()
+
+
+def texts_in(element, limit: int = 20) -> list[str]:
+    """What the texts inside a button say. Its own name may be empty, or only that of the object it stands for."""
+    ask, ids = _iuia(), _uia_ids()
+    try:
+        read = ask.CreateCacheRequest()
+        read.AddProperty(ids.UIA_NamePropertyId)
+        # The items of an open menu are inside the one that opened it, with texts of their own.
+        menu = element.CurrentControlType == ids.UIA_MenuItemControlTypeId
+        found = element.FindAllBuildCache(
+            ids.TreeScope_Children if menu else ids.TreeScope_Descendants,
+            ask.CreatePropertyCondition(ids.UIA_ControlTypePropertyId, ids.UIA_TextControlTypeId), read)
+        names = [found.GetElement(i).CachedName or "" for i in range(min(found.Length, limit) if found else 0)]
+    except Exception:  # it has just vanished
+        return []
+    return [name for name in names if name]
+
+
+class Shown(NamedTuple):
+    """A control that keys can press, as UI Automation shows it."""
+    names: tuple[str, ...]  # its own, and what the texts in it say
+    kind: str  # its control type, in small letters
+    key: str = ""  # the character marked on it, "" if none is told
+    alt: bool = False  # it is told as one to press with Alt
+    default: bool | None = None  # whether Enter presses it while another control has the focus; None if nothing says
+    focus: bool = True  # whether it may be the one that has the focus
+    wpf: bool = False  # that toolkit tells every letter, and takes it without Alt in any window
+
+
+_MARKED = re.compile(r"(alt\W+)?(.)", re.IGNORECASE | re.DOTALL)  # "D", "Alt+D", "Alt, D"
+
+
+def shown_buttons(root_hwnd: int, focus: int = 0, timeout_s: float = 3.0) -> list[Shown]:
+    """The enabled buttons, links, check boxes and menu items of a window, also those scrolled out of sight or in a
+    minimized one: they can have the focus too. Left out are classic buttons, which are windows and say more
+    themselves, and menu items that only open a menu. focus: the window in it that has the focus. The reading runs on a
+    thread of its own, so that an app that is slow to answer can't hold the caller up. Raises if it takes too long."""
+    got = []
+
+    def look() -> list[Shown]:
+        kinds = ("Button", "SplitButton", "Hyperlink", "MenuItem", "CheckBox", "RadioButton")
+        found = _all_of(root_hwnd, kinds, ("Name", "ControlType", "IsEnabled", "AccessKey", "AcceleratorKey",
+                                           "FrameworkId", "NativeWindowHandle", "IsExpandCollapsePatternAvailable"))
+        ask, ids = _iuia(), _uia_ids()
+        dialogs = bool(w.owned_windows(root_hwnd))  # their buttons are listed here too, but have their own focus
+        inside = focus not in (0, root_hwnd)
+        out = []
+        for e in found:
+            kind, own, framework = _kind(e), e.CachedNativeWindowHandle or 0, e.CachedFrameworkId or ""
+            opens = kind == "menuitem" and e.GetCachedPropertyValue(ids.UIA_IsExpandCollapsePatternAvailablePropertyId)
+            if not e.CachedIsEnabled or opens or own and bg.is_button_class(own) \
+                    or dialogs and w.is_owned_by(_top_window_of(ask, e), root_hwnd):
+                continue
+            told = (_MARKED.fullmatch(key or "") for key in (e.CachedAccessKey, e.CachedAcceleratorKey))
+            mark = next(filter(None, told), None)
+            key = mark[2] if mark else ""
+            wpf = framework == "WPF"
+            # Of a button that is the default one and has a letter, WPF tells only the letter.
+            default = {"\r": True, "": False}.get(key) if wpf else None
+            # In a page the whole tree is that of its window.
+            has = not inside or framework == "Chrome" or w.in_one_line(own or _handle_at(ask, e), focus)
+            names = (e.CachedName or "", *(texts_in(e) if wpf or not e.CachedName else ()))
+            out.append(Shown(tuple(dict.fromkeys(names)), kind, key.strip("\r\x1b"), bool(mark and mark[1]), default,
+                             has, wpf))
+        return out
+
+    def run() -> None:
+        try:
+            got.append(look())
+        except Exception:  # said below, in the caller's thread
+            pass
+
+    thread = threading.Thread(target=run, name="uia-buttons", daemon=True)
+    thread.start()
+    thread.join(timeout_s)
+    if not got:
+        raise RuntimeError(f"the buttons of window {root_hwnd:#x} could not be read, or not within {timeout_s:g} s")
+    return got[0]
+
+
+def _handle_at(iuia, element) -> int:
+    """The nearest window handle at or above a UI Automation element; 0 when there is none."""
+    e = element
+    for _ in range(64):
+        if not e:
+            return 0
+        if native := e.CurrentNativeWindowHandle:
+            return native
+        e = iuia.RawViewWalker.GetParentElement(e)
+    return 0
+
+
+def _top_window_of(iuia, element) -> int:
+    """The top-level window a UI Automation element is in; 0 when nothing says."""
+    native = _handle_at(iuia, element)
+    return w.user32.GetAncestor(native, w.GA_ROOT) or native
 
 
 def find(elements: list[Element], name: str | None = None, name_re: str | None = None,
@@ -205,37 +374,208 @@ def _wrapper(el: Element):
 # These go through the pattern interfaces, not the control-type wrapper's methods: a wrapper picked for
 # the control type (a ListItem, say) may not have the method, while a missing pattern always raises
 # NoPatternInterfaceError, which the ladder turns into a refusal.
+# What a control answers when it did not do it, so that another method may be tried: not supported (UIA's and .NET's),
+# wrong state, bad argument, access denied, not implemented, no such interface, no default action, call rejected, app
+# busy with another call, call not possible from here.
+REFUSALS = frozenset({0x80040204, 0x80131515, 0x80131509, 0x80070057, 0x80070005, 0x80004001,
+                      0x80004002, 0x80020003, 0x80010001, 0x8001010A, 0x8001010D})
+# A .NET app answers some of them also when the button's own code ran and failed (measured on WinForms), so a press
+# may have done it: not supported, wrong state, bad argument, access denied, not implemented, bad cast.
+RAN_AND_FAILED = frozenset({0x80131515, 0x80131509, 0x80070057, 0x80070005, 0x80004001, 0x80004002})
+UIA_E_ELEMENTNOTENABLED, DISP_E_EXCEPTION = 0x80040200, 0x80020009
+CALL_S = 3.0  # UI Automation may need 2 s by itself to reach an app (measured); a longer call is looked into
+_unread: dict[int, threading.Thread] = {}  # by process: lives as long as nothing can be read from it
+
+
+def unreadable(hwnd: int) -> bool:
+    """Whether an app is still inside a call that was given up (_call). UI Automation reads nothing from it until
+    then, for no program, and whoever tries waits for a minute."""
+    thread = _unread.get(w.app_pid(hwnd))
+    return thread is not None and thread.is_alive()
+
+
+def _call(el: Element, call: Callable[[], object]) -> None:
+    """Make a call that runs the app's own code. Some toolkits come back only when that code is done, which is not
+    before a dialog that it opened is answered. So it isn't waited for once the app takes messages again, and no
+    longer than ANSWER_S if it doesn't: NoAnswer, and the app is unreadable until it has come back."""
+    try:
+        home = _handle_at(_iuia(), el.info.element) or el.root_hwnd  # a busy app would not say it later
+    except Exception:
+        home = getattr(el, "root_hwnd", 0)
+    done, failed = threading.Event(), []
+
+    def run() -> None:
+        try:
+            call()
+        except Exception as e:
+            failed.append(e)
+        done.set()
+        while threading.current_thread() in _unread.values() and w.is_window(home):
+            try:  # the call may have ended only for us
+                _ = UIAElementInfo(home).element.CurrentName
+                break
+            except Exception:
+                time.sleep(1)
+
+    began, thread = time.monotonic(), threading.Thread(target=run, name="uia-call", daemon=True)
+    thread.start()
+    done.wait(CALL_S)
+    while not done.is_set():
+        answers = bg.answers(home, 0.25)
+        if done.wait(0.25):
+            break
+        if answers or time.monotonic() - began >= bg.ANSWER_S:
+            _unread[w.app_pid(home)] = thread
+            raise NoAnswer("the app has taken it and is not done with it, as when a dialog it opened waits for an "
+                           "answer; nothing can be read from it until then" if answers else
+                           f"the app has not answered for {bg.ANSWER_S:g} s")
+    if failed:
+        raise failed[0]
+
+
+def _once(el: Element, call: Callable[[], object], refusals: frozenset[int] = REFUSALS) -> None:
+    """Make the one call of a pattern that changes something."""
+    _answered(lambda: _call(el, call), refusals)
+
+
+def _answered(call: Callable[[], object], refusals: frozenset[int]) -> None:
+    """Make a call. An error the control did not answer with itself (it timed out, the connection broke, the control
+    went away) leaves open whether it did it: NoAnswer."""
+    try:
+        call()
+    except COMError as e:
+        error = e.hresult & 0xFFFFFFFF
+        if error in refusals:
+            raise
+        if error == UIA_E_ELEMENTNOTENABLED:
+            raise bg.Unavailable(f"{bg.GREYED_OUT}, or it can only be read") from e
+        if error == DISP_E_EXCEPTION:  # only an accessible object gives the error of that code with it
+            code = e.details[4] if isinstance(e.details[4], int) else e.hresult
+            raise NoAnswer(f"the control's own code failed (error {code & 0xFFFFFFFF:#x})") from e
+        raise NoAnswer(f"the control gave no proper answer (error {error:#x})") from e
+
+
+def greyed_out(el) -> bool:
+    """Whether a control says that it takes no input now. For one that the app draws, no window can tell."""
+    try:
+        return not el.info.element.CurrentIsEnabled
+    except Exception:  # it is gone, or does not say
+        return False
+
+
+def _read_after(read: Callable[[], object]):
+    """What the control shows after the call, or None: failing to read it is no failure of the call."""
+    try:
+        return read()
+    except COMError:
+        return None
+
+
+def _press(el: Element, call: Callable[[], object]) -> None:
+    _once(el, call, REFUSALS - RAN_AND_FAILED)
+
+
+OBJID_CLIENT, DODEFAULTACTION = 0xFFFFFFFC, -5018
+# What WinForms draws itself; its other classes are built on those of Windows.
+WINFORMS = ("WindowsForms10.Window.", "WindowsForms10.STATIC.")
+
+
+def takes_a_click(el: Element) -> bool:
+    """Whether a control should be clicked rather than invoked. WinForms runs the code of a menu's or tool bar's
+    item inside Invoke, and while a dialog that it opens is there nothing can be read from the app (measured),
+    not even the dialog. After a click it can. An item of a closed menu can only be invoked."""
+    try:
+        home = _handle_at(_iuia(), el.info.element)
+        return w.class_name(home).startswith(WINFORMS) and bg.in_client(window_of(el), *_rect(el.info).center())
+    except Exception:
+        return False
+
+
+def default_action(hwnd: int) -> None:
+    """Press a .NET push button by the default action of its accessible object. The button message does nothing to one
+    that never takes the focus, as on a keypad on screen. Invoke presses it, but then nothing can be read from the app
+    while a dialog that the button opened waits for its answer (measured)."""
+    import comtypes  # not before pywinauto, see COMError
+    from comtypes.automation import IDispatch
+
+    def press() -> None:
+        comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
+        try:
+            button = ctypes.POINTER(IDispatch)()
+            try:
+                ctypes.oledll.oleacc.AccessibleObjectFromWindow(wt.HWND(hwnd), wt.DWORD(OBJID_CLIENT),
+                                                                ctypes.byref(IDispatch._iid_), ctypes.byref(button))
+            except OSError as e:
+                raise bg.BackgroundUnsupported(f"the button has no accessible object ({e})") from e
+            button.Invoke(DODEFAULTACTION, 0)
+            del button
+        finally:
+            comtypes.CoUninitialize()
+
+    with bg.without_their_keys(hwnd):
+        _answered(lambda: bg.in_app(hwnd, press, 0.25), REFUSALS - RAN_AND_FAILED)
+
+
 def invoke(el: Element) -> None:
-    _wrapper(el).iface_invoke.Invoke()
+    _press(el, _wrapper(el).iface_invoke.Invoke)
 
 
-def toggle(el: Element) -> str:
+def toggle(el: Element) -> str | None:
     iface = _wrapper(el).iface_toggle
-    iface.Toggle()
-    return str(iface.CurrentToggleState)
+    _press(el, iface.Toggle)
+    return _read_after(lambda: str(iface.CurrentToggleState))
 
 
 def select(el: Element) -> None:
-    _wrapper(el).iface_selection_item.Select()
+    _press(el, _wrapper(el).iface_selection_item.Select)
 
 
 def set_value(el: Element, value: str) -> None:
-    _wrapper(el).iface_value.SetValue(value)
+    iface = _wrapper(el).iface_value
+    _once(el, lambda: iface.SetValue(value))
 
 
-def set_range_value(el: Element, value: float) -> float:
+def set_range_value(el: Element, value: float) -> float | None:
     """Set a slider's or spinner's number through RangeValue and return what it reads back. A number
     outside its range raises ValueError naming the range."""
     rv = _wrapper(el).iface_range_value
     lo, hi = rv.CurrentMinimum, rv.CurrentMaximum
     if not lo <= value <= hi:
         raise ValueError(f"{value:g} is outside this control's range, {lo:g} to {hi:g}")
-    rv.SetValue(value)
-    return rv.CurrentValue
+    _once(el, lambda: rv.SetValue(value))
+    return _read_after(lambda: rv.CurrentValue)
 
 
 def focus(el: Element) -> None:
-    el.info.element.SetFocus()
+    _call(el, el.info.element.SetFocus)  # the control that loses it may check its text and open a dialog
+
+
+def control_window(el) -> int:
+    """The window that a control is itself, to which its keys go. 0 if the app draws it in another one, if it is in a
+    window of its own, such as an open list, and in a browser, where keys take another way."""
+    own, top = getattr(getattr(el, "info", None), "handle", None) or 0, getattr(el, "root_hwnd", 0)
+    return own if own not in (0, top) and bg.root_of(own) == top and not bg.is_chromium(own) else 0
+
+
+def give_focus(el: Element) -> None:
+    """Give an element the focus for keys that are sent to it. A control that is a window gets it inside its app, which
+    stays where it is, and keeps it. For any other, UI Automation brings the app in front, and the app has lost the
+    focus again as soon as the person's window is back there."""
+    own = control_window(el)
+    try:
+        if own and el.info.element.CurrentIsKeyboardFocusable and bg.give_focus(own, el.info.control_type or ""):
+            return
+    except bg.BackgroundUnsupported:
+        pass  # nobody may join its thread
+    focus(el)
+
+
+def has_focus(el: Element) -> bool:
+    """Whether an element says that it has the keyboard focus. In a window behind others many never do."""
+    try:
+        return bool(el.info.element.CurrentHasKeyboardFocus)
+    except Exception:
+        return False
 
 
 def activate(hwnd: int) -> None:
@@ -281,6 +621,11 @@ def read(el: Element) -> dict:
 def _iuia():
     from pywinauto.uia_defines import IUIA
     return IUIA().iuia
+
+
+def _uia_ids():
+    from pywinauto.uia_defines import IUIA
+    return IUIA().UIA_dll
 
 
 def _probe(elem) -> dict | None:
@@ -333,42 +678,68 @@ def any_password(root_hwnd: int, max_nodes: int = 3000) -> bool | None:
         return None
 
 
-def element_in_window_at(root_hwnd: int, x: int, y: int, max_nodes: int = 3000) -> dict | None:
-    """The smallest element of a window's own tree containing (x, y), even if the window is covered."""
-    best, best_area = None, None
+# What a click on anything drawn inside it presses, such as the picture on a button.
+PUSHED = frozenset({"button", "splitbutton", "hyperlink", "menuitem"})
+
+
+def element_in_window_at(root_hwnd: int, x: int, y: int) -> dict | None:
+    """The smallest element of a window's own tree containing (x, y), even if the window is covered, by a
+    dialog of its own too: windows.app_window_at says which of an app's windows a click there is for. An
+    open combo box's list is in the tree but is a window by itself, which such a click does not reach. "pressed" is
+    what the smallest button, link or menu item there says: its name and the texts in it, [] if there is none."""
     try:
-        for root in roots_for_window(root_hwnd):
-            for el in walk(ElementCache(), root, max_nodes=max_nodes):
-                try:
-                    r = _rect(el.info)
-                except Exception:
-                    continue
-                if el.depth == 0 or not r.contains(x, y):
-                    continue
-                area = r.width * r.height
-                if best_area is None or area < best_area:
-                    best, best_area = el, area
+        under = []
+        for n, e in enumerate(_all_of(root_hwnd, (), ("ControlType", "BoundingRectangle", "IsOffscreen"))):
+            r = e.CachedBoundingRectangle
+            rect = Rect(r.left, r.top, r.right, r.bottom)
+            if not e.CachedIsOffscreen and rect.contains(x, y):
+                under.append((rect.width * rect.height, n, e))
+        best, pressed = None, []
+        for _, _, e in sorted(under):
+            if (best is None or _kind(e) in PUSHED) and _shown_by(e, (x, y)) in (root_hwnd, 0):
+                best = best or _probe(e)
+                if _kind(e) in PUSHED:
+                    pressed = _says(e)
+                    break
+        return None if best is None else {**best, "pressed": pressed}
     except Exception:
         return None
-    if best is None:
-        return None
-    info = best.info
-    return {"name": info.name or "", "type": info.control_type or "", "pid": info.process_id,
-            "password": _is_password(info)}
+
+
+def _says(element) -> list[str]:
+    return [element.CurrentName or "", *texts_in(element)]
 
 
 def focused_info() -> dict | None:
-    """Name, control type, pid and IsPassword of the element with keyboard focus; None if unknown."""
+    """Name, control type, pid and IsPassword of the element with keyboard focus, and of a button or the like what the
+    texts in it say; None if unknown."""
     try:
-        return _probe(_iuia().GetFocusedElement())
+        e = _iuia().GetFocusedElement()
+        found = _probe(e)
+        if found and found["type"].lower() in PUSHED | {"checkbox", "radiobutton"}:  # a document may hold thousands
+            found["texts"] = texts_in(e)
+        return found
     except Exception:
         return None
 
 
 def info_at_point(x: int, y: int) -> dict | None:
-    """The UIA element under a screen point; None if unknown (e.g. canvas apps)."""
+    """The UIA element under a screen point; None if unknown (e.g. canvas apps). "pressed" as for
+    element_in_window_at: the element itself or one of the few around it."""
     try:
         from ctypes.wintypes import POINT
-        return _probe(_iuia().ElementFromPoint(POINT(x, y)))
+        iuia = _iuia()
+        e = iuia.ElementFromPoint(POINT(x, y))
+        if (found := _probe(e)) is None:
+            return None
+        around, found["pressed"] = found, []
+        for _ in range(6):
+            if around["type"].lower() in PUSHED:
+                found["pressed"] = _says(e)
+                break
+            e = iuia.ControlViewWalker.GetParentElement(e)
+            if (around := _probe(e)) is None:
+                break
+        return found
     except Exception:
         return None

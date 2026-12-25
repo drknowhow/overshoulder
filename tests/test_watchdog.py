@@ -34,8 +34,9 @@ def test_never_resumes_a_panic():
     s = WatchdogState(idle_resume_s=5)
     s.on_physical_input(100.0)
     s.decide(101.0, DRIVING)
-    assert s.decide(200.0, {"paused": "panic hotkey; an operator must resume", "active": None}) is None
-    assert s.decide(300.0, {"paused": HUMAN_REASON, "active": None}) is None
+    panic = "panic hotkey; an operator must resume"
+    assert s.decide(101.5, {"paused": panic, "pauses": {"panic": panic}, "active": None}) is None
+    assert s.decide(200.0, {"paused": panic, "pauses": {"panic": panic}, "active": None}) is None
 
 
 def test_daemon_unreachable_changes_nothing():
@@ -49,6 +50,13 @@ def test_parse_hotkey_requires_a_modifier():
     assert vk == ord("P") and mods & 0x3 == 0x3
     with pytest.raises(ValueError):
         parse_hotkey("p")
+
+
+@pytest.mark.parametrize("wrong", ["ctrl+a+p", "ctrl+win+p", "ctrl+p+win", "alt+win", "win+p", "ctrl+alt"])
+def test_a_panic_key_that_windows_would_take_as_another_is_refused(wrong):
+    """RegisterHotKey fires on exactly the keys it is given, so none may be left out in silence."""
+    with pytest.raises(ValueError, match="any of ctrl, alt and shift.* and one other key"):
+        parse_hotkey(wrong)
 
 
 def test_the_agents_pointer_shows_its_last_action_point_for_a_while():

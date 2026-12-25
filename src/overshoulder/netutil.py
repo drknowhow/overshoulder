@@ -17,8 +17,10 @@ class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
 
 
 _OPENER = urllib.request.build_opener(_RefuseRedirects)
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}), _RefuseRedirects)
 
 
-def urlopen(req: urllib.request.Request, timeout: float):
-    """urllib.request.urlopen, except that a redirect is an HTTPError instead of being followed."""
-    return _OPENER.open(req, timeout=timeout)
+def urlopen(req: urllib.request.Request, timeout: float, direct: bool = False):
+    """urllib.request.urlopen, except that a redirect is an HTTPError instead of being followed. direct: past any
+    proxy, for what must not leave this PC."""
+    return (_DIRECT if direct else _OPENER).open(req, timeout=timeout)

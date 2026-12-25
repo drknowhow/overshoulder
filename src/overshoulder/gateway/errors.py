@@ -65,6 +65,7 @@ class Narrowed(GatewayError):
 
 
 class ApprovalRequired(GatewayError):
+    """The action turned out to need the person's Yes when it was too late to ask for it. Nothing was sent."""
     code = "approval_required"
 
 
@@ -93,6 +94,26 @@ class TargetChanged(GatewayError):
 
 class VerifyFailed(GatewayError):
     code = "verify_failed"
+
+
+class NoAnswer(GatewayError):
+    """The action was sent to the app once, and nothing says whether it took effect. No other method follows it,
+    and whoever asked has to look before asking again."""
+    code = "no_answer"
+
+
+class AppBusy(GatewayError):
+    """The app is not answering, so nothing was sent to it."""
+    code = "app_busy"
+
+    def __init__(self, why: str, then: str = "Wait, then look again"):
+        super().__init__(f"the app is busy: {why}, so nothing was sent to it. {then}")
+
+
+class Unavailable(GatewayError):
+    """A person could not use the control now either: it is disabled, a dialog has to be answered first, or another
+    control keeps the focus. So the action did nothing to it, and no other method may get past that."""
+    code = "unavailable"
 
 
 class NeedsRealInput(GatewayError):

@@ -111,7 +111,12 @@ def test_typing_goes_straight_to_the_method_that_worked(env, monkeypatch):  # no
 
 def test_a_method_tried_last_is_still_tried(env, monkeypatch):  # noqa: F811
     calls, p = env
-    _typing(monkeypatch, calls, ["x", "x", "xy"])  # posted characters never arrive
+    _typing(monkeypatch, calls, ["x", "xy"])
+
+    def reaches_nothing(*a, **k):
+        raise A.bg.BackgroundUnsupported("no such window")
+
+    monkeypatch.setattr(A.bg, "post_text", reaches_nothing)
     prof = _prof()
     _way(prof, "type@focus.replace_selection", 0, 2)
     ladder = A.Ladder(FakeScope(), p, "background", order=lambda r: hints.order(prof, "type", "focus", r))
@@ -138,7 +143,7 @@ def test_a_press_skips_ahead_of_a_pattern_the_app_lacks(env, monkeypatch):  # no
 
     def no_invoke(el):
         calls.append("uia_invoke")
-        raise RuntimeError("no invoke pattern")
+        raise A.uia.NoPatternInterfaceError
 
     monkeypatch.setattr(A.uia, "invoke", no_invoke)
     monkeypatch.setattr(A.uia, "toggle", calls.hook("uia_toggle"))
@@ -183,7 +188,7 @@ def svc(tmp_path, monkeypatch):
         def __init__(self, scope_, p, method, order=None):
             self.order = order
 
-        def type_text(self, el, text):
+        def type_text(self, el, text, target):
             orders.append(self.order(["replace_selection", "posted_chars"]) if self.order else None)
             return Done()
 

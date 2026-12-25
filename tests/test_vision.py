@@ -69,7 +69,7 @@ def test_not_there_is_none_and_no_box_is_an_error():
 def test_the_local_model_is_asked_to_unload_after_five_idle_minutes(monkeypatch):
     sent = {}
 
-    def post(url, payload, headers=None, timeout=0):
+    def post(url, payload, headers=None, timeout=0, direct=False):
         sent.update(url=url, payload=payload)
         return {"message": {"content": '{"bbox_2d": [0, 0, 500, 500]}'}}
 
@@ -85,7 +85,7 @@ def test_the_local_model_is_asked_to_unload_after_five_idle_minutes(monkeypatch)
 def test_a_cloud_model_gets_the_image_as_a_data_url_and_the_key(monkeypatch):
     sent = {}
 
-    def post(url, payload, headers=None, timeout=0):
+    def post(url, payload, headers=None, timeout=0, direct=False):
         sent.update(url=url, payload=payload, headers=headers)
         return {"choices": [{"message": {"content": '{"bbox_2d": [500, 0, 1000, 1000]}'}}]}
 
@@ -138,6 +138,49 @@ def test_a_real_http_round_trip_and_a_server_error():
     finally:
         server.shutdown()
     assert seen == ["m", "missing"]
+
+
+def test_a_picture_for_the_model_on_this_pc_goes_through_no_proxy(monkeypatch):
+    """The settings page says nothing is sent anywhere, and a proxy is another PC."""
+    from overshoulder import netutil
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):  # the model on this PC, and the proxy for the cloud's
+        def do_POST(self):  # noqa: N802
+            self.rfile.read(int(self.headers["Content-Length"]))
+            seen.append(self.path)
+            box = '{"bbox_2d": null}'
+            out = json.dumps({"message": {"content": box}, "choices": [{"message": {"content": box}}]}).encode()
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(out)
+
+        def log_message(self, *a):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    here = f"http://127.0.0.1:{server.server_port}"
+    img = Image.new("RGB", (40, 40))
+
+    def proxy(url):
+        for name in ("HTTP_PROXY", "http_proxy"):
+            monkeypatch.setenv(name, url)
+        # An opener keeps the proxies there were when it was made, which for this one is at the start.
+        monkeypatch.setattr(netutil, "_OPENER", urllib.request.build_opener(netutil._RefuseRedirects))
+
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    try:
+        proxy("http://127.0.0.1:9")  # nothing answers there
+        model = vision.OllamaLocator(here)
+        assert model.locate(img, "x") is None
+        model.unload()
+        proxy(here)
+        assert vision.CloudLocator("http://cloud.example/v1", "m").locate(img, "x") is None
+    finally:
+        server.shutdown()
+    assert seen == ["/api/chat", "/api/generate", "http://cloud.example/v1/chat/completions"]
 
 
 def test_nothing_is_asked_unless_a_model_is_chosen():

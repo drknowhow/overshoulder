@@ -611,7 +611,8 @@ def render(rec_dir: Path, actions: list[dict] | None = None, out_dir: Path | Non
             lines.append(f"\n   ![Step {s.n}]({saved[s.n]})\n")
     if mark.markdown():
         lines += ["", "---", "", mark.markdown()]
-    (out / "steps.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    # Apps cut names in the middle of an emoji, and half of one has no UTF-8.
+    (out / "steps.md").write_text("\n".join(lines) + "\n", encoding="utf-8", errors="replace")
     shown = {s.id: s for s in steps}
     (out / "steps.json").write_text(json.dumps(
         [_step_record(s, shown.get(s.id), track, saved, fast) for s in all_steps], indent=1), encoding="utf-8")

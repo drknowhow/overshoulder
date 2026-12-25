@@ -47,6 +47,7 @@ def servers():
 
     class Redirect(BaseHTTPRequestHandler):
         def do_GET(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))  # else closing may break the answer off
             self.send_response(302)
             self.send_header("Location", f"http://127.0.0.1:{sink.server_port}/stolen")
             self.end_headers()
@@ -64,10 +65,12 @@ def servers():
         s.shutdown()
 
 
-def test_the_vision_key_is_not_sent_on_a_redirect(servers):
+@pytest.mark.parametrize("direct", [False, True])
+def test_neither_the_vision_key_nor_the_picture_follows_a_redirect(servers, direct):
+    """direct: the picture is for the model on this PC, and must not leave it."""
     url, seen = servers
     with pytest.raises(vision.VisionError):
-        vision._post_json(url, {"x": 1}, headers={"Authorization": "Bearer secret-key"}, timeout=5)
+        vision._post_json(url, {"x": 1}, headers={"Authorization": "Bearer secret-key"}, timeout=5, direct=direct)
     assert seen == []
 
 

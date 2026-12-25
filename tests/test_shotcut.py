@@ -120,6 +120,16 @@ def test_the_project_has_the_recording_the_annotations_and_the_narration(tmp_pat
                                           "color": "#2563EB"}]
 
 
+def test_a_marker_with_half_an_emoji_in_it_leaves_a_project_that_opens(tmp_path):
+    """A marker is a step's caption, with the control's name as the app cut it."""
+    t = sc.Timeline()
+    t.frame(0, FULL)
+    t.marker(0, "1. Click Party \ud83c")
+    path = sc.write(tmp_path / "tutorial.mlt", size=(320, 312), fps=10, timeline=t, clean_frames=1, narration=False)
+    marks = ET.parse(path).getroot().find("tractor/properties[@name='shotcut:markers']")
+    assert [props(m)["text"] for m in marks] == ["1. Click Party ?"]
+
+
 def test_a_zoomed_clip_keys_its_filter_from_the_clip_start_inside_a_whole_file_producer(tmp_path):
     root = ET.parse(_project(tmp_path)).getroot()
     prods = {p.get("id"): p for p in root.findall("producer")}

@@ -33,7 +33,8 @@ def daemon(tmp_path, monkeypatch):
     d = Daemon(Service(gateway_for_tests(tmp_path), shots_dir=tmp_path / "shots"))
     port = _free_port()
     app = d.build().streamable_http_app(host="127.0.0.1")
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning",
+                                           timeout_graceful_shutdown=1))  # a client may still be connected
     t = threading.Thread(target=server.run, daemon=True)
     t.start()
     for _ in range(100):
@@ -135,8 +136,36 @@ def test_operator_endpoints_need_the_operator_key(daemon):
     assert body["status"]["paused"]
 
 
+HALF = "Party \ud83c"  # apps cut names in the middle of an emoji
+
+
+@pytest.mark.parametrize("tool, args", [("act", {"action": "click", "ref": "e1"}), ("annotate", {"recording": "r"})])
+def test_the_agent_gets_its_answer_with_half_an_emoji_in_it(daemon, monkeypatch, tool, args):
+    """Without one it would take a click that is done for one that failed, and send it again."""
+    d, port, token = daemon
+    monkeypatch.setattr(d, "lease_for", lambda token: "lease")
+    monkeypatch.setattr(d.svc, tool, lambda *a, **k: {"ok": True, HALF: [{"name": HALF, "n": 1, "x": None}]})
+    assert call(port, token, tool, args) == {"ok": True, "Party \ufffd": [{"name": "Party \ufffd", "n": 1, "x": None}]}
+
+
+@pytest.mark.parametrize("verb", ["status", "panic", "beat"])
+def test_the_watchdog_gets_its_answer_with_half_an_emoji_in_the_windows_title(daemon, monkeypatch, verb):
+    from overshoulder.watchdog import Operator
+    d, port, _ = daemon
+    status = d.gw.status
+    monkeypatch.setattr(d.gw, "status", lambda: {**status(), "active": {"scope": {"title": HALF}}})
+    op = Operator(port, d.operator_key)
+    if verb == "status":
+        got = op._req("status", method="GET")
+    elif verb == "panic":
+        got = op.panic("panic key")["status"]
+    else:
+        got = op._req("beat", {"hotkey": "ctrl+alt+p", "held": True, "age_s": 0.0, "pid": 1})["status"]
+    assert got["active"]["scope"]["title"] == "Party \ufffd"
+
+
 def test_answered_status_polls_stay_out_of_the_access_log(tmp_path, monkeypatch):
-    """The watchdog polls /operator/status every 250 ms; logging each one grew serve.log by ~22 MB a day."""
+    """The watchdog sends its sign of life every 250 ms; logging each one grew serve.log by ~22 MB a day."""
     import logging
 
     import uvicorn
@@ -176,11 +205,15 @@ def test_answered_status_polls_stay_out_of_the_access_log(tmp_path, monkeypatch)
         assert any("/operator/status" in x and x.endswith("200") for x in lines), lines  # the capture works
         quiet_status_polls()
         lines.clear()
+        beat = json.dumps({"hotkey": "ctrl+alt+p", "held": True, "age_s": 0, "pid": 1}).encode()
         get("/operator/status", key)
+        get("/operator/beat", key, beat)
         get("/operator/status")  # refused: still logged
+        get("/operator/beat", None, beat)
         get("/operator/resume", {**key, "content-type": "application/json"}, b"{}")
-        assert not any("/operator/status" in x and x.endswith("200") for x in lines), lines
-        assert any("/operator/status" in x and x.endswith("403") for x in lines), lines
+        assert not any(x.endswith("200") and "/operator/resume" not in x for x in lines), lines
+        for path in ("/operator/status", "/operator/beat"):
+            assert any(path in x and x.endswith("403") for x in lines), lines
         assert any("/operator/resume" in x for x in lines), lines
     finally:
         access.removeHandler(handler)
@@ -188,6 +221,33 @@ def test_answered_status_polls_stay_out_of_the_access_log(tmp_path, monkeypatch)
             access.removeFilter(f)
         server.should_exit = True
         t.join(timeout=10)
+
+
+def test_a_gateway_takes_its_port_before_anything_else_starts(tmp_path, monkeypatch):
+    """One that finds it taken must not have asked the person about changed settings by then."""
+    from overshoulder import cli, server
+
+    class Started(Exception):
+        pass
+
+    def start(port):
+        for address in ("127.0.0.1", "127.0.0.2"):
+            for option in (socket.SO_EXCLUSIVEADDRUSE, socket.SO_REUSEADDR):
+                with socket.socket() as other, pytest.raises(OSError):
+                    other.setsockopt(socket.SOL_SOCKET, option, 1)
+                    other.bind((address, port))
+        raise Started
+
+    monkeypatch.setattr(server, "Daemon", start)
+    with pytest.raises(Started):
+        server.serve(_free_port())
+    with socket.socket() as other:
+        other.bind(("127.0.0.1", 0))
+        other.listen()
+        port = other.getsockname()[1]
+        with pytest.raises(SystemExit) as ended:
+            cli.main(["--port", str(port), "serve"])
+    assert f"port {port}" in ended.value.code and "still runs" in ended.value.code
 
 
 def test_foreign_host_header_is_rejected(daemon):

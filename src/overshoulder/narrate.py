@@ -89,7 +89,7 @@ def command(template: str) -> Engine:
         paths = []
         for i, line in enumerate(lines):
             text_file, out = work / f"line-{i:03d}.txt", work / f"line-{i:03d}.out.wav"
-            text_file.write_text(line, encoding="utf-8")
+            text_file.write_text(line, encoding="utf-8", errors="replace")  # half an emoji, where an app cut a name
             run = subprocess.run(template.format(text_file=f'"{text_file}"', out=f'"{out}"'), shell=True,
                                  capture_output=True, text=True, creationflags=NO_WINDOW, timeout=300)
             if run.returncode != 0 or not out.exists():
@@ -189,7 +189,7 @@ def write_srt(path: Path, cues: list[tuple[float, float, str]]) -> None:
         ms = int(round(t * 1000))
         return f"{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}"
     blocks = [f"{i}\n{ts(a)} --> {ts(b)}\n{text}\n" for i, (a, b, text) in enumerate(cues, 1)]
-    path.write_text("\n".join(blocks), encoding="utf-8")
+    path.write_text("\n".join(blocks), encoding="utf-8", errors="replace")
 
 
 def mux(video: Path, audio: Path, out: Path) -> None:

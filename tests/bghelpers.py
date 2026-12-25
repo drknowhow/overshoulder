@@ -3,17 +3,31 @@ counter, and launching apps without activating them."""
 
 import ctypes
 import ctypes.wintypes as wt
+import json
 import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 user32.GetForegroundWindow.restype = wt.HWND
 
 
+def live_service(tmp_path, **kw):
+    """A Service whose agents work on real windows, with every check but one: on CI's machine all programs run
+    elevated, and an agent may not touch those."""
+    from overshoulder.gateway.core import gateway_for_tests
+    from overshoulder.service import Service
+    s = Service(gateway_for_tests(tmp_path, **kw), shots_dir=tmp_path / "shots")
+    s.gw.checks.not_elevated = lambda pid: None
+    return s
+
+
 class InjectedCounter:
-    """Counts injected vs physical mouse/keyboard events with low-level hooks on their own thread."""
+    """Counts injected vs physical mouse/keyboard events with low-level hooks on their own thread. The key that
+    no keyboard has, with which a window is brought back in front, reaches no app and counts as neither."""
 
     def __init__(self):
         self.injected = 0
@@ -23,13 +37,17 @@ class InjectedCounter:
         ready.wait(5)
 
     def _run(self, ready):
-        from overshoulder.watchdog import HOOKPROC, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT
+        from overshoulder.driver.background import VK_UNASSIGNED
+        from overshoulder.driver.person import HOOKPROC, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT
 
         def make(struct, flag):
             @HOOKPROC
             def proc(n, wp, lp):
                 if n == 0:
-                    if ctypes.cast(lp, ctypes.POINTER(struct)).contents.flags & flag:
+                    event = ctypes.cast(lp, ctypes.POINTER(struct)).contents
+                    if getattr(event, "vkCode", 0) == VK_UNASSIGNED:
+                        pass
+                    elif event.flags & flag:
                         self.injected += 1
                     else:
                         self.physical += 1
@@ -162,3 +180,129 @@ def simulate_person(seconds: float):
     the person's input, because it is not ours; low-level hooks see it as injected."""
     import sys
     return subprocess.Popen([sys.executable, "-c", PERSON_SCRIPT, str(seconds)])
+
+
+class Win32App:
+    """One of the test apps in win32app.py, its window handles and what it said happened to it."""
+
+    def __init__(self, *args):
+        self.on_desk = args[0] in ("letter", "jumper")
+        self._start([sys.executable, str(Path(__file__).with_name("win32app.py")), *map(str, args)])
+
+    def _start(self, command: list[str]) -> None:
+        self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                     creationflags=subprocess.CREATE_NO_WINDOW)
+        self.hwnd = json.loads(self.proc.stdout.readline())
+        self.said: list[str] = []
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self) -> None:
+        for line in self.proc.stdout:
+            self.said.append(line.strip())
+
+    @property
+    def pressed(self) -> list[str]:
+        return [x.removeprefix("pressed ") for x in list(self.said) if x.startswith("pressed ")]
+
+    def wait_pressed(self, n: int = 1, timeout: float = 5.0) -> list[str]:
+        end = time.monotonic() + timeout
+        while len(self.pressed) < n and time.monotonic() < end:
+            time.sleep(0.02)
+        time.sleep(0.1)  # a second press would follow at once
+        return self.pressed
+
+    def order(self, line: str) -> None:
+        self.proc.stdin.write(line + "\n")
+        self.proc.stdin.flush()
+
+    def busy(self, seconds: float) -> None:
+        """Keep the app's window thread busy, as a long calculation would."""
+        self.order(f"busy {seconds}")
+        time.sleep(0.2)
+
+    def text(self) -> str:
+        """What its text field holds."""
+        buf = ctypes.create_unicode_buffer(5000)
+        user32.SendMessageW(wt.HWND(self.hwnd["edit"]), 0x0D, 5000, buf)  # WM_GETTEXT
+        return buf.value
+
+    def wait_idle(self) -> None:
+        """Wait until its window thread has handled everything it was sent."""
+        user32.SendMessageW(wt.HWND(self.hwnd["main"]), 0, 0, 0)
+        time.sleep(0.3)  # posted messages come after sent ones
+
+    def __enter__(self) -> "Win32App":
+        return self
+
+    def __exit__(self, exc_type, *exc) -> None:
+        front = user32.GetForegroundWindow() or 0
+        self.proc.stdin.close()
+        try:
+            self.proc.wait(6)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+        assert exc_type or self.on_desk or front not in self.hwnd.values(), "the test app took the foreground"
+
+
+class NetApp(Win32App):
+    """The WinForms app in netapp.cs, compiled into `folder` with the compiler that is part of Windows."""
+
+    SOURCE, USES = "netapp.cs", ()
+    FRAMEWORK = Path(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319")
+    COMPILER = FRAMEWORK / "csc.exe"
+
+    def __init__(self, folder: Path, *args):
+        self.on_desk = "on desk" in args
+        exe = folder / Path(self.SOURCE).with_suffix(".exe")
+        if not exe.exists():
+            subprocess.run([self.COMPILER, "/nologo", f"/out:{exe}",
+                            *(f"/r:{self.FRAMEWORK / dll}" for dll in self.USES),
+                            Path(__file__).with_name(self.SOURCE)],
+                           check=True, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        self._start([str(exe), *args])
+
+    def press_done(self) -> None:
+        user32.PostMessageW(wt.HWND(self.hwnd["done"]), 0xF5, 0, 0)  # BM_CLICK
+
+
+class WpfApp(NetApp):
+    """The WPF app in wpfapp.cs."""
+
+    SOURCE = "wpfapp.cs"
+    USES = (r"WPF\PresentationFramework.dll", r"WPF\PresentationCore.dll", r"WPF\WindowsBase.dll", "System.Xaml.dll")
+
+    def focus(self, name: str) -> None:
+        """Have it give a control the focus itself, which leaves its window behind the person's."""
+        order, before = f"focus {name}", self.said.count(f"focus {name}")
+        self.order(order)
+        end = time.monotonic() + 5
+        while self.said.count(order) == before:
+            assert time.monotonic() < end, f"no answer to {order!r}"
+            time.sleep(0.01)
+
+
+class Hands:
+    """The person at the keyboard and mouse: a process of its own (hands.py), so nothing it does looks like ours."""
+
+    def __init__(self):
+        self.proc = subprocess.Popen([sys.executable, str(Path(__file__).with_name("hands.py"))],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                     creationflags=subprocess.CREATE_NO_WINDOW)
+
+    def start(self, **order) -> None:
+        self.proc.stdin.write(json.dumps(order) + "\n")
+        self.proc.stdin.flush()
+
+    def done(self) -> None:
+        assert self.proc.stdout.readline().strip() == "done"
+
+    def do(self, **order) -> None:
+        self.start(**order)
+        self.done()
+
+    def __enter__(self) -> "Hands":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.proc.stdin.close()
+        self.proc.wait(20)

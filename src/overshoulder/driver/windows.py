@@ -13,16 +13,22 @@ dwmapi = ctypes.windll.dwmapi
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 DWMWA_EXTENDED_FRAME_BOUNDS = 9
 DWMWA_CLOAKED = 14
-GA_ROOTOWNER = 3
+GA_PARENT, GA_ROOTOWNER = 1, 3
 GW_OWNER = 4
+GWL_STYLE, GWL_EXSTYLE = -16, -20
+WS_POPUP, WS_CAPTION, WS_EX_TOPMOST = 0x80000000, 0x00C00000, 0x8
+CLICK_THROUGH = 0x80000 | 0x20  # WS_EX_LAYERED with WS_EX_TRANSPARENT: the mouse goes to what is under it
 
 user32.GetForegroundWindow.restype = wt.HWND
 user32.GetAncestor.restype = wt.HWND
 user32.GetAncestor.argtypes = [wt.HWND, wt.UINT]
 user32.GetWindow.restype = wt.HWND
 user32.GetWindow.argtypes = [wt.HWND, wt.UINT]
+user32.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
 user32.IsWindow.argtypes = [wt.HWND]
+user32.IsChild.argtypes = [wt.HWND, wt.HWND]
 user32.IsWindowVisible.argtypes = [wt.HWND]
+user32.IsWindowEnabled.argtypes = [wt.HWND]
 user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
 user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
 user32.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
@@ -75,6 +81,27 @@ def is_window(hwnd: int) -> bool:
     return bool(user32.IsWindow(hwnd))
 
 
+def app_pid(hwnd: int) -> int:
+    """The process of the app a window shows: for a Store app not the one that frames all of them."""
+    return hosted_app_pid(hwnd) or pid_of(hwnd)
+
+
+def is_shown(hwnd: int) -> bool:
+    """The window exists and is shown (it may still be covered, minimized or off screen)."""
+    return bool(user32.IsWindow(hwnd) and user32.IsWindowVisible(hwnd))
+
+
+def closed_to_input(hwnd: int) -> int:
+    """The disabled window that keeps a person's mouse and keys away from a control: the control itself, which apps show
+    greyed out, or one that it is in, as the window of an app is while a dialog waits for an answer. 0 if there is
+    none. Messages from another program get through all the same."""
+    while hwnd and is_window(hwnd):
+        if not user32.IsWindowEnabled(hwnd):
+            return hwnd
+        hwnd = user32.GetAncestor(hwnd, GA_PARENT) or 0
+    return 0
+
+
 def pid_of(hwnd: int) -> int:
     pid = wt.DWORD()
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
@@ -119,6 +146,28 @@ def root_owner(hwnd: int) -> int:
     return user32.GetAncestor(hwnd, GA_ROOTOWNER) or 0
 
 
+def is_owned_by(hwnd: int, owner: int) -> bool:
+    """Whether hwnd is a dialog or popup of owner: its own owner, or that one's, and so on, is owner. A child
+    window (a control) has no owner, and neither has the list a combo box opens."""
+    h = hwnd
+    for _ in range(32):
+        h = user32.GetWindow(h, GW_OWNER) or 0
+        if not h or h == owner:
+            return bool(h)
+    return False
+
+
+def in_one_line(a: int, b: int) -> bool:
+    """Whether two windows are the same, or one lies in the other."""
+    return a in (0, b) or bool(user32.IsChild(a, b) or user32.IsChild(b, a))
+
+
+def shown_owner(hwnd: int) -> int:
+    """The window that owns this one, or 0. Some programs give their main window an owner that shows nothing."""
+    owner = user32.GetWindow(hwnd, GW_OWNER) or 0
+    return owner if owner and is_shown(owner) and not window_rect(owner).empty else 0
+
+
 def foreground() -> int:
     return user32.GetForegroundWindow() or 0
 
@@ -143,6 +192,12 @@ def process_identity(pid: int) -> tuple[int, str] | None:
         return ((c.hi << 32) | c.lo, path)
     finally:
         kernel32.CloseHandle(h)
+
+
+def program_of(pid: int) -> str:
+    """The image file name of a process, such as "notepad.exe", or "" if it is gone or can't be read."""
+    ident = process_identity(pid) if pid else None
+    return ident[1].rsplit("\\", 1)[-1] if ident else ""
 
 
 def _enum_children(hwnd: int) -> list[int]:
@@ -187,10 +242,8 @@ def top_windows() -> list[WindowInfo]:
         if user32.IsWindowVisible(h) and not is_cloaked(h) and not user32.GetWindow(h, GW_OWNER):
             t = title(h)
             if t:
-                pid = hosted_app_pid(h) or pid_of(h)
-                ident = process_identity(pid)
-                exe = ident[1].rsplit("\\", 1)[-1] if ident and ident[1] else ""
-                out.append(WindowInfo(h, t, class_name(h), pid, exe, frame_bounds(h)))
+                pid = app_pid(h)
+                out.append(WindowInfo(h, t, class_name(h), pid, program_of(pid), frame_bounds(h)))
         return True
 
     user32.EnumWindows(_cb, 0)
@@ -210,6 +263,63 @@ def visible_windows() -> list[tuple[int, Rect]]:
 
     user32.EnumWindows(_cb, 0)
     return out
+
+
+def owned_windows(hwnd: int) -> list[tuple[int, Rect]]:
+    """The visible dialogs and popups a window owns, directly or through another, with their frames,
+    topmost first."""
+    out: list[tuple[int, Rect]] = []
+
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def _cb(h, _lp):
+        if user32.IsWindowVisible(h) and is_owned_by(h, hwnd) and not is_cloaked(h):
+            r = frame_bounds(h)
+            if not r.empty:
+                out.append((h, r))
+        return True
+
+    user32.EnumWindows(_cb, 0)
+    return out
+
+
+def _takes_clicks(hwnd: int) -> bool:
+    """Not a tooltip, nor a window that the mouse goes through."""
+    return "tooltips_class32" not in class_name(hwnd) \
+        and user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & CLICK_THROUGH != CLICK_THROUGH
+
+
+def is_menu_of(hwnd: int, window: int) -> bool:
+    """Whether hwnd looks like an open menu of a window's app: no title bar, always on top, of the same thread. A
+    WinForms menu has no owner to tell whose it is while its app is not the active one (measured)."""
+    style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+    return bool(style & WS_POPUP and style & WS_CAPTION != WS_CAPTION and is_shown(hwnd)
+                and user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST and _takes_clicks(hwnd)
+                and user32.GetWindowThreadProcessId(hwnd, None) == user32.GetWindowThreadProcessId(window, None))
+
+
+def menus_of(window: int) -> list[int]:
+    """The windows that look like open menus of a window's app, topmost first."""
+    out: list[int] = []
+
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def _cb(h, _lp):
+        if is_menu_of(h, window):
+            out.append(h)
+        return True
+
+    user32.EnumWindows(_cb, 0)
+    return out
+
+
+def menu_at(window: int, x: int, y: int) -> int:
+    """The topmost open menu of a window's app at (x, y), or 0."""
+    return next((h for h in menus_of(window) if window_rect(h).contains(x, y)), 0)
+
+
+def app_window_at(hwnd: int, x: int, y: int) -> int:
+    """The window of an app that a click at (x, y) is for, whatever covers the app: the topmost dialog or
+    popup of its window `hwnd` there, or `hwnd` itself. Tooltips and click-through windows are passed over."""
+    return next((h for h, r in owned_windows(hwnd) if r.contains(x, y) and _takes_clicks(h)), hwnd)
 
 
 GA_ROOT = 2

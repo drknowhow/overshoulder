@@ -12,7 +12,6 @@ Phone approvals are proven against the live gateway instead, because they need t
 
 import argparse
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -25,7 +24,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 sys.path.insert(0, str(ROOT / "spike"))
 import bghelpers as H  # noqa: E402
-from phase2_e2e_never import Sampler, summarize, wait_port, wait_window  # noqa: E402
+from phase2_e2e_never import Daemon, Sampler, summarize, wait_port, wait_window  # noqa: E402
 from test_shotcut import MELT  # noqa: E402
 
 import overshoulder  # noqa: E402,F401  (DPI awareness)
@@ -112,9 +111,7 @@ def main():
         "headers": {"Authorization": f"Bearer {token}"}}}}), encoding="utf-8")
     drag_out = work / "drag.json"
 
-    env = {**os.environ, "OVERSHOULDER_HOME": str(home)}
-    daemon = subprocess.Popen([str(ROOT / ".venv" / "Scripts" / "overshoulder.exe"), "--port", str(PORT), "serve"],
-                              env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    daemon = Daemon(home, PORT)
     windows, procs = [], []
     try:
         wait_port(PORT)

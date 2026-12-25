@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import sys
 import time
+import urllib.error
 import urllib.request
 
 from overshoulder.gateway.clients import ClientRegistry, default_home
@@ -14,12 +16,34 @@ from overshoulder.gateway.clients import ClientRegistry, default_home
 def _operator(verb: str, port: int, body: dict | None = None, method: str = "POST",
               timeout: float = 10) -> dict:
     from overshoulder.server import ensure_operator_key
+    from overshoulder.watchdog import no_proxy
     data = json.dumps(body or {}).encode() if method == "POST" else None
     req = urllib.request.Request(f"http://127.0.0.1:{port}/operator/{verb}", data=data, method=method,
                                  headers={"x-overshoulder-operator": ensure_operator_key(),
                                           "content-type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with no_proxy.open(req, timeout=timeout) as r:
         return json.loads(r.read())
+
+
+def _ask_gateway(verb: str, port: int, *args, timeout: float = 10, **kwargs) -> dict:
+    """_operator for a command: without a good answer the command ends with exit code 1 and says what to do. Errors
+    that are not about the gateway's answer, such as an unreadable key file, stay as they are."""
+    try:
+        out = _operator(verb, port, *args, timeout=timeout, **kwargs)
+        if isinstance(out, dict):
+            return out
+        why = f"what answers on port {port} is not an Overshoulder gateway"
+    except urllib.error.HTTPError as e:
+        why = (f"the gateway on port {port} belongs to another Windows user, or its data folder is not {default_home()}"
+               if e.code == 403 else f"the gateway on port {port} answered with HTTP {e.code}")
+    except TimeoutError:
+        why = f"the gateway on port {port} did not answer within {timeout:.0f} seconds"
+    except (urllib.error.URLError, ConnectionError):
+        why = (f"no gateway answers on port {port}. Start it with `overshoulder serve` or `overshoulder autostart "
+               f"install`; one that starts at login writes what is wrong to {default_home() / 'logs' / 'serve.log'}")
+    except (http.client.HTTPException, json.JSONDecodeError, UnicodeDecodeError):
+        why = f"what answers on port {port} is not an Overshoulder gateway, or it was just stopped"
+    raise SystemExit(why)
 
 
 def _wait(a) -> int:
@@ -379,6 +403,7 @@ def _agent_box(a) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     from overshoulder.server import DEFAULT_PORT
+    from overshoulder.watchdog import DEFAULT_HOTKEY
 
     ap = argparse.ArgumentParser(prog="overshoulder", description="A desktop hand for AI agents.")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -388,7 +413,7 @@ def main(argv: list[str] | None = None) -> int:
     sv.add_argument("--listen-wsl", action="store_true",
                     help="also serve /mcp on the WSL adapter, for an agent in a locked-down WSL distro")
     wd = sub.add_parser("watchdog", help="run the watchdog: panic hotkey, human-input pause, scope outline")
-    wd.add_argument("--hotkey", default="ctrl+alt+p")
+    wd.add_argument("--hotkey", default=DEFAULT_HOTKEY, help="the panic key (default: %(default)s)")
     wd.add_argument("--idle-resume", type=float, default=5.0, help="seconds of no physical input before resuming")
 
     c = sub.add_parser("client", help="manage agent clients")
@@ -435,7 +460,9 @@ def main(argv: list[str] | None = None) -> int:
     wt.add_argument("--file", metavar="PATH[::exists|modified|gone]")
     wt.add_argument("--timeout", type=float, default=None, help="seconds (capped by settings)")
     au = sub.add_parser("autostart", help="start the gateway and watchdog at login (scheduled tasks)")
-    au.add_argument("action", choices=["install", "uninstall", "status"])
+    au.add_argument("action", choices=["install", "uninstall", "status"],
+                    help="install again after an update: it restarts both")
+    au.add_argument("--hotkey", help="install with this panic key; it stays until you name another")
     ab = sub.add_parser("agent-box", help="a locked-down WSL distro for an agent that has a shell")
     absub = ab.add_subparsers(dest="bcmd", required=True)
     abc = absub.add_parser("create", help="build the box, or repair it (download, lock down, token, firewall)")
@@ -520,10 +547,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Overshoulder MCP on http://127.0.0.1:{a.port}/mcp  (data: {default_home()})", flush=True)
         if a.listen_wsl:
             print("  and for the agent box on the WSL adapter, whatever the setting says", flush=True)
+        print("  agents wait until `overshoulder watchdog` runs too: it has the panic key", flush=True)
         serve(a.port, listen_wsl=a.listen_wsl)
         return 0
     if a.cmd == "watchdog":
-        from overshoulder.watchdog import run
+        from overshoulder.watchdog import parse_hotkey, run
+        try:
+            parse_hotkey(a.hotkey)
+        except ValueError as e:
+            print(e, file=sys.stderr)
+            return 2
         run(a.port, a.hotkey, a.idle_resume)
         return 0
     if a.cmd == "client":
@@ -574,7 +607,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if a.cmd == "settings":
         import os
-        url = _operator("settings_link", a.port)["url"]
+        url = _ask_gateway("settings_link", a.port)["url"]
         os.startfile(url)
         print("opened the settings page in your browser")
         return 0
@@ -582,8 +615,14 @@ def main(argv: list[str] | None = None) -> int:
         return _wait(a)
     if a.cmd == "autostart":
         from overshoulder import autostart
-        fn = {"install": autostart.install, "uninstall": autostart.uninstall, "status": autostart.status}
-        print(json.dumps(fn[a.action](), indent=2))
+        fn = {"install": lambda: autostart.install(hotkey=a.hotkey), "uninstall": autostart.uninstall,
+              "status": autostart.status}
+        try:
+            out = fn[a.action]()
+        except ValueError as e:  # the panic key, which may also be the one chosen at an earlier install
+            print(f"{e}. Choose a panic key with --hotkey", file=sys.stderr)
+            return 2
+        print(json.dumps(out, indent=2))
         return 0
     if a.cmd == "agent-box":
         return _agent_box(a)
@@ -618,17 +657,26 @@ def main(argv: list[str] | None = None) -> int:
         print(default_home())
         return 0
     if a.cmd == "status":
-        print(json.dumps(_operator("status", a.port, method="GET"), indent=2))
+        from overshoulder import __version__
+        from overshoulder.watchdog import other_version
+        out = _ask_gateway("status", a.port, method="GET")
+        print(json.dumps(out, indent=2))
+        if out.get("version") != __version__:
+            print(other_version(out.get("version")), file=sys.stderr)
     elif a.cmd in ("panic", "pause"):
-        print(json.dumps(_operator(a.cmd, a.port, {"reason": a.reason}), indent=2))
+        print(json.dumps(_ask_gateway(a.cmd, a.port, {"reason": a.reason}), indent=2))
     elif a.cmd == "resume":
-        out = _operator("resume", a.port, timeout=660)  # the person may take a while to answer
+        out = _ask_gateway("resume", a.port, timeout=660)  # the person may take a while to answer
         print(json.dumps(out, indent=2))
         if not out.get("ok"):
-            print("still paused: after a panic, resuming needs a yes in the box on this PC's screen", file=sys.stderr)
+            print(f"still paused: {out['status']['paused']}", file=sys.stderr)
+            # A gateway from before an update sends no "pauses".
+            if {"panic", "config"} & (out["status"].get("pauses") or {}).keys():
+                print("a panic, and settings changed outside Overshoulder, need your Yes in the box on this PC's "
+                      "screen", file=sys.stderr)
             return 1
     else:
-        print(json.dumps(_operator(a.cmd, a.port), indent=2))
+        print(json.dumps(_ask_gateway(a.cmd, a.port), indent=2))
     return 0
 
 

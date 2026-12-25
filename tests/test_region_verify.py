@@ -46,7 +46,7 @@ def painting(svc, monkeypatch):  # noqa: F811
             d.point(MARK, fill="black")
             return Done()
 
-        def drag(self, src, dst):
+        def drag(self, src, dst, els=()):
             pressed.append((src.point(), dst.point()))
             ImageDraw.Draw(pixels["img"]).rectangle((150, 60, 199, 99), fill="black")
             return Done()

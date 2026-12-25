@@ -236,5 +236,7 @@ def write(path: Path, *, size: tuple[int, int], fps: int, timeline: Timeline, cl
 
     ET.indent(mlt)
     path = Path(path)
-    path.write_bytes(b"<?xml version='1.0' encoding='utf-8'?>\n" + ET.tostring(mlt, encoding="utf-8"))
+    # As UTF-8, ElementTree writes half an emoji (where an app cut a name) as &#55356;, which no XML reader takes.
+    path.write_bytes(b"<?xml version='1.0' encoding='utf-8'?>\n"
+                     + ET.tostring(mlt, encoding="unicode").encode("utf-8", "replace"))
     return path

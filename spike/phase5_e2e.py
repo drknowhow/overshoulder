@@ -32,7 +32,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 sys.path.insert(0, str(ROOT / "spike"))
 import bghelpers as H  # noqa: E402
-from phase2_e2e_never import wait_port  # noqa: E402
+from phase2_e2e_never import Daemon, wait_port  # noqa: E402
 from phase3_e2e import scrub  # noqa: E402
 from phase4_e2e import Person, descendants  # noqa: E402
 
@@ -187,9 +187,8 @@ def run_agent(name: str, port: int, token: str, model: str, work: Path) -> dict:
             "report": report}
 
 
-def daemon(home: Path, port: int) -> subprocess.Popen:
-    p = subprocess.Popen([str(EXE), "--port", str(port), "serve"], env={**os.environ, "OVERSHOULDER_HOME": str(home)},
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def daemon(home: Path, port: int) -> Daemon:
+    p = Daemon(home, port)
     wait_port(port)
     return p
 

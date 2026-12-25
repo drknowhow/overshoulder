@@ -2,19 +2,24 @@
 names nothing at the point, so the text on screen there is read with OCR and a consequential label
 (Delete, Send...) needs the person's approval, as it does for a named control."""
 
+import ctypes
+import ctypes.wintypes as wt
 import json
 import sys
 import time
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows-only driver")
 
-from test_gateway import gw  # noqa: E402, F401
+from bghelpers import NetApp, live_service  # noqa: E402
+from test_gateway import BoundScope, FakeScope, gw  # noqa: E402, F401
 
 from overshoulder import locate  # noqa: E402
 from overshoulder import settings as st  # noqa: E402
+from overshoulder.driver import display, ocr  # noqa: E402
 from overshoulder.driver.ocr import Phrase, Word  # noqa: E402
 from overshoulder.driver.windows import Rect  # noqa: E402
 from overshoulder.gateway import errors as E  # noqa: E402
@@ -42,6 +47,82 @@ def test_the_nearest_label_wins_over_a_consequential_neighbour():
 
 def test_a_point_far_from_any_text_has_no_label():
     assert locate.nearest_label(BUTTONS, 200, 150) == ""
+
+
+def test_a_label_that_only_one_picture_of_the_window_has_is_read(monkeypatch):
+    """An app may be caught halfway through painting in the one, or show nothing in the other."""
+    says = {"red": "Delete", "blue": "", "green": "Open"}  # what is written in a picture of this colour
+    reads = []
+
+    def picture(color):
+        img = Image.new("RGB", (100, 100), color)
+        if color != "black":
+            img.putpixel((99, 99), (0, 0, 0))
+        return img
+
+    def scan(img):
+        color = {(255, 0, 0): "red", (0, 0, 255): "blue", (0, 128, 0): "green"}[img.getpixel((0, 0))]
+        reads.append(color)
+        return [[phrase(says[color], 20, 20, 60, 36)]] if says[color] else [[]]
+
+    monkeypatch.setattr(ocr, "available", lambda: True)
+    monkeypatch.setattr(ocr, "scan", scan)
+
+    def label(window, printed, scope=BoundScope):
+        monkeypatch.setattr(locate.capture, "window_image", lambda h, rect: picture(window))
+        monkeypatch.setattr(locate.capture, "printed_image", lambda h, rect: picture(printed))
+        return locate.label_at(scope(), 30, 25)
+
+    assert label("red", "blue") == "Delete" and label("blue", "red") == "Delete"
+    assert label("green", "red") == "Delete\nOpen" and label("blue", "blue") == ""
+    reads.clear()
+    assert label("red", "red") == "Delete" and reads == ["red"]  # the same picture is read once
+    assert label("black", "red") == "Delete" and reads == ["red"] * 2  # and an empty one not at all
+    monkeypatch.setattr(locate.capture, "grab", lambda rect: picture("red"))
+    assert label("blue", "blue", FakeScope) == "Delete"  # a screen has only the one
+
+
+def test_a_word_that_a_pass_splits_or_another_one_cuts_is_read(monkeypatch):
+    def words(*parts):
+        return [Phrase(tuple(Word(text, Rect(left, 20, right, 36)) for text, left, right in parts))]
+
+    monkeypatch.setattr(ocr, "available", lambda: True)
+    monkeypatch.setattr(ocr, "scan", lambda img: [words(("ete", 40, 60)), words(("Del", 20, 38), ("ete", 40, 60)), []])
+    monkeypatch.setattr(locate.capture, "grab", lambda rect: Image.linear_gradient("L").convert("RGB"))
+    assert locate.label_at(FakeScope(), 50, 25).split("\n") == ["ete", "Del ete", "Delete"]
+
+
+def test_each_of_two_texts_at_a_point_is_judged(gw):  # noqa: F811
+    g, token, lease_id, _ = gw
+    g.checks.dialog_text = lambda h: "Delete 3 files?"
+    point = Target("point", x=5, y=5, hwnd=0x10)
+    for label in ("Open\nDelete", "Open\nOK"):
+        g.checks.label_at = lambda s, x, y, label=label: label
+        with pytest.raises(E.ApprovalDenied, match=repr(label.split("\n")[1])):
+            g.run(token, lease_id, "click", lambda t, p: None, target=point)
+
+
+def test_a_painted_delete_is_read_every_time(tmp_path):
+    """Live, right of every monitor and never in front. The usual picture of such a window mostly lacks what the app
+    painted last."""
+    if not NetApp.COMPILER.exists() or not ocr.available():
+        pytest.skip("no .NET Framework or no Windows OCR here")
+    s = live_service(tmp_path)
+    token = s.gw.registry.add("label-test", window="allow")
+    with NetApp(tmp_path, "painted") as app:
+        lease = s.acquire(token, f"window:{app.hwnd['main']}")["lease_id"]
+        at = _in_its_pixels(app.hwnd["main"])
+        assert all("Delete" in locate.label_at(s._scope(lease), *at(280, 36)).split("\n") for _ in range(6))
+        with pytest.raises(E.ApprovalDenied, match="'Delete'"):
+            s.act(token, lease, "click", x=at(325, 50)[0], y=at(325, 50)[1], method="background")
+        s.release(token, lease)
+
+
+def _in_its_pixels(hwnd):
+    """at(x, y): a point of the window's own pixels, on screen."""
+    o, k = wt.POINT(0, 0), display.window_scale(hwnd)
+    ctypes.windll.user32.ClientToScreen(hwnd, ctypes.byref(o))
+    return lambda x, y: (o.x + round(x * k), o.y + round(y * k))
 
 
 def test_a_point_click_on_a_drawn_delete_needs_approval(gw):  # noqa: F811
@@ -97,13 +178,9 @@ def test_with_ocr_turned_off_point_clicks_are_not_read(gw):  # noqa: F811
 
 @pytest.mark.desktop
 def test_an_xy_click_on_a_painted_delete_asks_and_one_on_save_goes(tmp_path):
-    import ctypes
-    import ctypes.wintypes as wt
-
     from test_desktop_background import _wait_window
     from test_desktop_drag import _launch
 
-    from overshoulder.driver import display
     from overshoulder.gateway.core import gateway_for_tests
     from overshoulder.service import Service
 
@@ -118,13 +195,7 @@ def test_an_xy_click_on_a_painted_delete_asks_and_one_on_save_goes(tmp_path):
             time.sleep(0.1)
         time.sleep(0.5)
         lease = s.acquire(token, f"window:{hwnd}")["lease_id"]
-        o = wt.POINT(0, 0)
-        ctypes.windll.user32.ClientToScreen(hwnd, ctypes.byref(o))
-        k = display.window_scale(hwnd)
-
-        def at(cx, cy):  # a point in the window's own pixels, on screen
-            return o.x + round(cx * k), o.y + round(cy * k)
-
+        at = _in_its_pixels(hwnd)
         x, y = at(290, 36)  # near the Delete button's corner, off its label
         with pytest.raises(E.ApprovalDenied, match="Delete"):
             s.act(token, lease, "click", x=x, y=y, method="background")

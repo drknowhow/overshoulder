@@ -7,6 +7,7 @@ pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows-only dr
 from PIL import Image  # noqa: E402
 
 from overshoulder import render as R  # noqa: E402
+from tests.rechelpers import HAVE_FFMPEG, make_recording  # noqa: E402
 
 
 def _row(action, t, ok=True, **kw):
@@ -131,3 +132,13 @@ def test_invoke_ripples_like_a_click_at_the_controls_centre():
 def test_render_rejects_an_unknown_pointer_style(tmp_path):
     with pytest.raises(ValueError):
         R.render(tmp_path, actions=[], pointer="laser")
+
+
+@pytest.mark.skipif(not HAVE_FFMPEG, reason="needs ffmpeg on PATH")
+def test_a_tutorial_is_whole_when_a_controls_name_ends_in_half_an_emoji(tmp_path):
+    """Apps cut names in the middle of one."""
+    click = {**_row("click", 1001.0, target={"kind": "element", "name": "Party \ud83c", "rect": [300, 350, 360, 380]})}
+    rec = make_recording(tmp_path, seconds=2.0, actions=[click])
+    out = R.render(rec, gif=False)
+    assert 'Click "Party ?"' in (rec / "tutorial" / "steps.md").read_text(encoding="utf-8")
+    assert out["steps"] == 1 and (rec / "tutorial" / "steps.json").exists()

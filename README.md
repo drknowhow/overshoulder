@@ -52,9 +52,14 @@ python -m venv .venv
 
 Run Overshoulder from a normal user session. It refuses to start elevated.
 
+To update, run `pip install -U overshoulder` with the same `pip`, then `overshoulder autostart install` if both
+programs start at login, or stop and start both if you run them in terminals. Until then the old version runs on.
+Restart both: a new gateway keeps agents stopped until the watchdog is new too, but an old gateway lets them go on
+beside a new watchdog, without the fixes. `overshoulder status` says when the gateway that runs is another version.
+
 ## Quick start
 
-Start the gateway and the watchdog, each in its own terminal:
+Start the gateway and the watchdog, each in its own terminal. Agents can act only while both run:
 
 ```powershell
 overshoulder serve      # MCP at http://127.0.0.1:47621/mcp
@@ -67,6 +72,9 @@ crash; logs in `%LOCALAPPDATA%\Overshoulder\logs`):
 ```powershell
 overshoulder autostart install     # also: status, uninstall
 ```
+
+Install again after an update: that restarts both, and they need to be the same version. If another
+program already uses Ctrl+Alt+P, choose another panic key with `--hotkey ctrl+alt+o`.
 
 Create a client for each agent. The token is printed once; only its hash is stored.
 
@@ -134,7 +142,7 @@ nothing about them. Overshoulder then finds them by how the screen looks:
   where they were not before.
 
 All of this reads only the agent's own scope. Reading text can be switched off in the settings, and
-then nothing is read.
+then nothing is read. A click by `x`/`y` on a Delete that the app only paints isn't asked about then.
 
 ## App profiles
 
@@ -218,12 +226,17 @@ refusal is logged.
 
   If one of these checks can't tell, the answer is no.
 - **Approvals.** Clicking a control named like *Send*, *Delete*, *Buy*, *Pay*, *Install*, *Save* or
-  *Replace*, pressing Delete, Alt+F4, Ctrl+S, Ctrl+W, Ctrl+Shift+W, Ctrl+Q or Ctrl+F4, or pressing Enter
-  in a single-line field all need a one-time Yes from the person at the desk. So does an *OK* or *Yes*
-  in a dialog whose text says one of those words ("Delete 3 files?"), and the first action in an Open
-  or Save dialog that opens inside a window scope; context menus in such a dialog are refused. No
-  answer within 60 seconds is No. The same question can also go to your phone; see
-  [Approvals on your phone](#approvals-on-your-phone).
+  *Replace*, pressing Delete, Alt+F4, Ctrl+S, Ctrl+W, Ctrl+Shift+W, Ctrl+Q or Ctrl+F4, Ctrl+D in
+  Explorer or Outlook, or pressing Enter in a text field all need a one-time Yes from the person at the
+  desk. So does an *OK*, a *Yes* or another button that agrees, such as *Continue anyway*, *Move to
+  Recycle Bin* or *Leave*, in a dialog whose text says one of those words ("Delete 3 files?") or that
+  something will be lost. So does the first action in an Open or Save dialog that opens inside a window
+  scope; context menus in such a dialog are refused. Keys and text that would press such a button ask
+  too: Enter or Space on it, Enter where it is the default button, its underlined letter, or the letter of
+  an item in an open menu. No answer within 60 seconds is No. The box never takes your keyboard,
+  so what you type goes on into your own window and can't answer it: only a mouse click can. A click
+  that a program made, such as a remote-control app, counts too, and the log says so. The same
+  question can also go to your phone; see [Approvals on your phone](#approvals-on-your-phone).
 - **Narrowing.** A session can do less than its scope allows. `read_only` refuses every action but
   observing, screenshots and recording; `no_typing` refuses typing, `set_value` and hotkeys;
   `deny_processes` (for example `chrome.exe`) takes a program's windows out of the scope, so agents
@@ -250,19 +263,24 @@ refusal is logged.
   them during such an action stops it. If Overshoulder can't watch for your input, it doesn't use
   your mouse or keyboard at all. **Ctrl+Alt+P** revokes the lease and pauses until you run
   `overshoulder resume` and then answer Yes in the box on screen, so a program that can read the
-  operator key can't lift a panic by itself.
-  The watchdog is a separate process, so agents can't stop it. It outlines the active scope and
+  operator key can't lift a panic by itself. Restarting Overshoulder doesn't lift it either. A panic from
+  version 0.1.0 is kept when you update with `overshoulder autostart install`, but not when you stop and
+  start the programs yourself; then press the panic key again.
+  The watchdog is a separate process, so agents can't stop it. If it ends, hangs or can't get its key,
+  the gateway stops every agent within five seconds until the key works again; `overshoulder status`
+  and the settings page say why. It also outlines the active scope and
   shows the agent's own blue pointer where it last acted; neither appears in recordings.
 - **Settings that give agents more.** The gateway keeps the settings, phone and client files as you
   last accepted them, in memory and in `accepted-config.json`. A change that gives agents more (a new
   client or token, a looser grant or limit, a higher input mode, a new phone channel or destination,
-  vision switched on) pauses every agent and asks you in a box on screen, whether it came from the
-  settings page, `overshoulder client add` or another program. No puts the old file back. If the box
-  closes unanswered, nothing changes and agents stay paused; it asks again until you answer.
+  vision switched on) and comes from outside the settings page, such as from `overshoulder client add` or
+  another program, pauses every agent and asks you in a box on screen. No puts the old file back. If the box
+  closes unanswered, nothing changes and agents stay paused; it asks again until you answer. The settings
+  page asks in the same box before it saves, while agents go on working; without your Yes it saves nothing.
   A change that only takes something away is kept without asking. The gateway compares the files with
   the saved copy when it starts, so a change made while it was stopped is asked about too.
-- **The first start without a saved copy** (after updating to this version, or if the copy was
-  removed) compares the files with the defaults and asks once about everything past them, such as
+- **A start without a saved copy** (the very first one, or if the copy was removed or damaged; updating
+  from 0.1.0 keeps it) compares the files with the defaults and asks about everything past them, such as
   every client. No sets those files aside as `<name>.refused` instead of deleting them.
 - **Logs.** Every action goes to a JSONL file in `%LOCALAPPDATA%\Overshoulder\logs`. Typed text is
   recorded only as its length, unless the agent took the scope with `log_text=true` (needed for
@@ -287,8 +305,8 @@ refusal is logged.
 
 The gateway guards one path to the desktop: its MCP tools. An agent that also has a shell running as
 you, as Claude Code or Codex do, has others. It can read Overshoulder's files, rewrite the settings
-together with the saved copy of what you accepted, change Overshoulder's own code, end the watchdog, or
-send input without the gateway. The checks above don't stop that. To keep such an agent out, run it in
+together with the saved copy of what you accepted, change Overshoulder's own code, stand in for the
+watchdog, or send input without the gateway. The checks above don't stop that. To keep such an agent out, run it in
 the agent box, a WSL2 distro of its own:
 
 ```powershell
@@ -370,16 +388,36 @@ to a real mouse or keyboard, and `overshoulder settings` sets whether an agent m
 - **Never.** Those actions are refused with `needs_real_input`, and the agent has to ask you.
 - **Only while I'm idle** (the default). An agent may borrow them once you've left them alone for a
   few seconds (5 unless you change it). It brings its window forward, acts, then puts your cursor and
-  your window back. A menu or dialog it opened stays in front for its next step, for up to 30 seconds.
-  If you move while it works, it stops and leaves things as they are.
+  your window back. A menu or dialog it opened stays in front for its next step, for up to 30 seconds
+  or until you use the PC; if you click in it, it stays. If you use the mouse or keyboard while it works,
+  it stops and puts your window back in front, and a key you pressed arrives there. If you clicked on
+  another window or switched to one yourself, that one stays.
 - **Full control.** An agent may use them whenever it needs to.
 
 In every mode, touching the mouse or keyboard stops an agent that is using them.
 
+Some apps come in front by themselves when an agent works in them. During an action and for two seconds after
+it, Overshoulder then puts your window back, before the next key you press arrives anywhere. It leaves the app
+in front if you went there yourself: with a click on it, the taskbar, Alt+Tab or the Windows key, or by opening
+something in a folder window with a click or Enter. If you then type on in your own window, you have not gone
+there. An action can also open another program, such as a browser. That one goes back only while you are typing,
+because at any other time you may have opened it yourself. Only a key that you press in the very moment a window
+comes in front can still end up there.
+
+Your keys and an agent's stay apart: the Ctrl or Shift that you hold, or have just used, is no part of its
+shortcuts, clicks and drags, and the keys it holds down reach only its app. (An app can still see a key that you hold
+while UI Automation presses one of its controls.) Two windows of the same app share one keyboard, though. While you
+work in one of them, an agent's shortcuts and drags in the other need your real keyboard and mouse, so they wait until
+you pause or are refused.
+
 What works in the background depends on the app. Overshoulder tries, in order: a Win32 control's own
-message (`BM_CLICK`, `WM_SETTEXT`, `EM_REPLACESEL`), UI Automation, then messages posted to the window
-(characters, clicks, drags, and hotkeys with their modifiers set in the app's own key state). The measurements
-are in [docs/SPIKE-phase2.md](https://github.com/drknowhow/overshoulder/blob/main/docs/SPIKE-phase2.md). In
+message (`BM_CLICK`, `WM_SETTEXT`, `EM_REPLACESEL`) or the default action of a .NET button, UI Automation, then
+messages posted to the window (characters, clicks, drags, and hotkeys with their modifiers set in the app's own
+key state). It goes on to the next way only when the one before reached nothing. A click or text that went out
+is never sent again: when the app doesn't answer within 10 seconds, or nothing visible changes, the agent is
+told to look first. What you couldn't use yourself at that moment gets nothing: a control that is greyed out, a
+field that can only be read, a window whose dialog waits for an answer, or a .NET button while the field before
+it doesn't accept its text. The measurements are in [docs/SPIKE-phase2.md](https://github.com/drknowhow/overshoulder/blob/main/docs/SPIKE-phase2.md). In
 [docs/evidence/phase2-e2e-never](https://github.com/drknowhow/overshoulder/tree/main/docs/evidence/phase2-e2e-never), a headless Claude agent works in
 Notepad, Calculator and Character Map with the input mode set to "never". Sampled every 50 ms for
 56 seconds, the person's window stayed in front, the cursor did not move, and no input was injected.
@@ -430,7 +468,8 @@ overshoulder client limit claude-code --any-wait-folder   # lift it
 When an agent needs your Yes, Overshoulder can ask your phone at the same time as the box on your
 desk. The first answer counts and closes the other prompt. No answer before the time runs out (60
 seconds unless you change it) is No. Set it up in `overshoulder settings` under "Approvals on your
-phone", then press "Send a test question" to check it.
+phone", then press "Send a test question" to check it. Two questions are asked at the PC alone:
+whether a panic is over, and changed settings.
 
 Your PC only makes outgoing requests; nothing on it listens for your phone. The phone is told what
 the agent wants to do, the program's name and when the question expires. The window's title and a
@@ -578,17 +617,45 @@ writes `tutorial-2.mlt` with its media in `edit-2/`.
 - Drags in the background work in apps that read the pointer from each message (Win32, WinForms).
   Explorer, list and tree views start drags from the real mouse, and Tk follows the real cursor while
   a button is held, so dragging in them needs real input: borrowed in "borrow" mode, refused in
-  "never" mode. A drop into another window always needs real input. One background drag in the phase 3
-  end-to-end run moved nothing while someone was using the mouse at the same time; the cause is not
-  known ([run 1](https://github.com/drknowhow/overshoulder/tree/main/docs/evidence/phase3-e2e#earlier-runs)). That drag reported `verify.changed: false`.
+  "never" mode. A drop into another window always needs real input. In 0.1.0 a background drag could move
+  nothing while someone used the mouse, as in [run 1](https://github.com/drknowhow/overshoulder/tree/main/docs/evidence/phase3-e2e#earlier-runs)
+  of phase 3: the app saw that the person's own button was up. It no longer does.
 - In four of the six live phone runs, the phone sent a different answer from the one the person meant,
   in both directions. In one of them it approved Delete with Allow and Confirm when the plan was to deny
   it. The cause is not known ([phone check](https://github.com/drknowhow/overshoulder/tree/main/docs/evidence/phase3-phone)). Both later runs passed: one
   asked its questions 10 s apart, and the other, after the titles began naming the action, 1.5 s apart.
   Use phone approvals for actions you could undo, or answer at the desk.
+- Approvals go by what a control is called, what the texts in it say, and the text of the dialog it is
+  in. The words it looks for are English, so in an app in another language few buttons ask. A dialog that
+  an app draws inside its own window isn't known as one, so there only the button's name counts. An entry
+  of a list counts by its name only, and a drag by where it ends. Nor does Overshoulder know a shortcut
+  that an app handles itself and doesn't tell UI Automation about. Edge doesn't say which letters its
+  menu items have, so there any letter asks if one of the items would.
+- Overshoulder doesn't notice every way of using the PC. Someone who watches a film or plays with a
+  controller counts as idle, so choose **Never** for that time; a full-screen game that minimizes itself when
+  another window comes in front stays minimized. On a touch screen, a tap on the agent's window may have to
+  be repeated while the agent acts there. Through a remote-control app, a click or a key stops an agent that
+  is using the mouse or keyboard, but moving the mouse alone doesn't.
+- An app that draws its own controls, as WPF and Electron apps do, doesn't say which one has the focus
+  while its window is in the background. So Enter and Space ask there if the window has a button like
+  *Delete* or *Send* at all. Text that could press such a button, with a line break or in WPF with the
+  letter marked on it, is refused unless it comes with the ref of its field.
+- Windows Forms and WPF don't always say which button is the default one. There Enter asks if any button
+  it could press is called like that. In a text field it asks anyway, also in many that have several lines.
+- A field in a WPF window loses the focus as soon as your own window is back in front, and drops what is typed
+  then. So typing there needs your keyboard; `set_value` doesn't.
+- Letters that press buttons or menu items have to be sent one at a time, so that each is judged by what
+  is on screen by then. Several at once are refused.
+- While a dialog that an app opened waits for an answer, some apps can't be read, and agents get
+  `app_busy` until someone answers it. Items in the open list of a combo box take `select` or `invoke`,
+  not a click. In an open .NET menu, `observe` may list only some of the items.
 - For apps that hide their controls from UI Automation, OCR reads the languages installed for your
   Windows user. It was measured on two test windows only (the painted-buttons app at 100% and 125%,
   and Character Map). Refs found this way take only mouse actions; to type, click first.
+- OCR misreads a few words, and a click by `x`/`y` on such a button isn't asked about: 34 of 2,233 painted
+  buttons with names like *Delete* or *Send*, drawn in seven fonts, half of the 34 in print of 12 pixels or
+  less. Nor is one on an icon without a word. What counts is the line of text nearest to the click, so a
+  word on another line of the button, or far from the click on a very wide one, isn't noticed.
 - The vision model's own confidence is not used: measured with Qwen3-VL 8B it was 0.99 for right and
   wrong boxes alike. A cold local model takes about 30 s to load. The cloud option was tested against a
   stand-in server only, not a real provider.
@@ -616,6 +683,9 @@ pip install -e ".[dev]"
 pytest -q                                   # unit tests, CI runs these
 $env:OVERSHOULDER_DESKTOP_TESTS = "1"; pytest -q   # plus live tests that open real apps
 ```
+
+The live tests take the mouse and keyboard. CI runs `tests/test_desktop_focus.py` and
+`tests/test_desktop_watchdog.py` too, on its own desktop.
 
 Design notes: [docs/PLAN.md](https://github.com/drknowhow/overshoulder/blob/main/docs/PLAN.md), [docs/SPIKE-phase0.md](https://github.com/drknowhow/overshoulder/blob/main/docs/SPIKE-phase0.md),
 [docs/SPIKE-phase2.md](https://github.com/drknowhow/overshoulder/blob/main/docs/SPIKE-phase2.md).
