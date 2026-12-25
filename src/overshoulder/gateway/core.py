@@ -653,11 +653,13 @@ class Gateway:
         # The person's settings (input mode), read at each use so a save on the settings page applies at once.
         self.settings_source = settings_source or _current_settings
         self.turn = Turn()
+        self._stepping: dict[str, int] = {}  # lease id -> the thread that does a step of it
         self._questions: set[object] = set()  # open ones, and those that wait for one before them
         # Borrow mode: a menu or dialog an agent opened stays in front for its next step, and what it borrowed
         # from the person goes back later. lease id -> (the borrow, monotonic time it was kept).
         self._kept: dict[str, tuple[Borrow, float]] = {}
         self._returning = threading.Lock()  # held while one of them is given back
+        self._going_back: set[object] = set()  # one for each that is being given back or waits for that
         # The windows that are active behind the person's own, and the lease each is for.
         self._own_focus: dict[int, str] = {}
         # Where the person was in the last leases that ended, and when that was: the next one for such a window goes on
@@ -699,16 +701,23 @@ class Gateway:
             if held is not None:
                 session = held.meta.get("session_limits", Limits()).merge(session)
             inner = self.scope_factory(scope_spec)
-            lim = self.lease_limits(client.name, session)
             binding = getattr(inner, "binding", None)
-            if binding is not None:
-                if binding.pid in self.protected_pids:
-                    raise Denied("that window belongs to Overshoulder itself; agents never drive it")
-                for proc in [*self.checks.window_processes(binding.hwnd), self.checks.pid_process(binding.pid)]:
-                    lim.check_process(proc, "that window")
+            if binding is not None and binding.pid in self.protected_pids:
+                raise Denied("that window belongs to Overshoulder itself; agents never drive it")
+
+            def allowed() -> tuple[str, LeaseLimits]:
+                now = self.registry.authenticate(token)
+                if agent and agent.credential != now.token_sha256:
+                    raise Unauthorized("the client token changed")
+                lim = self.lease_limits(now.name, session)
+                if binding is not None:
+                    for proc in [*self.checks.window_processes(binding.hwnd), self.checks.pid_process(binding.pid)]:
+                        lim.check_process(proc, "that window")
+                return self.registry.grant_for(now, inner.kind), lim
+
             scope = NarrowedScope(inner, lambda n=client.name, s=session: self.lease_limits(n, s),
                                   window_processes=self.checks.window_processes)
-            grant = self.registry.grant_for(client, scope.kind)
+            grant, lim = allowed()
             self.leases.check_turn(client.name, request, scope)
             approved_by = None
             if grant == "approve":
@@ -721,8 +730,7 @@ class Gateway:
                          lambda: self.leases.check_turn(client.name, request, scope))
                 approved_by = req.get("answered_by")
             self.checks.follow_focus()
-            if agent and self.registry.authenticate(token).token_sha256 != agent.credential:
-                raise Unauthorized("the client token changed while asking for approval")
+            _, lim = allowed()  # the person may have changed that while they were asked
             renew = bool(held and held.meta.get("scope_spec") == scope_spec
                          and held.meta.get("session_limits") == session
                          and getattr(held.scope, "binding", None) == binding)
@@ -895,10 +903,8 @@ class Gateway:
         if (panics := getattr(self.approver, "panics", None)) is not None:
             req["panics"] = panics  # taken before check(), so that no panic slips in between the two
         check()
-        question = object()
-        self._questions.add(question)
         try:
-            with self.leases.question(agent), self.turn.given():
+            with self._asking(), self.leases.question(agent), self.turn.given():
                 policy.require_approval(self.approver, req)
         except ApprovalDenied as e:
             if req.get("cancelled"):
@@ -907,9 +913,20 @@ class Gateway:
                 self.log.note("agent_stopped", client=req.get("client"), reason="two No's in a row")
                 raise ApprovalDenied(f"{e}. {STOPPED.format(req.get('client'))}", e.answered_by) from None
             raise
+        self.leases.answered(agent, True)
+
+    @contextmanager
+    def _asking(self):
+        """While the person has a question to answer, no agent borrows their mouse or keyboard."""
+        question = object()
+        self._questions.add(question)
+        try:
+            yield
         finally:
             self._questions.discard(question)
-        self.leases.answered(agent, True)
+
+    def _is_asking(self) -> bool:
+        return bool(self._questions) or any(getattr(box, "asking", False) for box in self.boxes)
 
     # -- watchdog hooks ------------------------------------------------------------------------
 
@@ -985,7 +1002,8 @@ class Gateway:
             req = {"kind": "resume", "client": "A resume command",
                    "reason": f"lift the panic ({paused.removesuffix(PANIC_SUFFIX)}) so agents can drive again"}
             try:
-                yes = self.approver.approve(req)
+                with self._asking():
+                    yes = self.approver.approve(req)
             except Exception:
                 yes = False
             with self._panic_lock:
@@ -1002,7 +1020,8 @@ class Gateway:
             req = {"kind": "resume", "client": "A resume command",
                    "reason": f"let {who} go on. You said No to {'each of them' if len(stopped) > 1 else 'it'} twice"}
             try:
-                yes = self.approver.approve(req)
+                with self._asking():
+                    yes = self.approver.approve(req)
             except Exception:
                 yes = False
             if yes:
@@ -1027,6 +1046,27 @@ class Gateway:
         use of the person's mouse or keyboard must go through (see Borrow). to_target is a drag's drop
         point: it is bound and checked like the target, and perform finds it in params["to_target"].
         """
+        with self._one_step(lease_id):
+            return self._run(token, lease_id, action, perform, target, params, verify, read_only, to_target)
+
+    @contextmanager
+    def _one_step(self, lease_id: str):
+        """An agent's steps go one after the other, also while one of them waits for the person and other agents have
+        the turn. Another step of its own could change what the person is being asked about."""
+        me = threading.get_ident()
+        inner = self._stepping.get(lease_id) == me
+        while self._stepping.setdefault(lease_id, me) != me:
+            with self.turn.given():
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            if not inner:
+                del self._stepping[lease_id]
+
+    def _run(self, token: str, lease_id: str, action: str, perform: Callable[[Target | None, dict], Any],
+             target: Target | None, params: dict | None, verify: Callable[[Target | None, dict, Any], dict] | None,
+             read_only: bool, to_target: Target | None) -> dict:
         params = dict(params or {})
         t0 = time.time()
         approved_by = None
@@ -1148,7 +1188,7 @@ class Gateway:
                 scope, action, target, lease_id, client.name, to_target,
                 (params, reason or "") if action in KEYBOARD_ACTIONS else None,
                 (lambda: self._judge_again(scope, action, target, to_target, reason or ""))
-                if action in MOUSE_ACTIONS and target is not None else None, params["abort"])
+                if action in MOUSE_ACTIONS and target is not None else None, params["abort"], params["gate"])
             if target is not None and target.kind == "element":  # it may have moved, as when the app scrolls to it
                 params["judge"] = lambda to=0: self._judge_again(scope, action, replace(target, rect=None), None,
                                                                  reason or "", params, to)
@@ -1573,26 +1613,19 @@ class Gateway:
 
     def _borrow(self, scope, action: str, target: Target | None, lease_id: str, client: str,
                 to_target: Target | None = None, keys: tuple[dict, str] | None = None,
-                judge: Callable[[], None] | None = None, stop: Callable[[], None] = lambda: None) -> Borrow:
+                judge: Callable[[], None] | None = None, stop: Callable[[], None] = lambda: None,
+                gate: Callable[[], None] = lambda: None) -> Borrow:
         """Open a Borrow of the person's mouse and keyboard for one action. keys: for one that presses keys, its
         params and what the person was asked about it. judge: for one of the mouse, checks after a wait for the
-        person that it still hits what it was judged by. stop: raises if they were in the agent's window meanwhile."""
-        s = self.settings_source()
-        if s.input_mode == "never":
-            raise NeedsRealInput(
-                "this needs the person's mouse or keyboard, and their input mode is 'never' (agents work in the "
-                "background only). Use a ref with invoke, select or set_value instead, or ask the person to do "
-                "this step and wait_for() it")
-        if action == "activate" and s.input_mode != "full":
-            raise NeedsRealInput(
-                "activate keeps a window in front, which needs input mode 'full'. In 'borrow' mode an action "
-                "that needs real input brings the window forward by itself and gives the foreground back")
+        person that it still hits what it was judged by. stop: raises if they were in the agent's window meanwhile.
+        gate: every check that can change while it waits, made before a window comes in front."""
+        s = self._borrow_settings(action)
 
         def borrow(saved, waited: float) -> Borrow:
             return Borrow(self, scope, action, target, lease_id, client, s.input_mode, saved, waited, to_target, keys)
 
         b, kept = None, self._kept.get(lease_id)
-        if kept is not None and s.input_mode == "borrow" and self._untouched_since(kept[1]) and not self._questions:
+        if kept is not None and s.input_mode == "borrow" and self._untouched_since(kept[1]) and not self._is_asking():
             # The agent's window is still in front from its last step and the person has not touched
             # anything since: carry on, and later give back the window they had before. The new watch
             # opens before the kept one ends, so that no key of theirs slips in between.
@@ -1604,11 +1637,12 @@ class Gateway:
         if b is None:
             self._give_back(lease_id, moved=True)
             begun = time.monotonic()
-            waited = again = self._wait_for_person(s, lease_id, client, begun)
+            waited = again = self._wait_for_person(lease_id, client, begun)
             while judge is not None and again > WAITED_S:
                 judge()
-                again = self._wait_for_person(s, lease_id, client, begun)  # that took a moment, and they may be back
+                again = self._wait_for_person(lease_id, client, begun)  # that took a moment, and they may be back
                 waited += again
+            s = self._borrow_settings(action)
             b = borrow(self.checks.desk_state() if s.input_mode == "borrow" else None, waited)
         try:
             if not getattr(b.watch, "ok", False):
@@ -1616,6 +1650,7 @@ class Gateway:
                 raise NeedsRealInput(
                     "the watch for the person's own mouse and keyboard could not start, so their input is not "
                     "borrowed. Use a ref with invoke, select or set_value, or method='background'")
+            gate()
             b.report["brought_forward"] = self._bring_scope_forward(scope, target)
             b.abort()  # that can take a while, and they may be back
             stop()
@@ -1625,6 +1660,20 @@ class Gateway:
             b.__exit__(None, None, None)
             raise
         return b
+
+    def _borrow_settings(self, action: str):
+        """The person's settings as they are now. Raises if these don't let an agent have their input for this."""
+        s = self.settings_source()
+        if s.input_mode == "never":
+            raise NeedsRealInput(
+                "this needs the person's mouse or keyboard, and their input mode is 'never' (agents work in the "
+                "background only). Use a ref with invoke, select or set_value instead, or ask the person to do "
+                "this step and wait_for() it")
+        if action == "activate" and s.input_mode != "full":
+            raise NeedsRealInput(
+                "activate keeps a window in front, which needs input mode 'full'. In 'borrow' mode an action "
+                "that needs real input brings the window forward by itself and gives the foreground back")
+        return s
 
     def _untouched_since(self, t: float) -> bool:
         # Strict: with a coarse clock no time may have passed, and idle 0 then means "just touched".
@@ -1661,7 +1710,9 @@ class Gateway:
 
     def _give_back(self, lease_id: str, moved: bool = False) -> None:
         """Put back what a kept borrow of this lease took from the person. Whoever comes while that goes on waits
-        until it is done: it may be a key they press."""
+        until it is done: it may be a key they press. An agent's borrow waits longer (_others_in_front)."""
+        this = object()
+        self._going_back.add(this)
         mine = wait_answering(lambda: self._returning.acquire(blocking=False))
         try:
             kept = self._kept.pop(lease_id, None)
@@ -1670,17 +1721,18 @@ class Gateway:
         finally:
             if mine:
                 self._returning.release()
+            self._going_back.discard(this)
 
-    def _wait_for_person(self, s, lease_id: str, client: str, begun: float) -> float:
+    def _wait_for_person(self, lease_id: str, client: str, begun: float) -> float:
         """Wait until the person's input may be used: no human-input pause, no question they may be about to answer, no
         other agent with a menu open in front and, in "borrow" mode, idle for s.borrow_idle_s. Gives up human_wait_s
         after begun. Returns the seconds waited. Meanwhile other agents have their turn."""
         t0 = time.monotonic()
         while True:
             self.leases.check(lease_id, client, human_ok=True)  # a panic or operator pause stops it at once
-            human = self.leases.human_paused()
+            s, human = self.settings_source(), self.leases.human_paused()
             idle = self.checks.person_idle_s()
-            taken = "a question to the person is open" if self._questions else self._others_in_front(lease_id)
+            taken = "a question to the person is open" if self._is_asking() else self._others_in_front(lease_id)
             if not human and not taken and (s.input_mode != "borrow" or idle >= s.borrow_idle_s):
                 return time.monotonic() - t0
             if time.monotonic() - begun >= self.human_wait_s:
@@ -1703,7 +1755,7 @@ class Gateway:
                 if time.monotonic() - at < KEEP_FOR_OTHERS_S:
                     return "another agent has a menu or dialog open in front"
                 self._give_back(other)
-        return ""
+        return "the person's own window is just going back in front" if self._going_back else ""
 
     def _bring_scope_forward(self, scope, target: Target | None) -> bool:
         """Put the scope's window (or the target's dialog) in front for real input. A screen scope acts

@@ -100,6 +100,10 @@ class ApproverChain:
         self._open: threading.Event | None = None  # set to close the question that is open
         self.last: dict = {}
 
+    @property
+    def asking(self) -> bool:
+        return self._lock.locked()
+
     def cancel(self) -> None:
         """Close the question that is open and those that wait. Nobody has answered them."""
         with self._state:

@@ -277,6 +277,133 @@ def test_nothing_is_borrowed_while_a_question_is_open(tmp_path, monkeypatch):
     assert done == ["second"] and got["result"]["ok"]
 
 
+def test_a_second_step_of_the_same_agent_waits_for_the_answer_to_the_first(tmp_path):
+    """Else it could change what the person is being asked about."""
+    desk, done = Desk(), []
+    team = Team(tmp_path, approver=desk)
+    lease = team.take("window:16")
+    asking, _ = in_thread(team.click, lease, lambda t, p: done.append("Delete") or {"background": True}, name="Delete")
+    assert desk.open.wait(5)
+    second, got = in_thread(team.click, lease, lambda t, p: done.append("Next") or {"background": True})
+    time.sleep(0.3)
+    assert not done and second.is_alive()
+    desk.go.set()
+    for t in (asking, second):
+        t.join(5)
+    assert done == ["Delete", "Next"] and got["result"]["ok"]
+
+
+def change_mode(team):
+    team.settings = st.Settings(input_mode="never", max_agents=4)
+
+
+def make_read_only(team):
+    team.g.registry.set_limits("agent", read_only=True)
+
+
+@pytest.mark.parametrize("change, error", [(change_mode, E.NeedsRealInput), (make_read_only, E.Narrowed)])
+def test_what_the_person_changes_while_an_agent_waits_for_their_mouse_counts(tmp_path, monkeypatch, change, error):
+    desk, done, front = Desk(), [], []
+    team = borrowing(tmp_path, monkeypatch, approver=desk, checks={
+        "foreground": lambda: 0x99, "bring_forward": front.append})
+    first, second = team.take("window:16"), team.take("window:32")
+    asking, _ = in_thread(team.click, first, name="Delete")
+    assert desk.open.wait(5)
+    waiting, got = in_thread(team.click, second, borrow(done, "second"))
+    time.sleep(0.3)
+    change(team)
+    desk.go.set()
+    waiting.join(5)
+    asking.join(5)
+    assert isinstance(got["error"], error) and not done and not front
+
+
+def test_nothing_is_borrowed_while_the_person_is_asked_whether_an_agent_goes_on(tmp_path, monkeypatch):
+    desk, done = Desk(), []
+    team = borrowing(tmp_path, monkeypatch, approver=desk)
+    first, second = team.take("window:16"), team.take("window:32")
+    desk.answer = False
+    desk.go.set()
+    for _ in range(2):
+        with pytest.raises(E.ApprovalDenied):
+            team.click(first, name="Delete")
+    desk.go.clear()
+    desk.open.clear()
+    desk.answer = True
+    resuming, _ = in_thread(team.g.resume)
+    assert desk.open.wait(5)
+    waiting, _ = in_thread(team.click, second, borrow(done, "second"))
+    time.sleep(0.4)
+    assert not done
+    desk.go.set()
+    waiting.join(5)
+    resuming.join(5)
+    assert done == ["second"]
+
+
+def test_nothing_is_borrowed_while_a_window_goes_back_to_the_person(tmp_path, monkeypatch):
+    order, going = [], threading.Event()
+
+    def slow_restore(saved):
+        going.set()
+        time.sleep(0.6)
+        order.append("back")
+        return {"cursor": True, "foreground": True}
+
+    team = borrowing(tmp_path, monkeypatch, checks={
+        "left_open": lambda s, front: s.binding.hwnd == 16, "person_watch": FakeWatch, "restore_desk": slow_restore})
+    first, second = team.take("window:16"), team.take("window:32")
+    team.click(first, borrow([], "first"))
+    threading.Thread(target=team.g._give_back, args=(first,), daemon=True).start()
+    assert going.wait(5)
+    team.click(second, borrow(order, "second"))
+    assert order[:2] == ["back", "second"]
+
+
+def test_a_grant_that_the_person_takes_away_while_they_are_asked_is_gone(tmp_path):
+    desk = Desk()
+    team = Team(tmp_path, approver=desk)
+    team.g.registry.set_grants("agent", window="approve")
+    taking, got = in_thread(team.take, "window:16")
+    assert desk.open.wait(5)
+    team.g.registry.set_grants("agent", window="deny")
+    desk.go.set()
+    taking.join(5)
+    assert isinstance(got["error"], E.NotGranted) and not team.g.leases.all()
+
+
+def test_an_agent_with_a_window_that_waits_for_another_takes_no_second_place(tmp_path):
+    team = Team(tmp_path, agents=2)
+    first, second, third = team.session(), team.session(), team.session()
+    team.take("window:16", first)
+    held = team.take("window:32", second)
+    with pytest.raises(E.LeaseBusy):
+        team.take("window:32", team.session(first.session.key))
+    team.g.release(team.token, held)
+    assert team.take("window:48", third)
+    team.g.release(team.token, team.g.leases.of(first.session).id)
+    with pytest.raises(E.LeaseInvalid):  # it has gone, and its place in the queue with it
+        team.session(first.session.key)
+
+
+def test_the_clock_of_a_lease_stands_still_until_its_last_question_is_answered():
+    clock = Clock()
+    leases = LeaseManager(clock)
+    lease = leases.acquire("a", scope_of("window:16"), ttl_s=60)
+    one, other = leases.question("a"), leases.question("a")
+    one.__enter__()
+    clock.t += 10
+    other.__enter__()
+    one.__exit__(None, None, None)
+    clock.t += 100
+    assert leases.get(lease.id)
+    other.__exit__(None, None, None)
+    clock.t += 59
+    assert leases.get(lease.id)
+    clock.t += 2
+    assert not leases.get(lease.id)
+
+
 def test_an_agent_that_waits_for_the_mouse_gives_up_in_the_end(tmp_path, monkeypatch):
     desk = Desk()
     team = borrowing(tmp_path, monkeypatch, approver=desk, human_wait_s=0.3)

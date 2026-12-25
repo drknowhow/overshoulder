@@ -82,6 +82,7 @@ class Lease:
     actions: int = 0
     meta: dict = field(default_factory=dict)
     session: Session | None = None
+    asking: int = 0  # how many questions to the person are open for it
     asking_since: float | None = None
     place: int = 0  # 0, 1, ...: which of the places it has, and with it its colour
 
@@ -263,14 +264,18 @@ class LeaseManager:
         with self._lock:
             held = self.of(agent)
             if held:
-                held.asking_since = self._clock()
+                held.asking += 1
+                if held.asking_since is None:
+                    held.asking_since = self._clock()
         try:
             yield
         finally:
             with self._lock:
-                if held and held.asking_since is not None:
-                    held.expires_at += self._clock() - held.asking_since
-                    held.asking_since = None
+                if held:
+                    held.asking -= 1
+                    if not held.asking:
+                        held.expires_at += self._clock() - held.asking_since
+                        held.asking_since = None
 
     def check_turn(self, client: str, request: Request | None, scope=None) -> None:
         """Queue before asking for approval, and check again when granting the lease."""
@@ -295,6 +300,7 @@ class LeaseManager:
                                 holder=a.label, position=self._position(owner, scope))
             if self.of(owner) is not None:  # it changes its own window and keeps its place
                 return
+            holders = {a.owner for a in others}
             for head in self._queue:
                 if head == owner:
                     break
@@ -304,8 +310,8 @@ class LeaseManager:
                         and head.client == client and not head.returned):
                     continue
                 wants = self._wants.get(head)
-                could = not any(self._clash(a.scope, wants) for a in others)
-                free -= could  # a place is kept for the one who can take it
+                # A place is kept for one who can take it and has none yet.
+                free -= head not in holders and not any(self._clash(a.scope, wants) for a in others)
                 if free <= 0 or self._clash(wants, scope):
                     raise LeaseBusy("another session is first in the queue",
                                     holder=head.label if isinstance(head, Session) else head,
@@ -396,6 +402,7 @@ class LeaseManager:
         with self._lock:
             a = self._leases.get(lease_id)
             if a and a.client == client:
+                self.leave_queue(a.owner)  # it may have been waiting for another window
                 self._end(a, "released")
 
     def count_action(self, lease: Lease) -> None:
