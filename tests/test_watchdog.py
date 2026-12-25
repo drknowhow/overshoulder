@@ -104,6 +104,14 @@ def test_a_button_that_is_up_or_that_the_person_holds_is_left_alone(held, messag
     assert let_go == []
 
 
+def test_only_the_button_that_drags_is_let_go_of():
+    let_go = []
+    button = HeldButton(lambda x, y: let_go.append((x, y)), lambda pid: False)
+    button.saw(BUTTON_DOWN[1], 10, 20, OURS | 7 << 32)
+    button.look()
+    assert let_go == []
+
+
 def test_letting_go_is_tried_again_when_it_fails(held, monkeypatch):
     button, runs, let_go = held
 

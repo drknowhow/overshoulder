@@ -610,6 +610,30 @@ def has_focus(el: Element) -> bool:
         return False
 
 
+def focus_elsewhere(el: Element) -> bool:
+    """Whether the keyboard focus is certainly in another control, for a window in front. One that holds this one, or
+    that it holds, says nothing: a box passes the focus on, and some apps name their window only."""
+    if has_focus(el):
+        return False
+    try:
+        iuia, this = _iuia(), el.info.element
+        now = iuia.GetFocusedElement()
+        up = iuia.RawViewWalker.GetParentElement
+
+        def within(e, other) -> bool:
+            for _ in range(60):
+                if not e:
+                    return False
+                if iuia.CompareElements(e, other):
+                    return True
+                e = up(e)
+            return True  # too deep to tell
+
+        return bool(now) and not within(now, this) and not within(this, now)
+    except Exception:
+        return False
+
+
 def activate(hwnd: int) -> None:
     """Bring a top-level window to the front via UIA (no synthetic Alt press)."""
     UIAElementInfo(hwnd).element.SetFocus()

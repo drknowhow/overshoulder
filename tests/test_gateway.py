@@ -219,46 +219,59 @@ def test_an_app_keeps_its_own_focus_until_the_lease_ends(gw):
     """A list that opens while an agent types closes without it."""
     g, token, lease_id, _ = gw
     left = threading.Event()
-    g.checks.leave_focus = lambda hwnd: hwnd == 0x10 and left.set()
+    g.checks.leave_focus = lambda hwnd, wanted: hwnd == 0x10 and not wanted() and left.set()
+    g.checks.own_focus = lambda hwnd, wanted: wanted()
     kept = {}
 
     def take(t, p):
         kept["take"] = p["take_focus"]
-        return {"background": p["take_focus"](0x10, lambda: True)}
+        return {"background": p["take_focus"](0x10)}
 
     g.run(token, lease_id, "type", take, params={"text": "a"})
     g.run(token, lease_id, "observe", lambda t, p: {}, read_only=True)
     assert not left.wait(0.1)
     g.release(token, lease_id)
     assert left.wait(5)
-    with pytest.raises(E.LeaseInvalid):  # one that comes too late
-        kept["take"](0x10, lambda: pytest.fail("the lease has ended"))
+    g.checks.own_focus = lambda hwnd, wanted: pytest.fail("the lease has ended")
+    with pytest.raises(E.LeaseInvalid):
+        kept["take"](0x10)
 
 
 def test_a_focus_that_an_app_gets_as_the_lease_ends_is_taken_back_and_the_next_agent_keeps_its_own(gw):
     g, token, lease_id, _ = gw
     order, inside, go_on = [], threading.Event(), threading.Event()
-    g.checks.leave_focus = lambda hwnd: order.append("left")
+    late = []  # what a busy app does only when nobody waits for it any more
 
-    def slow():
-        inside.set()
-        assert go_on.wait(5)
+    def slow(hwnd, wanted):
+        late.append(wanted)
+        if not order:
+            inside.set()
+            assert go_on.wait(5)
         order.append("taken")
         return True
 
-    def step(lease, take):
-        g.run(token, lease, "type", lambda t, p: {"background": p["take_focus"](0x10, take)}, params={"text": "a"})
+    def leave(hwnd, wanted):
+        late.append(wanted)
+        order.append("left")
 
-    first = threading.Thread(target=lambda: step(lease_id, slow), daemon=True)
+    g.checks.own_focus, g.checks.leave_focus = slow, leave
+
+    def step(lease):
+        g.run(token, lease, "type", lambda t, p: {"background": p["take_focus"](0x10)}, params={"text": "a"})
+
+    first = threading.Thread(target=lambda: step(lease_id), daemon=True)
     first.start()
     assert inside.wait(5)
     g.release(token, lease_id)
     second = g.acquire(token, "window:16")["lease_id"]
     go_on.set()
     first.join(5)
-    step(second, lambda: order.append("the next one's") or True)
-    time.sleep(0.1)
-    assert order == ["taken", "left", "the next one's"]
+    end = time.monotonic() + 5
+    while "left" not in order and time.monotonic() < end:
+        time.sleep(0.01)
+    assert not any(wanted() for wanted in late)
+    step(second)
+    assert order == ["taken", "left", "taken"] and all(wanted() for wanted in late)
 
 
 def test_the_persons_input_is_for_a_step_that_was_tried_without_it_and_looked_at(gw):
@@ -292,7 +305,9 @@ def test_the_persons_input_is_for_a_step_that_was_tried_without_it_and_looked_at
     assert step("double_click") and step(at=(40, 5))
     assert not step(at=(40, 5))  # once more takes another look, also after a step with their input
     look()
-    assert step(at=(40, 5), background=False) and not step(at=(40, 5))
+    assert step(at=(40, 5), background=False)
+    look()
+    assert not step(at=(40, 5))  # done with their input, it is tried without it again first
 
     assert not step(at=(70, 70), raises=E.NeedsRealInput("nothing was sent"))
     look()

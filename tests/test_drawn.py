@@ -207,6 +207,21 @@ def test_an_app_has_a_focus_of_its_own_while_an_agent_types_in_it(wpf):
     assert not bg._gui(main).hwndActive and w.foreground() == front
 
 
+def test_a_call_that_a_busy_app_does_late_leaves_the_focus_as_the_agents_want_it(wpf):
+    main = wpf("Search")[0].hwnd["main"]
+
+    def active():
+        return bg._gui(main).hwndActive == main
+
+    assert not bg.own_focus(main, lambda: False) and not active()  # its lease has ended
+    assert bg.own_focus(main) and active()
+    bg.leave_focus(main, lambda: True)  # the next agent has the window by now
+    assert active()
+    bg.leave_focus(main)
+    ends = iter([True, False])
+    assert not active() and not bg.own_focus(main, lambda: next(ends)) and not active()
+
+
 def test_a_dialog_the_app_draws_gets_a_name_but_no_yes(wpf):
     app, agent = wpf("Search", "asks")
     agent.act("focus", "Name", "Edit")

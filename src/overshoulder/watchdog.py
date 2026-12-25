@@ -160,7 +160,6 @@ class Operator:
 from overshoulder.driver import windows as w  # noqa: E402
 from overshoulder.driver.input import click_inputs, is_ours, send, sender_of  # noqa: E402
 from overshoulder.driver.person import (  # noqa: E402,F401  (re-exported for tests)
-    BUTTON_DOWN,
     HOOKPROC,
     KBDLLHOOKSTRUCT,
     MSLLHOOKSTRUCT,
@@ -171,6 +170,7 @@ from overshoulder.driver.person import (  # noqa: E402,F401  (re-exported for te
 )
 
 WM_HOTKEY, WM_TIMER, WM_QUIT = 0x0312, 0x0113, 0x0012
+WM_LBUTTONDOWN, WM_LBUTTONUP = 0x0201, 0x0202
 DEFAULT_HOTKEY = "ctrl+alt+p"
 TICK_MS = 250
 MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT = 0x1, 0x2, 0x4, 0x4000
@@ -214,22 +214,19 @@ class HeldButton:
 
     def __init__(self, let_go=_put_back, running=w.is_running):
         self._let_go, self._running = let_go, running
-        # What will say that it is up again, the program that pressed it, and where.
-        self._held: tuple[int, int, int, int] | None = None
+        self._held: tuple[int, int, int] | None = None  # the program that pressed it, and where
 
     def saw(self, message: int, x: int, y: int, extra_info: int) -> None:
-        """A mouse event, of the agent's or anyone else's."""
-        ours = message in BUTTON_DOWN and is_ours(extra_info)
-        if ours and (pid := sender_of(extra_info)):
-            self._held = message + 1, pid, x, y
-        elif self._held and message in (self._held[0], self._held[0] - 1):
-            self._held = None  # it is up, or the person has pressed it themselves by now
+        """A mouse event, of the agent's or anyone else's. Only the left button drags."""
+        if message in (WM_LBUTTONDOWN, WM_LBUTTONUP):  # up again, or pressed, perhaps by the person themselves
+            pid = sender_of(extra_info) if message == WM_LBUTTONDOWN and is_ours(extra_info) else 0
+            self._held = (pid, x, y) if pid else None
 
     def look(self) -> None:
-        if self._held is None or self._running(self._held[1]):
+        if self._held is None or self._running(self._held[0]):
             return
         try:
-            self._let_go(*self._held[2:])
+            self._let_go(*self._held[1:])
         except Exception as e:  # as while the PC is locked. The panic key is on this thread, so nothing may end it
             _say(f"could not let go of the mouse button yet: {e}")
             return

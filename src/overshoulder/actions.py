@@ -546,27 +546,27 @@ class Ladder:
 
     def _take_focus(self, top: int) -> bool:
         """own_focus, which the gateway ends with the lease."""
-        take = self.p.get("take_focus")
-        return take(top, lambda: bg.own_focus(top)) if take else bg.own_focus(top)
+        return self.p.get("take_focus", bg.own_focus)(top)
 
     def _keep_own_focus(self, el=None) -> None:
         """Right before the keys go out: the app may have lost its own focus again. While nobody types, Windows can let
         an app come in front as it gets that, and then the guard puts the person's window back. el: the field the keys
-        are for. If it has no window of its own, the app may give the focus to another one as it gets it back."""
-        if not self.active:
-            return
-        if not bg.has_own_focus(self.active):
-            try:
-                taken = self._take_focus(self.active)
-            except bg.NoAnswer as e:
-                raise AppBusy("it did not answer when it was to take keys behind the person's window") from e
-            if not taken:
+        are for. If it has no window of its own, another one in the same window may have the focus."""
+        try:
+            if self.active and not bg.has_own_focus(self.active) and not self._take_focus(self.active):
                 raise bg.BackgroundUnsupported("the app did not stay active behind the person's window")
-        if el is not None and not uia.control_window(el) and not uia.has_focus(el):
-            uia.give_focus(el)
-            if not uia.has_focus(el):
-                raise bg.BackgroundUnsupported("the app does not say that this field has the focus")
+            if el is not None and not uia.control_window(el) and self._not_there(el):
+                uia.give_focus(el)
+                if self._not_there(el):
+                    raise bg.BackgroundUnsupported("this field did not get the focus")
+        except bg.NoAnswer as e:  # no key has gone out
+            raise AppBusy("it did not answer when it was to take keys") from e
         self._gate()  # that can have taken a while, with a panic in between
+
+    def _not_there(self, el) -> bool:
+        """Whether another control has the focus, as far as that can be known: an app that is active names it, others
+        only while they are in front."""
+        return not uia.has_focus(el) if self.active else self._scope_in_front() and uia.focus_elsewhere(el)
 
     def _not_focused(self, el, own: int) -> str:
         """Give an element the focus inside its window. Returns why letters might go to another control all the same, ""
@@ -619,6 +619,9 @@ class Ladder:
             if el is not None and self._window(el) not in (0, bg.root_of(fg) or fg):
                 raise TargetStale("another window of the app is in front of the target's, and the text would go "
                                   "there; observe again")
+            if el is not None and uia.focus_elsewhere(el):
+                raise PatternUnsupported("another control kept the focus, and the text would go there; use the ref of "
+                                         "the field itself, or click it first")
             inp.type_text(fg, text, abort=b.abort)
         self._borrowed(b, "real_typing")
         return self._done("real_typing", background=False)

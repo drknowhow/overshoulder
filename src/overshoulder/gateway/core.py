@@ -108,8 +108,8 @@ class Target:
 
 @dataclass
 class _Step:
-    """A step that an agent has done, and whether it has looked at the window since: only then may it ask for the
-    person's mouse and keyboard to do it once more."""
+    """A step that an agent has done without the person's mouse and keyboard, and whether it has looked at the window
+    since: only then may it ask for theirs to do it once more."""
     action: str
     places: list[tuple[int, int]]
     on: tuple  # what it is for where no place says that: the control with the focus, or one that isn't shown
@@ -433,8 +433,10 @@ class Checks:
     restore_desk: Callable[[Any], dict] = _restore_desk
     hold_front: Callable[[Any, int, int], None] = _hold_front
     person_watch: Callable[..., Any] = PersonWatch
-    # Ends what keeps a window active behind the person's own, so that it took the keys sent to it.
-    leave_focus: Callable[[int], None] = bg.leave_focus
+    # Keeps a window active behind the person's own, so that it takes the keys sent to it, and ends that. Both ask
+    # whether an agent needs it at the moment they act.
+    own_focus: Callable[[int, Callable[[], bool]], bool] = lambda h, wanted: bg.own_focus(h, wanted)
+    leave_focus: Callable[[int, Callable[[], bool]], None] = bg.leave_focus
     # Notes from now on which window gets the focus in any app, so that keys go there while the person's is in front.
     follow_focus: Callable[[], None] = bg.follow_focus
     left_open: Callable[[Any, int], bool] = _left_open
@@ -692,19 +694,19 @@ class Gateway:
         self._give_back(lease_id)
         self.log.write("lease_released", client=client.name, lease=lease_id)
 
-    def _take_focus(self, lease_id: str, client: str, hwnd: int, take: Callable[[], bool]) -> bool:
-        """Make a window the active one of its app for this lease, with take(). A lease that has ended gets none, and
-        the next one waits here until the last one has left it."""
+    def _take_focus(self, lease_id: str, client: str, hwnd: int) -> bool:
+        """Make a window the active one of its app for this lease. A lease that has ended gets none, and the next one
+        waits here until the last one has left it."""
         with self._focus_lock:
             self.leases.check(lease_id, client, human_ok=True)
             self._own_focus[hwnd] = lease_id
-            return take()
+            return self.checks.own_focus(hwnd, lambda: hwnd in self._own_focus)
 
     def _leave_focus(self, lease_id: str) -> None:
         with self._focus_lock:
             for hwnd in [h for h, by in self._own_focus.items() if by == lease_id]:
                 del self._own_focus[hwnd]
-                self.checks.leave_focus(hwnd)
+                self.checks.leave_focus(hwnd, lambda hwnd=hwnd: hwnd in self._own_focus)
 
     def _lease_ended(self, lease, reason: str) -> None:
         threading.Thread(target=self._leave_focus, args=(lease.id,), name="overshoulder-focus", daemon=True).start()
@@ -982,7 +984,7 @@ class Gateway:
                 scope, hwnd, typing, menu_of)
             params["scope_focus"] = focus_info
             params["focus_now"] = lambda: self.checks.scope_focus(scope)
-            params["take_focus"] = lambda hwnd, take: self._take_focus(lease_id, client.name, hwnd, take)
+            params["take_focus"] = lambda hwnd: self._take_focus(lease_id, client.name, hwnd)
             step = _Step.of(action, (target, to_target), params, focus_info)
             done = lease.meta.setdefault("steps", [])
             params["tried"] = any(x.looked and x.again(step) for x in done)
@@ -995,8 +997,9 @@ class Gateway:
             if action in LOOKS:
                 for x in done:
                     x.looked = True
-            elif not read_only:
-                done[:] = [x for x in done if not x.again(step)][1 - STEPS_KEPT:] + [step]
+            elif not read_only:  # done with their input, it takes another direct try before it may have that again
+                direct = isinstance(result, dict) and result.get("background")
+                done[:] = [x for x in done if not x.again(step)][1 - STEPS_KEPT:] + ([step] if direct else [])
             self.leases.count_action(lease)
             try:
                 verdict = verify(target, params, result) if verify else {"ok": True, "method": "none"}

@@ -25,6 +25,7 @@ from overshoulder import approvals, phone  # noqa: E402
 from overshoulder import settings as st  # noqa: E402
 from overshoulder.driver import background as bg  # noqa: E402
 from overshoulder.driver import input as inp  # noqa: E402
+from overshoulder.driver import uia  # noqa: E402
 from overshoulder.driver import windows as w  # noqa: E402
 from overshoulder.gateway import policy  # noqa: E402
 from overshoulder.gateway.errors import GatewayError  # noqa: E402
@@ -182,6 +183,15 @@ def test_an_agent_fills_in_a_web_page_while_they_type(desk, tmp_path, monkeypatc
         desk.hands.done()
         assert desk.read("Subject") == "Hello again"
         desk.assert_all_arrived(LETTER * 2)
+        w.user32.SwitchToThisWindow(page.hwnd["main"], True)
+        desk.until_front(page)
+        subject, message = (desk.svc.cache.get(desk.ref(name)) for name in ("Subject", "Message"))
+        uia.focus(subject)
+        time.sleep(0.3)
+        assert uia.has_focus(subject) and not uia.focus_elsewhere(subject) and uia.focus_elsewhere(message)
+        desk.act("type", ref=desk.ref("Message"), text=" three")
+        assert (desk.read("Subject"), desk.read("Message")) == ("Hello again", "one\ntwo three")
+        desk.back()
         desk.work_in(desk.app)
         end = time.time() + 5
         while bg._gui(page.hwnd["main"]).hwndActive and time.time() < end:

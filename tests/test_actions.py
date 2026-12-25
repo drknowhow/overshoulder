@@ -722,7 +722,7 @@ def test_a_focus_steal_is_restored_and_reported_but_not_refused(env, monkeypatch
 def test_an_app_that_drops_keys_gets_them_with_a_focus_of_its_own(env, monkeypatch, step, direct, real):
     calls, p = env
     in_front, takes_it, holds = False, [True, True], []
-    p["take_focus"] = lambda top, take: holds.append(top) or take()
+    p["take_focus"] = lambda top: holds.append(top) or A.bg.own_focus(top)
     p["gate"] = calls.hook("gate")
     monkeypatch.setattr(A.bg, "drops_keys", lambda h: True)
     monkeypatch.setattr(A.bg, "has_own_focus", lambda h: False)  # the guard has brought the person's window back
@@ -784,6 +784,42 @@ def test_text_goes_out_only_while_its_own_field_has_the_focus(env, monkeypatch, 
     with contextlib.nullcontext() if sent else pytest.raises(A.bg.BackgroundUnsupported, match="this field"):
         ladder._keep_own_focus(field)
     assert not says
+
+
+@pytest.mark.parametrize("in_front", [True, False])
+def test_with_the_window_in_front_another_field_that_has_the_focus_gets_no_text(env, monkeypatch, in_front):
+    """Nor do real keys go there. Behind another window nothing says for certain which field has it."""
+    calls, p = env
+    p["focus_now"] = lambda: {"password": False}
+    monkeypatch.setattr(A.Ladder, "_scope_in_front", lambda self: in_front)
+    monkeypatch.setattr(A.uia, "focus", lambda el: None)
+    monkeypatch.setattr(A.uia, "has_focus", lambda el: False)
+    monkeypatch.setattr(A.uia, "focus_elsewhere", lambda el: True)
+    monkeypatch.setattr(A.bg, "root_of", lambda h: 0x10)
+    monkeypatch.setattr(A.bg, "post_text", calls.hook("posted_chars"))
+    monkeypatch.setattr(A.Ladder, "_wait_landed", lambda self, *a: True)
+    if in_front:
+        with pytest.raises(A.PatternUnsupported, match="another control kept the focus"):
+            A.Ladder(FakeScope(), p, "auto").type_text(Field(), "abc")
+        assert not {"posted_chars", "real_typing"} & set(calls)
+    else:
+        assert A.Ladder(FakeScope(), p, "auto").type_text(Field(), "abc").method == "posted_chars"
+
+
+def test_an_app_that_hangs_as_a_field_gets_the_focus_was_sent_no_text(env, monkeypatch):
+    calls, p = env
+    p["gate"] = lambda: None
+    ladder = A.Ladder(FakeScope(), p, "background")
+    ladder.active = 0x20
+
+    def hangs(el):
+        raise A.bg.NoAnswer("busy")
+
+    monkeypatch.setattr(A.bg, "has_own_focus", lambda h: True)
+    monkeypatch.setattr(A.uia, "has_focus", lambda el: False)
+    monkeypatch.setattr(A.uia, "give_focus", hangs)
+    with pytest.raises(A.AppBusy):
+        ladder._keep_own_focus(object())
 
 
 @pytest.mark.parametrize("step, direct, real", [

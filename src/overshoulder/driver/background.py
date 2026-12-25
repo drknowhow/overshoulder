@@ -649,18 +649,22 @@ def has_own_focus(top: int) -> bool:
     return gui.hwndActive == top and bool(gui.hwndFocus) and root_of(gui.hwndFocus) == top
 
 
-def own_focus(hwnd: int) -> bool:
+def own_focus(hwnd: int, wanted: Callable[[], bool] = lambda: True) -> bool:
     """Make a window the active one of its app, as a click into it does, while the person's window stays in front: every
     app has a focus of its own. It stays active until leave_focus, because a list that opens while somebody types
     closes when its window isn't active any more. False if that can't be: the window is minimized, or the person is in
-    another one of the app, which would lose the focus."""
+    another one of the app, which would lose the focus. wanted: whether an agent still needs it. A busy app may do all
+    this only when nobody waits for it any more."""
     top = root_of(hwnd) or hwnd
 
     def take() -> None:
         with _joined(top):
-            user32.SetActiveWindow(top)
-            if not has_own_focus(top):
-                user32.SetFocus(top)
+            if wanted():
+                user32.SetActiveWindow(top)
+                if not has_own_focus(top):
+                    user32.SetFocus(top)
+        if not wanted():
+            _no_focus(top)
 
     if has_own_focus(top):
         return True
@@ -670,20 +674,22 @@ def own_focus(hwnd: int) -> bool:
     return has_own_focus(top)
 
 
-def leave_focus(hwnd: int) -> None:
-    """End own_focus: the app has no active window any more, unless the person is in it by now."""
-    def leave() -> None:
-        nowhere = user32.CreateWindowExW(WS_EX_TOOLWINDOW, "Static", None, WS_POPUP, 0, 0, 1, 1, None, None, None, None)
-        try:
-            with _joined(hwnd):
-                if _gui(hwnd).hwndActive == hwnd != (user32.GetForegroundWindow() or 0):
-                    user32.SetActiveWindow(nowhere)  # it is never shown; there is no other way to say "none"
-        finally:
-            user32.DestroyWindow(nowhere)
-
+def leave_focus(hwnd: int, wanted: Callable[[], bool] = lambda: False) -> None:
+    """End own_focus: the app has no active window any more, unless the person is in it by now or, wanted, the next
+    agent needs it."""
     if user32.IsWindow(hwnd):
         with contextlib.suppress(BackgroundUnsupported, NoAnswer):
-            in_app(hwnd, leave, 1)
+            in_app(hwnd, lambda: _no_focus(hwnd, wanted), 1)
+
+
+def _no_focus(hwnd: int, wanted: Callable[[], bool] = lambda: False) -> None:
+    nowhere = user32.CreateWindowExW(WS_EX_TOOLWINDOW, "Static", None, WS_POPUP, 0, 0, 1, 1, None, None, None, None)
+    try:
+        with _joined(hwnd):
+            if not wanted() and _gui(hwnd).hwndActive == hwnd != (user32.GetForegroundWindow() or 0):
+                user32.SetActiveWindow(nowhere)  # it is never shown; there is no other way to say "none"
+    finally:
+        user32.DestroyWindow(nowhere)
 
 
 def click_button(hwnd: int) -> None:
