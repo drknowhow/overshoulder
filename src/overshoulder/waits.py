@@ -77,15 +77,17 @@ class Fired:
     hwnd: int = 0  # the window it was seen in
 
 
-def _windows():
+def _windows(agents_desktop: bool = False):
+    from overshoulder.driver import desktops
     from overshoulder.driver import windows as w
-    return w.top_windows()
+    return w.top_windows(desktops.is_for_agents) if agents_desktop else w.top_windows()
 
 
-def _match_windows(cond: dict, allowed: list[str], hidden=frozenset(), busy=None):
+def _match_windows(cond: dict, settings: Settings, hidden=frozenset(), busy=None):
     rx = re.compile(cond["title_re"], re.IGNORECASE) if cond.get("title_re") else None
     out = []
-    for info in _windows():
+    allowed = settings.wait_processes
+    for info in _windows(settings.agents_desktop):
         if busy and busy(info.hwnd):
             continue
         if allowed and info.process.lower() not in allowed:
@@ -153,12 +155,11 @@ class Waiter:
 
     def _baseline(self, c: dict) -> dict:
         kind = c["kind"]
-        allowed = self.settings.wait_processes
         if kind == "window_appears":
             # A window becoming free is not a new window.
-            return {"seen": {i.hwnd for i in _match_windows(c, allowed, self.hidden)}}
+            return {"seen": {i.hwnd for i in _match_windows(c, self.settings, self.hidden)}}
         if kind in ("window_closes", "title_changes"):
-            wins = _match_windows(c, allowed, self.hidden, self.busy)
+            wins = _match_windows(c, self.settings, self.hidden, self.busy)
             if not wins:
                 raise WaitError(f"no window matches {c}; it has to exist when the wait starts")
             return {"hwnds": {i.hwnd for i in wins}, "titles": {i.hwnd: i.title for i in wins}}
@@ -180,9 +181,8 @@ class Waiter:
     def _check_one(self, c: dict, st: dict) -> tuple[str, int] | tuple[str] | None:
         """What happened, and in which window."""
         kind = c["kind"]
-        allowed = self.settings.wait_processes
         if kind == "window_appears":
-            for info in _match_windows(c, allowed, self.hidden):
+            for info in _match_windows(c, self.settings, self.hidden):
                 if info.hwnd not in st["seen"]:
                     if not self.busy or not self.busy(info.hwnd):
                         return f"window opened: {info.title!r} ({info.process})", info.hwnd
@@ -215,7 +215,7 @@ class Waiter:
         # element and text kinds look inside matching windows
         from overshoulder.driver import background as bg
         from overshoulder.driver import uia
-        for win in _match_windows(c, allowed, self.hidden, self.busy):
+        for win in _match_windows(c, self.settings, self.hidden, self.busy):
             if uia.unreadable(win.hwnd) or not bg.answers(win.hwnd, BUSY_S):
                 continue  # reading a busy app would hold the desktop until it is back; look again next poll
             try:

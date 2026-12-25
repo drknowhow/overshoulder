@@ -506,6 +506,11 @@ def is_chromium(hwnd: int) -> bool:
     return w.class_name(hwnd) in CHROMIUM
 
 
+def shows_pages(hwnd: int) -> bool:
+    """Whether a top-level window is a browser's, or one that shows a web page in the same way."""
+    return is_chromium(hwnd) or bool(_first_child(hwnd, WEB_PAGE))
+
+
 def post_text(hwnd: int, text: str, abort: Callable[[], object] | None = None, delay: float = 0.004) -> None:
     """Post WM_CHAR for each UTF-16 unit; a line break becomes Enter (\\r). An app that drops_keys takes a line break
     from the key only, and no letter while the person holds Ctrl down in their own window."""

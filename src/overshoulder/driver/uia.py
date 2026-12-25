@@ -142,6 +142,48 @@ def roots_for_window(hwnd: int) -> list[int]:
     return [*(h for h, _ in w.owned_windows(hwnd)), hwnd]
 
 
+def _windows_apart(window: int) -> list[int]:
+    """The windows whose controls UI Automation leaves out of the tree of this one. While a window is on another desktop
+    those are its dialogs and every window inside it, which most classic controls are. Each tells of itself if asked."""
+    if not w.is_cloaked(window):
+        return []
+    dialogs = [h for h, _ in w.owned_windows(window)]
+    return [*dialogs, *(h for top in (window, *dialogs) for h in w.windows_inside(top))]
+
+
+def _find_all(window: int, condition, read=None, itself: bool = False) -> list:
+    """Everything in a window that meets a condition, found by UI Automation in one call. read: what to read of it in
+    that call. itself: the window counts too."""
+    from pywinauto.uia_defines import IUIA
+    scopes, out = IUIA().tree_scope, []
+    apart, seen = _windows_apart(window), set()
+    for part in (window, *apart):
+        scope = scopes["subtree" if itself or part != window else "descendants"]
+        try:
+            top = UIAElementInfo(part).element
+            found = top.FindAll(scope, condition) if read is None else top.FindAllBuildCache(scope, condition, read)
+        except Exception:
+            if part != window and not w.is_window(part):  # it has just closed
+                continue
+            raise
+        for e in (found.GetElement(i) for i in range(found.Length if found else 0)):
+            if apart and (key := tuple(e.GetRuntimeId() or ())):  # an item of a .NET menu or list has none
+                if key in seen:
+                    continue
+                seen.add(key)
+            out.append(e)
+    return out
+
+
+def _children(info, apart: bool) -> list:
+    """What UI Automation lists right below an element. apart: with the windows inside it that it leaves out."""
+    kids = info.children()
+    if not apart or not (own := info.element.CurrentNativeWindowHandle):
+        return kids
+    listed = {k.element.CurrentNativeWindowHandle for k in kids}
+    return [UIAElementInfo(h) for h in w.windows_inside(own, direct=True) if h not in listed] + kids
+
+
 def walk(cache: ElementCache, root_hwnd: int, max_nodes: int = 400, max_depth: int = 25,
          only_named: bool = False) -> list[Element]:
     """Breadth-first walk under a top-level window, skipping offscreen elements. UI Automation lists a
@@ -149,14 +191,14 @@ def walk(cache: ElementCache, root_hwnd: int, max_nodes: int = 400, max_depth: i
     own). A list opened by a combo box has no owner, so it stays with the window whose combo box it is."""
     root = UIAElementInfo(root_hwnd)
     out: list[Element] = [cache.put(root, root_hwnd, 0)]
-    frontier = [(root, 0)]
+    frontier, apart = [(root, 0)], w.is_cloaked(root_hwnd)
     while frontier and len(out) < max_nodes:
         nxt = []
         for info, depth in frontier:
             if depth >= max_depth:
                 continue
             try:
-                kids = info.children()
+                kids = _children(info, apart)
             except Exception:
                 continue
             for k in kids:
@@ -204,10 +246,8 @@ def by_automation_id(cache: ElementCache, root_hwnd: int, auto_id: str) -> list[
     from pywinauto.uia_defines import IUIA
     iuia = IUIA()
     cond = iuia.iuia.CreatePropertyCondition(iuia.UIA_dll.UIA_AutomationIdPropertyId, auto_id)
-    found = UIAElementInfo(root_hwnd).element.FindAll(iuia.tree_scope["descendants"], cond)
     out = []
-    for i in range(found.Length if found else 0):
-        e = found.GetElement(i)
+    for e in _find_all(root_hwnd, cond):
         try:
             if e.CurrentIsOffscreen:
                 continue
@@ -227,8 +267,7 @@ def items_shown_in(menu: int, window: int) -> list:
     iuia = IUIA()
     cond = iuia.iuia.CreatePropertyCondition(iuia.UIA_dll.UIA_ControlTypePropertyId,
                                              iuia.UIA_dll.UIA_MenuItemControlTypeId)
-    found = UIAElementInfo(window).element.FindAll(iuia.tree_scope["descendants"], cond)
-    infos = [UIAElementInfo(found.GetElement(i)) for i in range(found.Length if found else 0)]
+    infos = [UIAElementInfo(e) for e in _find_all(window, cond)]
     shown = w.window_rect(menu)
     return [i for i in infos if not _rect(i).empty and shown.contains(*_rect(i).center())]
 
@@ -248,9 +287,7 @@ def _all_that(root_hwnd: int, condition, props: tuple[str, ...], more: tuple[int
     read = ask.CreateCacheRequest()
     for prop in (*(getattr(ids, f"UIA_{prop}PropertyId") for prop in props), *more):
         read.AddProperty(prop)
-    found = UIAElementInfo(root_hwnd).element.FindAllBuildCache(
-        ids.TreeScope_Descendants, condition, read)
-    return [found.GetElement(i) for i in range(found.Length if found else 0)]
+    return _find_all(root_hwnd, condition, read)
 
 
 def _kind(element) -> str:
@@ -827,10 +864,9 @@ def password_rects(root_hwnd: int) -> list[Rect] | None:
         from pywinauto.uia_defines import IUIA
         iuia = IUIA()
         cond = iuia.iuia.CreatePropertyCondition(iuia.UIA_dll.UIA_IsPasswordPropertyId, True)
-        found = UIAElementInfo(root_hwnd).element.FindAll(iuia.tree_scope["subtree"], cond)
         out = []
-        for i in range(found.Length if found else 0):
-            r = found.GetElement(i).CurrentBoundingRectangle
+        for e in _find_all(root_hwnd, cond, itself=True):
+            r = e.CurrentBoundingRectangle
             rect = Rect(r.left, r.top, r.right, r.bottom)
             if not rect.empty:
                 out.append(rect)

@@ -28,8 +28,8 @@ from typing import Any
 from overshoulder import learn
 from overshoulder import scope as sc
 from overshoulder.driver import background as bg
+from overshoulder.driver import desktops, uia
 from overshoulder.driver import input as inp
-from overshoulder.driver import uia
 from overshoulder.driver import windows as w
 from overshoulder.driver.acts import acts
 from overshoulder.driver.person import PersonWatch, wait_answering
@@ -48,6 +48,7 @@ from overshoulder.gateway.errors import (
     NeedsRealInput,
     NoAnswer,
     NotYourTurn,
+    OtherDesktop,
     Paused,
     PersonActive,
     TakenOver,
@@ -481,6 +482,9 @@ class Checks:
     # whether a window is an open menu of another one's app.
     app_window_at: Callable[[int, int, int], int] = w.app_window_at
     is_menu_of: Callable[[int, int], bool] = w.is_menu_of
+    # Whether a window is on a desktop that is not in view, and whether it is a browser's or built like one.
+    elsewhere: Callable[[int], bool] = desktops.elsewhere
+    shows_pages: Callable[[int], bool] = bg.shows_pages
 
     def __post_init__(self):
         if self.foreground_in_scope is None:
@@ -676,6 +680,7 @@ class Gateway:
         # Borrow mode: a menu or dialog an agent opened stays in front for its next step, and what it borrowed
         # from the person goes back later. lease id -> (the borrow, monotonic time it was kept).
         self._kept: dict[str, tuple[Borrow, float]] = {}
+        self._jumped: set[str] = set()  # programs that came in front by themselves while on another desktop
         self._returning = threading.Lock()  # held while one of them is given back
         self._going_back: set[object] = set()  # one for each that is being given back or waits for that
         # The windows that are active behind the person's own, and the lease each is for.
@@ -724,6 +729,8 @@ class Gateway:
             binding = getattr(inner, "binding", None)
             if binding is not None and binding.pid in self.protected_pids:
                 raise Denied("that window belongs to Overshoulder itself; agents never drive it")
+            if binding is not None:
+                self._require_in_view(binding)
 
             def allowed() -> tuple[str, LeaseLimits]:
                 now = self.registry.authenticate(token)
@@ -1287,6 +1294,7 @@ class Gateway:
             scope.check_alive()
             if (binding := getattr(scope, "binding", None)) is not None:
                 self.require_answer(binding.hwnd)
+                self._require_in_view(binding)
             self.checks.desktop()
             lim = self.lease_limits(client.name, lease.meta.get("session_limits", Limits()))
             if not read_only:
@@ -1422,6 +1430,9 @@ class Gateway:
             elif not read_only:  # done with their input, it takes another direct try before it may have that again
                 direct = isinstance(result, dict) and result.get("background")
                 done[:] = [x for x in done if not x.again(step)][1 - STEPS_KEPT:] + ([step] if direct else [])
+                if binding is not None and isinstance(result, dict) and (result.get("focus") or {}).get("stolen") \
+                        and self.checks.elsewhere(binding.hwnd):
+                    self._jumped.add(binding.process.lower())
             self.leases.count_action(lease)
             try:
                 verdict = verify(target, params, result) if verify else {"ok": True, "method": "none"}
@@ -1775,6 +1786,15 @@ class Gateway:
         if presence:
             self._must_look(presence, windows, "the agent stopped")
 
+    def _require_in_view(self, binding) -> None:
+        """A window on another desktop is worked in only where the person's screen stays as it is."""
+        if not self.checks.elsewhere(binding.hwnd):
+            return
+        if self.checks.shows_pages(binding.hwnd):
+            raise OtherDesktop("a browser's picture stands still there, and it switches their screen when it is used")
+        if binding.process.lower() in self._jumped:
+            raise OtherDesktop("this app comes in front by itself, which switches their screen")
+
     def _rest(self, token: str, lease_id: str, scope, seconds: float) -> None:
         """Between two looks of a step that waits for something: the others have the turn, and then it is checked again
         whether the agent may still look."""
@@ -1787,6 +1807,7 @@ class Gateway:
         scope.check_alive()
         self.checks.desktop()
         if binding := getattr(scope, "binding", None):
+            self._require_in_view(binding)
             self.lease_limits(client.name, lease.meta.get("session_limits", Limits())).check_process(
                 binding.process, "the scope's window")
 
@@ -1869,6 +1890,10 @@ class Gateway:
         person that it still hits what it was judged by. stop: raises if they were in the agent's window meanwhile.
         gate: every check that can change while it waits, made before a window comes in front."""
         s = self._borrow_settings(action)
+        if (binding := getattr(scope, "binding", None)) is not None and self.checks.elsewhere(binding.hwnd):
+            raise NeedsRealInput("this window is on another desktop, and with the person's mouse or keyboard their "
+                                 "screen would switch there. Use a ref with invoke, select or set_value instead, or "
+                                 "ask them to move the window to the desktop they are on")
 
         def borrow(saved, waited: float) -> Borrow:
             return Borrow(self, scope, action, target, lease_id, client, s.input_mode, saved, waited, to_target, keys)

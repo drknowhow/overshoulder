@@ -124,7 +124,7 @@ def test_only_the_holder_can_wait_inside_a_busy_window(daemon, monkeypatch):
     d.gw.scope_factory = lambda spec: FakeScope()
     wins = [WindowInfo(16, "Notes", "Edit", 1, "notes.exe", Rect(0, 0, 100, 100))]
     monkeypatch.setattr(scope, "find_windows", lambda **kw: wins)
-    monkeypatch.setattr(waits, "_windows", lambda: wins)
+    monkeypatch.setattr(waits, "_windows", lambda agents_desktop: wins)
     monkeypatch.setattr(settings, "load_or_default", lambda: settings.Settings(waits_enabled=True))
     monkeypatch.setattr(background, "answers", lambda *args: True)
     monkeypatch.setattr(uia, "unreadable", lambda hwnd: False)

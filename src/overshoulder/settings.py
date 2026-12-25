@@ -52,6 +52,8 @@ class Settings:
     marks: bool = True
     # Agents are told what changed in their window, can wait for the next change, and can do several steps in a row.
     live: bool = True
+    # Agents find the windows on a Windows desktop named "Agents" too, and work in them there.
+    agents_desktop: bool = True
     # How many agents may work at the same time, each in a window of its own.
     max_agents: int = MAX_AGENTS
     # Agents may read text on screen with Windows OCR to find controls UI Automation can't see.

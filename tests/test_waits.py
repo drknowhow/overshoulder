@@ -51,13 +51,13 @@ def _win(hwnd, title, process="app.exe"):
 
 def test_window_appears_ignores_windows_open_before_the_wait(monkeypatch):
     shown = [[_win(1, "Save As")], [_win(1, "Save As")], [_win(1, "Save As"), _win(2, "Save As")]]
-    monkeypatch.setattr(W, "_windows", lambda: shown.pop(0) if len(shown) > 1 else shown[0])
+    monkeypatch.setattr(W, "_windows", lambda agents_desktop: shown.pop(0) if len(shown) > 1 else shown[0])
     out = W.wait([{"kind": "window_appears", "title_re": "Save As"}], fast(), timeout_s=5)
     assert out["fired"] and "Save As" in out["detail"]
 
 
 def test_any_condition_fires_the_wait(tmp_path, monkeypatch):
-    monkeypatch.setattr(W, "_windows", lambda: [])
+    monkeypatch.setattr(W, "_windows", lambda agents_desktop: [])
     target = tmp_path / "done.flag"
     threading.Timer(0.2, lambda: target.write_text("x")).start()
     out = W.wait([{"kind": "window_appears", "title_re": "Nope"}, {"kind": "file", "path": str(target)}],
@@ -76,14 +76,14 @@ def test_switched_off_kind_is_refused():
 
 
 def test_process_allow_list_hides_other_apps(monkeypatch):
-    monkeypatch.setattr(W, "_windows", lambda: [_win(5, "Secret", "bank.exe")])
+    monkeypatch.setattr(W, "_windows", lambda agents_desktop: [_win(5, "Secret", "bank.exe")])
     s = st.Settings(wait_processes=["notepad.exe"])
     with pytest.raises(W.WaitError):  # the window exists, but the wait may not see it
         W.Waiter([{"kind": "window_closes", "title_re": "Secret"}], s)
 
 
 def test_window_closes_needs_an_existing_window(monkeypatch):
-    monkeypatch.setattr(W, "_windows", lambda: [])
+    monkeypatch.setattr(W, "_windows", lambda agents_desktop: [])
     with pytest.raises(W.WaitError):
         W.Waiter([{"kind": "window_closes", "title_re": "Installer"}], st.Settings())
 
@@ -131,7 +131,7 @@ def test_switching_detection_off_mid_wait_ends_it(tmp_path):
 
 def test_a_program_hidden_mid_wait_never_fires_it(monkeypatch):
     shown = [[_win(1, "Bank", "bank.exe")], [_win(1, "Bank", "bank.exe"), _win(2, "Bank", "bank.exe")]]
-    monkeypatch.setattr(W, "_windows", lambda: shown.pop(0) if len(shown) > 1 else shown[0])
+    monkeypatch.setattr(W, "_windows", lambda agents_desktop: shown.pop(0) if len(shown) > 1 else shown[0])
     hidden = [frozenset()]
 
     def authorize():

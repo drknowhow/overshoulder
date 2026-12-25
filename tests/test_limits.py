@@ -230,7 +230,7 @@ def test_windows_and_waits_leave_out_denied_programs(tmp_path, monkeypatch):
     infos = [WindowInfo(0x10, "Notes", "Notepad", 1, "notepad.exe", Rect(0, 0, 10, 10)),
              WindowInfo(0x20, "Inbox", "Chrome_WidgetWin_1", 2, "chrome.exe", Rect(0, 0, 10, 10))]
     monkeypatch.setattr(sc, "find_windows", lambda **kw: infos)
-    monkeypatch.setattr(W, "_windows", lambda: infos)
+    monkeypatch.setattr(W, "_windows", lambda agents_desktop: infos)
     g = gateway_for_tests(tmp_path, checks=narrowing_checks())
     token = g.registry.add("agent-a", window="allow", limits={"deny_processes": ["chrome"]})
     svc = Service(g, shots_dir=tmp_path / "shots")

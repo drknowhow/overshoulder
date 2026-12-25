@@ -28,5 +28,5 @@ def pytest_collection_modifyitems(config, items):
         return
     skip = pytest.mark.skip(reason="desktop test; set OVERSHOULDER_DESKTOP_TESTS=1 on an interactive session")
     for item in items:
-        if "desktop" in item.keywords:
+        if item.get_closest_marker("desktop"):  # not by keyword, which a folder of that name is too
             item.add_marker(skip)

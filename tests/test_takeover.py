@@ -275,7 +275,7 @@ def test_a_window_that_is_closed_is_nobodys(team):
 
 def test_agents_over_mcp_do_not_see_it(daemon, monkeypatch):  # noqa: F811
     d, port, token = daemon
-    monkeypatch.setattr(sc.w, "top_windows", lambda: [w.WindowInfo(n, f"Window {n}", "Win", 1, "app.exe", BOUNDS)
+    monkeypatch.setattr(sc.w, "top_windows", lambda *also: [w.WindowInfo(n, f"Window {n}", "Win", 1, "app.exe", BOUNDS)
                                                       for n in (16, 32)])
     d.gw.checks, d.gw.scope_factory = ok_checks(), scope_of
     d.gw.taken.add(scope_of("window:16"))
@@ -303,7 +303,7 @@ def test_a_wait_does_not_tell_what_it_has_just_seen(daemon, monkeypatch):  # noq
     from overshoulder import waits
     d, port, token = daemon
     d.gw.checks, d.gw.scope_factory = ok_checks(), scope_of
-    monkeypatch.setattr(sc.w, "top_windows", lambda: [w.WindowInfo(16, "Window 16", "Win", 1, "app.exe", BOUNDS)])
+    monkeypatch.setattr(sc.w, "top_windows", lambda *also: [w.WindowInfo(16, "Window 16", "Win", 1, "app.exe", BOUNDS)])
     monkeypatch.setattr("overshoulder.driver.background.answers", lambda *a: True)
     monkeypatch.setattr("overshoulder.driver.uia.unreadable", lambda h: False)
     session = call(port, token, "take_scope", {"scope": "window:16"})["session"]

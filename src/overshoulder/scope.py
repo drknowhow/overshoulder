@@ -8,6 +8,7 @@ A screen scope is one monitor or all of them.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -195,11 +196,13 @@ def parse_scope(spec: str) -> Scope:
     return WindowScope(bind_window(int(arg, 0)))
 
 
-def find_windows(title_re: str | None = None, process: str | None = None) -> list[w.WindowInfo]:
-    """Candidate windows to scope to, filtered by title regex and/or process image name."""
+def find_windows(title_re: str | None = None, process: str | None = None,
+                 also: Callable[[int], bool] = lambda hwnd: False) -> list[w.WindowInfo]:
+    """Candidate windows to scope to, filtered by title regex and/or process image name. also: which of those that
+    are not in view."""
     rx = re.compile(title_re, re.IGNORECASE) if title_re else None
     out = []
-    for info in w.top_windows():
+    for info in w.top_windows(also):
         if rx and not rx.search(info.title):
             continue
         if process and info.process.lower() != process.lower():

@@ -483,6 +483,13 @@ there. An action can also open another program, such as a browser. That one goes
 because at any other time you may have opened it yourself. Only a key that you press in the very moment a window
 comes in front can still end up there.
 
+Agents can also work out of your sight, on a Windows desktop of their own. Press Win+Tab, add a desktop, rename it to
+**Agents**, and drag windows onto it; to have one back, drag it to yours. Agents find the windows there beside those on
+your desktop (untick it in `overshoulder settings` if you don't want that), and work in them only in the background, as
+your mouse or keyboard would take your screen there. Two kinds of apps have to stay with you, and an agent is told so
+(`other_desktop`): browsers and apps built like one, whose picture stands still there, and apps that come in front by
+themselves, which switches your screen. Windows on your other desktops are not listed.
+
 Your keys and an agent's stay apart: the Ctrl or Shift that you hold, or have just used, is no part of its
 shortcuts, clicks, drags and text, and the keys it holds down reach only its app. (An app can still see a key that you
 hold while UI Automation presses one of its controls.) Two windows of the same app share one keyboard, though. While you

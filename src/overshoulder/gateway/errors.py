@@ -171,6 +171,15 @@ class NotThere(GatewayError):
     code = "not_there"
 
 
+class OtherDesktop(GatewayError):
+    """The window is on a desktop that is not in view, and work in it would switch the person's screen there."""
+    code = "other_desktop"
+
+    def __init__(self, why: str):
+        super().__init__(f"this window is on another desktop, and {why}. Ask the person to move it to the desktop they "
+                         "are on (in Task View), and go on then")
+
+
 class WindowOpened(GatewayError):
     """A window opened that the agent has not announced, before a step was sent."""
     code = "window_opened"
