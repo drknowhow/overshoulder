@@ -47,7 +47,7 @@ from overshoulder.gateway.errors import (
     Unauthorized,
     VerifyFailed,
 )
-from overshoulder.gateway.lease import DEFAULT_TTL_S, HUMAN_PAUSE, PANIC_SUFFIX, LeaseManager
+from overshoulder.gateway.lease import DEFAULT_TTL_S, HUMAN_PAUSE, PANIC_SUFFIX, LeaseManager, Request
 from overshoulder.gateway.limits import PROCESS_NAMES, LeaseLimits, Limits, NarrowedScope
 from overshoulder.gateway.log import ActionLog
 from overshoulder.profiles import ProfileStore
@@ -587,17 +587,22 @@ class Gateway:
     # -- lease lifecycle -----------------------------------------------------------------------
 
     def acquire(self, token: str, scope_spec: str, ttl_s: float = DEFAULT_TTL_S,
-                log_text: bool = False, limits: dict | Limits | None = None) -> dict:
+                log_text: bool = False, limits: dict | Limits | None = None,
+                *, request: Request | None = None) -> dict:
         """log_text=True records typed text in the action log (for tutorial captions); off by default.
         limits: the caller's own narrowing (gateway.limits). Re-scoping on the lease it already holds keeps
         the limits it had and adds these; the person's standing limits for the client always apply."""
         client = None
+        agent = request.session if request else None
         try:
             self.check_config()
             client = self.registry.authenticate(token)
+            if agent and agent.credential != client.token_sha256:
+                raise Unauthorized("the client token changed")
+            label = agent.label if agent else client.name
             session = limits if isinstance(limits, Limits) else Limits.from_dict(limits)
             held = self.leases.active()
-            if held is not None and held.client == client.name:
+            if held is not None and held.client == client.name and held.session is agent:
                 session = held.meta.get("session_limits", Limits()).merge(session)
             inner = self.scope_factory(scope_spec)
             lim = self.lease_limits(client.name, session)
@@ -610,33 +615,45 @@ class Gateway:
             scope = NarrowedScope(inner, lambda n=client.name, s=session: self.lease_limits(n, s),
                                   window_processes=self.checks.window_processes)
             grant = self.registry.grant_for(client, scope.kind)
+            self.leases.check_turn(client.name, request)
             approved_by = None
             if grant == "approve":
                 eff = lim.chosen
-                req = {"kind": "lease", "client": client.name, "scope": scope.describe(),
-                       "reason": f"{client.name} wants {scope.kind} scope {scope.describe()}"
+                req = {"kind": "lease", "client": label, "scope": scope.describe(),
+                       "reason": f"{label} wants {scope.kind} scope {scope.describe()}"
                                  + (f" (limits: {eff.describe()})" if eff else ""),
                        **self._asked_about(scope, None)}
-                policy.require_approval(self.approver, req)
+                with self.leases.scope_question(request):
+                    policy.require_approval(self.approver, req)
                 approved_by = req.get("answered_by")
             self.checks.follow_focus()
-            lease = self.leases.acquire(client.name, scope, ttl_s)
+            if agent and self.registry.authenticate(token).token_sha256 != agent.credential:
+                raise Unauthorized("the client token changed while asking for approval")
+            renew = bool(held and held.meta.get("scope_spec") == scope_spec
+                         and held.meta.get("session_limits") == session
+                         and getattr(held.scope, "binding", None) == binding)
+            lease = self.leases.acquire(client.name, scope, ttl_s, request=request, renew=renew)
+            if held and lease.id != held.id:
+                self._give_back(held.id)
+            lease.meta["scope_spec"] = scope_spec
             lease.meta["log_text"] = bool(log_text)
             lease.meta["session_limits"] = session
         except GatewayError as e:
-            self.log.write("lease_refused", client=getattr(client, "name", None), scope=scope_spec,
+            self.log.write("lease_refused", client=agent.label if agent else getattr(client, "name", None),
+                           scope=scope_spec,
                            error=e.to_dict())
             raise
-        self.log.write("lease_acquired", client=client.name, lease=lease.id, scope=scope.describe(),
+        self.log.write("lease_acquired", client=lease.label, lease=lease.id, scope=scope.describe(),
                        ttl_s=lease.ttl_s, log_text=bool(log_text), limits=lim.to_dict(),
                        **({"approved_by": approved_by} if approved_by else {}))
         return {"lease_id": lease.id, "scope": scope.describe(), "ttl_s": lease.ttl_s, "limits": lim.to_dict()}
 
-    def hidden_for(self, client_name: str) -> Limits:
+    def hidden_for(self, client_name: str, request: Request | None = None) -> Limits:
         """Every limit on what this client may see now: the person's, plus its lease's own if it holds one.
         For the calls that need no lease (windows, wait_for)."""
         lease = self.leases.active()
-        session = lease.meta.get("session_limits", Limits()) if lease and lease.client == client_name else Limits()
+        owns = lease and lease.client == client_name and lease.session is (request.session if request else None)
+        session = lease.meta.get("session_limits", Limits()) if owns else Limits()
         return self.lease_limits(client_name, session).effective
 
     def lease_limits(self, client_name: str, session: Limits) -> LeaseLimits:
@@ -651,11 +668,16 @@ class Gateway:
 
     def release(self, token: str, lease_id: str) -> None:
         client = self.registry.authenticate(token)
+        held = self.leases.active()
         self.leases.release(lease_id, client.name)
         self._give_back(lease_id)
-        self.log.write("lease_released", client=client.name, lease=lease_id)
+        self.log.write("lease_released", client=held.label if held and held.id == lease_id else client.name,
+                       lease=lease_id)
 
     def _lease_ended(self, lease, reason: str) -> None:
+        # End callbacks run under the lease lock. Joining the encoder here would block panic.
+        if finish := lease.meta.pop("finish_recording", None):
+            threading.Thread(target=finish, name="finish-recording", daemon=True).start()
         rows = lease.meta.pop("rows", None)
         if rows:
             t = threading.Thread(target=self._learn, args=(lease.id, rows), name="overshoulder-learn", daemon=True)
@@ -703,8 +725,8 @@ class Gateway:
             session = lease.meta.get("session_limits", Limits())
             out["active"]["limits"] = self.lease_limits(lease.client, session).to_dict()
         pointer = self.pointer
-        active = out.get("active")
-        out["pointer"] = pointer if active and pointer and pointer["client"] == active["client"] else None
+        out["pointer"] = ({k: v for k, v in pointer.items() if k != "lease"}
+                          if lease and pointer and pointer["lease"] == lease.id else None)
         return out
 
     # -- watchdog hooks ------------------------------------------------------------------------
@@ -715,7 +737,7 @@ class Gateway:
             lease = self.leases.panic(reason)
             self._keep_panic(reason)
         self.log.note("lease_revoked", reason=reason, lease=getattr(lease, "id", None),
-                      client=getattr(lease, "client", None))
+                      client=getattr(lease, "label", None))
 
     def _kept_panic(self) -> str | None:
         """The panic that stood when the gateway last stopped."""
@@ -822,6 +844,7 @@ class Gateway:
             client = self.registry.authenticate(token)
             client_name = client.name
             lease = self.leases.check(lease_id, client.name, human_ok=True)
+            client_name = lease.label
             if not lease.meta.get("log_text"):
                 logged_params = _redact_text(logged_params)
             scope = lease.scope
@@ -889,7 +912,7 @@ class Gateway:
                         reason = (f"{action} on {unsure.name!r}, where a vision model saw it and nothing on "
                                   "screen confirms it")
                 if reason:
-                    req = {"kind": "action", "client": client.name, "action": action, "reason": reason,
+                    req = {"kind": "action", "client": lease.label, "action": action, "reason": reason,
                            "target": named.describe() if named else None, "scope": scope_desc,
                            **self._asked_about(scope, named),
                            **self._picture_of(scope, guessed or [t for t in (named,) if t is not None])}
@@ -909,7 +932,8 @@ class Gateway:
             shown = to_target if to_target is not None else target  # where the pointer ends up
             if shown is not None and (shown.kind == "point" or (shown.rect and not shown.rect.empty)):
                 x, y = shown.point()
-                self.pointer = {"x": x, "y": y, "action": action, "client": client.name, "at": time.time()}
+                self.pointer = {"x": x, "y": y, "action": action, "client": lease.label, "lease": lease.id,
+                                "at": time.time()}
             params["abort"] = lambda: self._check_background(lease_id, client.name, scope)
             params["gate"] = lambda: self._gate(token, lease_id, client.name, scope, action, read_only,
                                                  [t for t in (target, to_target) if t is not None], approved,
@@ -943,6 +967,11 @@ class Gateway:
                                    f"{verdict.get('expect_failed') or 'verify returned not ok'}")
         except Exception as e:
             # Every refusal and driver failure is logged before it propagates.
+            if lease is None:
+                logged_params = _redact_text(logged_params)
+                held = self.leases.active()
+                if held and held.id == lease_id and held.client == client_name:
+                    client_name = held.label
             error = e.to_dict() if isinstance(e, GatewayError) else \
                 {"code": getattr(e, "code", type(e).__name__), "message": str(e)}
             row = self.log.write("action", client=client_name, lease=lease_id, action=action,
@@ -977,6 +1006,9 @@ class Gateway:
         """The log row of an action that never got to run(): its ref is unknown or gone, or the app is busy."""
         try:
             client = self.registry.authenticate(token).name
+            held = self.leases.active()
+            if held and held.id == lease_id and held.client == client:
+                client = held.label
         except GatewayError:
             client = None
         self.log.write("action", client=client, lease=lease_id, action=action, params={"ref": ref}, target=None,

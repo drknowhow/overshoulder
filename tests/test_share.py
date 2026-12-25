@@ -156,6 +156,18 @@ def test_an_agent_export_needs_the_person(tmp_path):
     with pytest.raises(GatewayError) as e:
         s.profile(token, lease, "export")  # nobody is there to say yes
     assert e.value.code == "approval_denied" and not (tmp_path / "exports").exists()
+
+    def late_yes(req):
+        s.gw.panic()
+        return True
+
+    s.gw.approver = CallbackApprover(late_yes)
+    with pytest.raises(GatewayError) as e:
+        s.profile(token, lease, "export")
+    assert e.value.code == "lease_revoked" and not (tmp_path / "exports").exists()
+    s.gw.approver = CallbackApprover(lambda req: True)
+    assert s.gw.resume()
+    lease = s.acquire(token, "window:16")["lease_id"]
     s.gw.approver = CallbackApprover(lambda req: asked.append(req) or True)
     out = s.profile(token, lease, "export")
     assert asked[0]["action"] == "profile_export" and "no window titles" in asked[0]["reason"]

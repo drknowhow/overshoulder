@@ -3,7 +3,7 @@
 Both channels only make outbound requests, so nothing listens on this PC. A question carries a one-time
 nonce; an answer counts only if it names the pending nonce and carries an HMAC of it under a key that
 never leaves this PC (ntfy) or the shared webhook secret. What leaves the PC is the reason (the action
-and the control it is on), the program's name and when the question expires; the window title and a
+and the control it is on), the agent label, the program's name and when the question expires; the window title and a
 screenshot only when the person turns them on.
 
 ntfy: the question goes to a topic the person subscribes to in the ntfy app, with Allow and Deny
@@ -201,6 +201,8 @@ def phone_text(q: Question) -> str:
     lines = [q.reason]
     if q.process:
         lines.append(f"in {q.process}")
+    if q.request.get("kind") == "action" and q.request.get("client"):
+        lines.append(f"requested by {q.request['client']}")
     if q.title:
         lines.append(f"window: {q.title}")
     lines.append("expires " + time.strftime("%H:%M:%S", time.localtime(q.expires_at)))
