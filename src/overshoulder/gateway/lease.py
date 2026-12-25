@@ -355,6 +355,9 @@ class LeaseManager:
                 if (isinstance(owner, Session) and isinstance(head, Session)
                         and head.client == client and not head.returned):
                     continue
+                # One that has a place needn't wait for one that can't have any now. The turn would stay with nobody.
+                if own is not None and head not in holders and self._places() <= len(self._leases):
+                    continue
                 wants, watches = self._wants.get(head, (None, False))
                 # A place is kept for one who can take it and has none yet. One that has a place keeps it.
                 free -= own is None and head not in holders and not any(self._bars(a, wants, watches) for a in working)
@@ -373,12 +376,12 @@ class LeaseManager:
             self.leave_queue(session or client)
             now = self._clock()
             a = self.of(session or client)
-            if a and not a.held and a.watches == watch and (not request or renew):
-                a.scope, a.ttl_s, a.expires_at = scope, ttl_s, now + ttl_s
-                return a
             for b in [b for b in self._leases.values() if not watch and b is not a and not b.held and not b.watches
                       and self._clash(b.scope, scope)]:  # it has been idle, or check_turn() would have refused
                 self._next(b, PASSED, watches=True, expires_at=now + b.ttl_s)
+            if a and not a.held and a.watches == watch and (not request or renew):
+                a.scope, a.ttl_s, a.expires_at = scope, ttl_s, now + ttl_s
+                return a
             taken = {x.place for x in self._leases.values() if x is not a}
             place = a.place if a else next(n for n in range(len(taken) + 1) if n not in taken)
             if a:
