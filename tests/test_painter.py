@@ -69,8 +69,9 @@ def test_what_the_gateway_does_not_say_again_goes(painter, monkeypatch):
 
 def test_one_that_ends_is_started_again(painter):
     painter.wait(painter.show(window(7)), 8)
-    painter._process.kill()
-    until(lambda: not painter.can_see(7))
+    first = painter._process
+    first.kill()
+    until(lambda: not painter.can_see(7) and first.stdin.closed)
     until(lambda: painter.show(window(7)) and painter.can_see(7))
     assert len(painter.pids) == 2
 
