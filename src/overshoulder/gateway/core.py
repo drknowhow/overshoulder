@@ -994,17 +994,23 @@ class Gateway:
             raise NeedsRealInput(
                 "activate keeps a window in front, which needs input mode 'full'. In 'borrow' mode an action "
                 "that needs real input brings the window forward by itself and gives the foreground back")
-        kept = self._kept.pop(lease_id, None)
+        def borrow(saved, waited: float) -> Borrow:
+            return Borrow(self, scope, action, target, lease_id, client, s.input_mode, saved, waited, to_target)
+
+        b, kept = None, self._kept.get(lease_id)
         if kept is not None and s.input_mode == "borrow" and self._untouched_since(kept[1]):
             # The agent's window is still in front from its last step and the person has not touched
-            # anything since: carry on, and later give back the window they had before.
-            waited, saved = 0.0, kept[0].saved
-        else:
-            if kept is not None:
-                kept[0].give_back(moved=True)
+            # anything since: carry on, and later give back the window they had before. The new watch
+            # opens before the kept one ends, so that no key of theirs slips in between.
+            b = borrow(kept[0].saved, 0.0)
+            if self._kept.pop(lease_id, None) is not kept:  # they came back just now, and have their window
+                b.saved = None
+                b.__exit__(None, None, None)
+                b = None
+        if b is None:
+            self._give_back(lease_id, moved=True)
             waited = self._wait_for_person(s, lease_id, client)
-            saved = self.checks.desk_state() if s.input_mode == "borrow" else None
-        b = Borrow(self, scope, action, target, lease_id, client, s.input_mode, saved, waited, to_target)
+            b = borrow(self.checks.desk_state() if s.input_mode == "borrow" else None, waited)
         try:
             if not getattr(b.watch, "ok", False):
                 # Without its hooks nothing would notice the person taking the mouse back mid-action.

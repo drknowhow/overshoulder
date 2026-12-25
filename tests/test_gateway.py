@@ -904,6 +904,7 @@ def _keep_a_window(tmp_path):
         time.sleep(0.01)
     assert seen["restored"] == []
     g.checks.person_idle_s = lambda: 0.0  # the person is back
+    seen["go on"] = lambda: g.run(token, lease_id, "click", lambda t, p: real(p), target=Target("point", x=6, y=6))
     return g, seen, watches[-1], end
 
 
@@ -929,6 +930,41 @@ def test_a_key_waits_while_a_kept_window_is_on_its_way_back(tmp_path):
     assert going.wait(5)
     _press(watch, seen, arrived)
     assert arrived == [[(None, PERSON_WINDOW)]]
+
+
+def test_a_key_pressed_just_as_the_agent_goes_on_with_its_menu_arrives_in_their_own_window(tmp_path):
+    g, seen, kept, _ = _keep_a_window(tmp_path)
+    g.human_wait_s, idle, arrived = 0.3, [999.0], []
+    g.checks.person_idle_s = lambda: idle[0]
+
+    def watch(*a):  # the step has found them idle, and its own watch isn't there yet
+        idle[0] = 0.0
+        _press(kept, seen, arrived)
+        return FakeWatch(*a)
+
+    g.checks.person_watch = watch
+    with pytest.raises(E.PersonActive):  # the step waits for them now
+        seen["go on"]()
+    assert arrived == [[((7, 8), PERSON_WINDOW)]] and len(seen["forward"]) == 1
+
+
+def test_a_step_waits_for_a_kept_window_that_is_on_its_way_back(tmp_path):
+    """Or it would take the agent's own window, which is still in front, for the one the person had."""
+    g, seen, kept, _ = _keep_a_window(tmp_path)
+    g.checks.person_idle_s = lambda: 999.0
+    restore, state, going, order = g.checks.restore_desk, g.checks.desk_state, threading.Event(), []
+
+    def slowly(was):
+        going.set()
+        time.sleep(0.1)
+        order.append("back")
+        return restore(was)
+
+    g.checks.restore_desk = slowly
+    g.checks.desk_state = lambda: order.append("saved") or state()
+    kept.ok = False  # it goes back for a reason of its own
+    assert going.wait(5) and seen["go on"]()["ok"]
+    assert order[:2] == ["back", "saved"]
 
 
 @pytest.mark.parametrize("event", ["mouse moved", "panic", "too long", "no hook"])
