@@ -260,7 +260,7 @@ class Service:
             if op == "add":
                 return self._add_note(lease_id, app, item)
             if op == "export":
-                return self._export(scope, app)
+                return self._export(scope, app, p["gate"])
             elements = []
             for root in _roots(scope):
                 view = learn.view_id(root == scope.binding.hwnd, w.class_name(root))
@@ -279,7 +279,7 @@ class Service:
         params = {"op": op, **({"kind": item.get("kind")} if op == "add" else {})}  # the note's text is not logged
         return self.gw.run(token, lease_id, f"profile_{op}", perform, read_only=True, params=params)["result"]
 
-    def _export(self, scope, app) -> dict:
+    def _export(self, scope, app, gate) -> dict:
         """A scrubbed copy of the app's profile, saved once the person says yes at the desk (or phone)."""
         prof = self.gw.profiles.load(app.id)
         if prof is None:
@@ -294,6 +294,7 @@ class Service:
                          "typed text or file names.",
                "target": None, "scope": scope.describe()}
         policy.require_approval(self.gw.approver, req)
+        gate()  # the session may have expired or been revoked while the person answered
         path = self.gw.profiles.dir.parent / "exports" / f"{app.id}.osp"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(shared.dumps().encode("utf-8"))
