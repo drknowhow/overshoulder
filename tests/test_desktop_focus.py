@@ -76,7 +76,7 @@ class Desk:
 
     def borrow(self, action, **kw):
         """A step with the person's own mouse or keyboard, as if the agent had tried it without them and then looked."""
-        self.svc.gw.leases.active().meta["direct_steps"] = [SimpleNamespace(looked=True, again=lambda step: True)]
+        self.svc.gw.leases.active().meta["steps"] = [SimpleNamespace(looked=True, again=lambda step: True)]
         return self.act(action, method="input", **kw)
 
     def read(self, name):
