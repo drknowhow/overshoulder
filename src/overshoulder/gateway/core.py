@@ -967,6 +967,11 @@ class Gateway:
                                    f"{verdict.get('expect_failed') or 'verify returned not ok'}")
         except Exception as e:
             # Every refusal and driver failure is logged before it propagates.
+            if lease is None:
+                logged_params = _redact_text(logged_params)
+                held = self.leases.active()
+                if held and held.id == lease_id and held.client == client_name:
+                    client_name = held.label
             error = e.to_dict() if isinstance(e, GatewayError) else \
                 {"code": getattr(e, "code", type(e).__name__), "message": str(e)}
             row = self.log.write("action", client=client_name, lease=lease_id, action=action,

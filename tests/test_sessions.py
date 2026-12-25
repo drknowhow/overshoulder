@@ -147,6 +147,21 @@ def test_rotating_a_client_token_does_not_transfer_its_session(desk):
         svc.gw.leases.request(svc.gw.registry.authenticate(new), start.session.key)
 
 
+def test_paused_step_is_logged_without_its_text(desk):
+    from overshoulder.server import Daemon
+
+    svc, token, client, _ = desk
+    leases = svc.gw.leases
+    start = leases.request(client, None, start=True)
+    svc.acquire(token, "window:16", request=start)
+    leases.pause("operator")
+    req = leases.request(client, start.session.key)
+    with pytest.raises(E.Paused):
+        svc.act(token, Daemon(svc).lease_for(token, req), "type", text="private input")
+    row = svc.gw.log.path.read_text(encoding="utf-8").splitlines()[-1]
+    assert '"type"' in row and start.session.label in row and "private input" not in row
+
+
 def test_recordings_are_distinct_and_only_finished_ones_are_shared(desk, monkeypatch):
     from overshoulder.recorder import Recording
 

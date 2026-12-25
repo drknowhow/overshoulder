@@ -209,7 +209,10 @@ class Daemon:
     def lease_for(self, token: str, request) -> str:
         if not request.lease_id:
             raise LeaseInvalid("use the session from a successful take_scope. If queued, retry with that session")
-        self.gw.heartbeat(token, request.lease_id)
+        try:
+            self.gw.heartbeat(token, request.lease_id)
+        except Paused:
+            pass  # Gateway.run checks the pause itself and logs the refused step.
         return request.lease_id
 
     def call(self, fn, *args, **kwargs):
