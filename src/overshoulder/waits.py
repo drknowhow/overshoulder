@@ -74,6 +74,7 @@ class Fired:
     index: int
     condition: dict
     detail: str
+    hwnd: int = 0  # the window it was seen in
 
 
 def _windows():
@@ -168,25 +169,29 @@ class Waiter:
 
     def check(self) -> Fired | None:
         for i, (c, st) in enumerate(zip(self.conditions, self.state, strict=True)):
-            detail = self._check_one(c, st)
-            if detail:
-                return Fired(i, c, detail)
+            if found := self._check_one(c, st):
+                return Fired(i, c, *found)
         return None
 
-    def _check_one(self, c: dict, st: dict) -> str | None:
+    def may_tell(self, fired: Fired) -> bool:
+        """Whether that window may still be seen, after a refresh()."""
+        return not (fired.hwnd and self.busy and self.busy(fired.hwnd))
+
+    def _check_one(self, c: dict, st: dict) -> tuple[str, int] | tuple[str] | None:
+        """What happened, and in which window."""
         kind = c["kind"]
         allowed = self.settings.wait_processes
         if kind == "window_appears":
             for info in _match_windows(c, allowed, self.hidden):
                 if info.hwnd not in st["seen"]:
                     if not self.busy or not self.busy(info.hwnd):
-                        return f"window opened: {info.title!r} ({info.process})"
+                        return f"window opened: {info.title!r} ({info.process})", info.hwnd
                     st["seen"].add(info.hwnd)
             return None
         if kind == "window_closes":
             from overshoulder.driver import windows as w
             gone = [h for h in st["hwnds"] if not (self.busy and self.busy(h)) and not w.is_window(h)]
-            return f"window closed: {st['titles'][gone[0]]!r}" if gone else None
+            return (f"window closed: {st['titles'][gone[0]]!r}",) if gone else None
         if kind == "title_changes":
             from overshoulder.driver import windows as w
             to = re.compile(c["to_re"], re.IGNORECASE) if c.get("to_re") else None
@@ -195,17 +200,17 @@ class Waiter:
                     continue
                 now = w.title(h)
                 if (to and to.search(now)) or (not to and now != before):
-                    return f"title changed: {before!r} -> {now!r}"
+                    return f"title changed: {before!r} -> {now!r}", h
             return None
         if kind == "file":
             p = c["_path"]
             event = c.get("event", "exists")
             if event == "exists" and p.exists() and not st["exists"]:
-                return f"file appeared: {p}"
+                return (f"file appeared: {p}",)
             if event == "gone" and not p.exists():
-                return f"file gone: {p}"
+                return (f"file gone: {p}",)
             if event == "modified" and p.exists() and p.stat().st_mtime != st["mtime"]:
-                return f"file changed: {p}"
+                return (f"file changed: {p}",)
             return None
         # element and text kinds look inside matching windows
         from overshoulder.driver import background as bg
@@ -218,9 +223,9 @@ class Waiter:
             except Exception:
                 continue  # window changed mid-walk; try again next poll
             if kind == "element_appears" and hits:
-                return f"{hits[0].info.control_type} {hits[0].info.name!r} appeared in {win.title!r}"
+                return f"{hits[0].info.control_type} {hits[0].info.name!r} appeared in {win.title!r}", win.hwnd
             if kind == "element_gone" and not hits:
-                return f"element gone from {win.title!r}"
+                return f"element gone from {win.title!r}", win.hwnd
             if kind == "text_contains":
                 for el in hits or []:
                     try:
@@ -229,7 +234,7 @@ class Waiter:
                         continue
                     hay = " ".join(str(v) for v in got.values())
                     if c.get("text", "") in hay:
-                        return f"{c.get('text')!r} shown in {win.title!r}"
+                        return f"{c.get('text')!r} shown in {win.title!r}", win.hwnd
         return None
 
 
@@ -262,6 +267,10 @@ def wait(conditions: list[dict], settings: Settings, timeout_s: float | None = N
                 if authorize is not None:
                     waiter.refresh(*authorize())
                 fired = waiter.check()
+                if fired and authorize is not None:  # a look takes a while, and the person may have taken the window
+                    seen, fired = fired, None
+                    waiter.refresh(*authorize())
+                    fired = seen if waiter.may_tell(seen) else None
         except NotNow:
             pass
         if fired:

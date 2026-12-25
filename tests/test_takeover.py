@@ -22,8 +22,10 @@ from overshoulder.driver import overlay  # noqa: E402
 from overshoulder.driver import windows as w  # noqa: E402
 from overshoulder.driver.windows import Rect  # noqa: E402
 from overshoulder.gateway import errors as E  # noqa: E402
+from overshoulder.gateway.core import Target  # noqa: E402
 from overshoulder.gateway.guard import widened_settings  # noqa: E402
 from overshoulder.gateway.onscreen import TAKEN_FILE, Taken, View, doing, plain  # noqa: E402
+from overshoulder.scope import OutOfScope  # noqa: E402
 from overshoulder.watchdog import is_shown, outline_colour  # noqa: E402
 
 
@@ -208,10 +210,56 @@ def test_it_stays_theirs_when_the_gateway_starts_again(tmp_path):
     assert not path.exists()
 
 
-def test_a_file_that_makes_no_sense_takes_nothing(tmp_path):
-    for text in ("{", "[1]", '[{"scope": "window:1"}]', "{}"):
+def test_a_file_that_makes_no_sense_leaves_them_everything(tmp_path):
+    """Which windows they had is lost. So no agent works until they hand the screen back."""
+    for text in ("", "{", "[1]", '[{"scope": "window:1"}]', "{}"):
         (tmp_path / TAKEN_FILE).write_text(text, encoding="utf-8")
-        assert not Taken(tmp_path / TAKEN_FILE, scope_of)
+        taken = Taken(tmp_path / TAKEN_FILE, scope_of)
+        assert taken.refuses(scope_of("window:1")) and list(taken.all()) == ["screen:all"]
+        assert taken.remove("screen:all") and not (tmp_path / TAKEN_FILE).exists()
+
+
+def test_a_window_stays_theirs_while_its_program_cannot_be_read(tmp_path, monkeypatch):
+    """A moment of that is no reason to give it to an agent."""
+    b = SimpleNamespace(hwnd=1, pid=5, owner_pid=5, created=7, title="")
+    theirs = sc.WindowScope(b)
+    monkeypatch.setattr(sc.w, "is_window", lambda h: True)
+    monkeypatch.setattr(sc.w, "pid_of", lambda h: 5)
+    now = [None]
+    monkeypatch.setattr(sc.w, "process_identity", lambda pid: now[0])
+    taken = Taken(tmp_path / TAKEN_FILE, sc.parse_scope)
+    taken.add(theirs)
+    assert list(taken.all()) == ["window:1"]
+    assert Taken(tmp_path / TAKEN_FILE, sc.parse_scope).holds(1)  # nor when the gateway starts just then
+    now[0] = (7, "app.exe")
+    assert taken.all()
+    now[0] = (8, "app.exe")  # another program has that number now
+    assert not taken.all() and not Taken(tmp_path / TAKEN_FILE, sc.parse_scope)
+
+
+def test_a_list_that_cannot_be_written_is_written_later(tmp_path, monkeypatch):
+    notes, path = [], tmp_path / "sub" / TAKEN_FILE  # there is no such folder yet
+    taken = Taken(path, scope_of, lambda what, **kw: notes.append(what))
+    for n in (1, 2):
+        taken.add(scope_of(f"window:{n}"))
+        taken.keep()
+    assert taken.holds(1) and taken.holds(2) and notes == ["taken_file_error"]
+    path.parent.mkdir()
+    taken.all()
+    assert Taken(path, scope_of).holds(1) and Taken(path, scope_of).holds(2)
+
+
+def test_a_screen_that_is_switched_off_can_still_be_handed_back(team, monkeypatch):
+    def off():
+        raise sc.ScopeStale("monitor 1 is no longer connected")
+
+    take(team, "screen:all")
+    team.g.take_over("screen:all")
+    theirs = next(iter(team.g.taken.all().values()))
+    monkeypatch.setattr(theirs, "check_alive", off, raising=False)
+    monkeypatch.setattr(theirs, "bounds", off, raising=False)
+    view, = team.g.shown()
+    assert view.button == "Hand back" and not view.bounds.empty
 
 
 def test_a_window_that_is_closed_is_nobodys(team):
@@ -219,7 +267,7 @@ def test_a_window_that_is_closed_is_nobodys(team):
     team.g.take_over("window:1")
 
     def gone():
-        raise RuntimeError("the window is gone")
+        raise sc.ScopeStale("the window is gone")
 
     next(iter(team.g.taken.all().values())).check_alive = gone
     assert not team.g.taken.all() and not team.g.taken
@@ -235,6 +283,207 @@ def test_agents_over_mcp_do_not_see_it(daemon, monkeypatch):  # noqa: F811
     assert "Window 32" in listed and "Window 16" not in listed
     assert d.svc.busy_windows(None)(16) and not d.svc.busy_windows(None)(32)  # nor does a wait look at it
     assert "taken_over" in str(call(port, token, "take_scope", {"scope": "window:16"}))
+
+
+# -- what an agent was just doing when they took it ----------------------------------------------------
+
+def test_what_a_look_has_seen_is_not_told(team):
+    _, lease = take(team, "window:1")
+
+    def slowly(target, params):
+        team.g.take_over("window:1")
+        return {"elements": ["their secret"]}
+
+    with team.g.turn, pytest.raises(E.TakenOver) as e:
+        team.g.run(team.token, lease, "observe", slowly, read_only=True)
+    assert "may have worked" not in str(e.value) and "their secret" not in str(team.g.log.tail())
+
+
+def test_a_wait_does_not_tell_what_it_has_just_seen(daemon, monkeypatch):  # noqa: F811
+    from overshoulder import waits
+    d, port, token = daemon
+    d.gw.checks, d.gw.scope_factory = ok_checks(), scope_of
+    monkeypatch.setattr(sc.w, "top_windows", lambda: [w.WindowInfo(16, "Window 16", "Win", 1, "app.exe", BOUNDS)])
+    monkeypatch.setattr("overshoulder.driver.background.answers", lambda *a: True)
+    monkeypatch.setattr("overshoulder.driver.uia.unreadable", lambda h: False)
+    session = call(port, token, "take_scope", {"scope": "window:16"})["session"]
+
+    def slowly(hwnd, cond):
+        d.gw.take_over("window:16")
+        return [SimpleNamespace(info=SimpleNamespace(control_type="Text", name="their secret"))]
+
+    monkeypatch.setattr(waits, "_elements", slowly)
+    ask = {"conditions": [{"kind": "element_appears", "hwnd": 16, "name": "x"}], "timeout_s": 1}
+    out = str(call(port, token, "wait_for", {**ask, "session": session}))
+    assert "taken_over" in out and "their secret" not in out
+    d.gw.hand_back("window:16")
+    d.gw.release(token, next(iter(d.gw.leases.all())).id)
+    monkeypatch.setattr(waits, "_elements", lambda h, c: d.gw.taken.add(scope_of("window:16")) and slowly(h, c))
+    out = str(call(port, token, "wait_for", ask))  # one that watches a free window, which they have a moment later
+    assert "their secret" not in out and "False" in out
+
+
+def test_a_step_stops_before_the_list_is_written(team, monkeypatch):
+    _, lease = take(team, "window:1")
+    seen = []
+    monkeypatch.setattr(team.g.taken, "keep", lambda: seen.append(team.g.leases.is_taken(lease)))
+    monkeypatch.setattr(team.g, "_watch_for", lambda presence: seen.append(team.g.leases.is_taken(lease)))
+    team.g.take_over("window:1")
+    assert seen[:2] == [True, True]
+
+
+def test_the_question_about_having_it_closes(tmp_path):
+    """One agent asks for a window, another gets it without a question, and they take it from that one."""
+    shown = threading.Event()
+
+    def box(q, stop):
+        shown.set()
+        stop.wait(10)
+
+    chain = approvals.ApproverChain(lambda: [SimpleNamespace(name="screen", ask=box)], 60)
+    team = Team(tmp_path, approver=chain)
+    careful = team.g.registry.add("careful", window="approve")
+    waiting, got = in_thread(team.g.acquire, careful, "window:1")
+    assert shown.wait(5)
+    take(team, "window:1")
+    team.g.take_over("window:1")
+    waiting.join(5)
+    assert isinstance(got["error"], E.TakenOver) and not chain.asking
+
+
+@pytest.mark.parametrize("how", ["again", "anew", "0x1"])
+def test_the_agent_has_to_look_however_it_asks_for_the_window(team, how):
+    key, lease = take(team, "window:1")
+    team.g.take_over("window:1")
+    team.g.hand_back("window:1")
+    if how == "anew":  # another agent, after the first has gone
+        team.g.release(team.token, lease_of(team, key).id)
+        key, lease = take(team, "window:1")
+    else:
+        team.g.scope_factory = lambda spec: scope_of("window:1")
+        spec = "window:0x1" if how == "0x1" else "window:1"
+        lease = team.g.acquire(team.token, spec, limits={"no_typing": how == "again"},
+                               request=team.session(key))["lease_id"]
+    with pytest.raises(E.LookFirst):
+        team.click(lease, window=1)
+    look(team, lease)
+    assert team.click(lease, window=1)["ok"]
+
+
+# -- an agent with the whole screen, on which they have a window ---------------------------------------
+
+@pytest.fixture
+def screen(team):
+    """Their window 7 lies at (20, 20), and window 8 beside it."""
+    take(team, "window:7")
+    team.g.take_over("window:7")
+    team.g.checks.window_under = lambda x, y: 7 if x < 50 else 8
+    return team, team.take("screen:all")
+
+
+def click_at(team, lease, x):
+    with team.g.turn:
+        return team.g.run(team.token, lease, "click", lambda t, p: {"background": True},
+                          target=Target("point", x=x, y=20))
+
+
+def test_nothing_is_read_at_a_point_of_their_window(screen):
+    team, lease = screen
+    read = []
+    team.g.checks.element_in_scope_at = lambda s, x, y: read.append(x) or {"name": "Delete all of it", "pressed": []}
+    with pytest.raises(E.TakenOver) as e:
+        click_at(team, lease, 20)
+    assert not read and "Delete" not in str(e.value) + str(team.g.log.tail())
+    team.g.checks.element_in_scope_at = lambda s, x, y: read.append(x) or {"name": "Next", "pressed": []}
+    assert click_at(team, lease, 80)["ok"] and read
+
+
+def test_nor_when_it_comes_there_meanwhile(screen):
+    team, lease = screen
+
+    def read(s, x, y):
+        team.g.checks.window_under = lambda x, y: 7
+        return {"name": "Delete all of it", "pressed": []}
+
+    team.g.checks.element_in_scope_at = read
+    with pytest.raises(E.TakenOver) as e:
+        click_at(team, lease, 80)
+    assert "Delete" not in str(e.value)
+
+
+def test_keys_do_not_tell_what_has_the_focus_in_it(screen):
+    team, lease = screen
+    team.g.checks.foreground = lambda: 7
+    team.g.checks.scope_focus = lambda s: {"name": "Delete all of it", "type": "Button", "password": False, "hwnd": 7}
+    with team.g.turn, pytest.raises(E.TakenOver):
+        team.g.run(team.token, lease, "hotkey", lambda t, p: None, params={"combo": "enter"})
+
+
+def test_a_picture_of_the_screen_never_shows_where_it_was(screen):
+    from PIL import Image
+
+    from overshoulder.gateway import limits
+    team, lease = screen
+    scope, at = team.g.leases.get(lease).scope, [0]
+    scope._visible_windows = lambda: [(7, Rect(at[0], 0, at[0] + 10, 10))]
+    scope._password_fields = lambda h: []
+
+    def grab(b):  # it moves right after the first two
+        img = Image.new("RGB", (100, 10), "white")
+        img.paste("red", (at[0], 0, at[0] + 10, 10))
+        at[0] += 20 if at[0] < 40 else 0
+        return img
+
+    img = limits.masked(scope, Rect(0, 0, 100, 10), grab)
+    assert {c for _, c in img.getcolors()} == {(0, 0, 0), (255, 255, 255)}
+
+    def always(b):
+        at[0] += 1
+        return Image.new("RGB", (100, 10), "red")
+
+    with pytest.raises(limits.CaptureRefused):
+        limits.masked(scope, Rect(0, 0, 100, 10), always)
+
+
+def test_a_recording_leaves_out_a_dialog_that_is_there_for_one_frame(screen, tmp_path):
+    from overshoulder.recorder import Recording
+    team, lease = screen
+    scope, there = team.g.leases.get(lease).scope, []
+    scope._visible_windows = lambda: [(7, Rect(0, 0, 10, 10)), *there]
+    scope._password_fields = lambda h: []
+    rec, area, sent = Recording(scope, tmp_path), Rect(0, 0, 100, 10), []
+    rec._origin, rec._feed = area, lambda data: sent.append(data) or True
+
+    def grab(where):
+        there[:] = [(7, Rect(50, 0, 60, 10))] if dialog == "during" else there
+        return SimpleNamespace(rgb=b"\xff" * 3000, size=(100, 10))
+
+    for dialog in ("no", "around", "during"):
+        there[:] = [(7, Rect(50, 0, 60, 10))] if dialog == "around" else []
+        now = there[:]
+        there.clear()
+        rec._look()
+        there[:] = now
+        rec._write_screen_frame(SimpleNamespace(grab=grab))
+        there.clear()
+        rec._look()
+        assert rec._flush()
+    clear, dialog_black, all_black = ([data[x * 3] for x in (5, 55, 90)] for data in sent)
+    assert (clear, dialog_black, all_black) == ([0, 255, 255], [0, 0, 255], [0, 0, 0])
+
+
+def test_a_menu_without_an_owner_belongs_to_the_window_of_its_app(team, monkeypatch):
+    take(team, "window:7")
+    team.g.take_over("window:7")
+    monkeypatch.setattr(w, "is_menu_of", lambda menu, window: (menu, window) == (70, 7))
+    assert team.g.taken.holds(70) and not team.g.taken.holds(80)
+
+
+def test_an_agent_with_the_whole_screen_looks_at_a_window_that_they_hand_back(screen):
+    team, lease = screen
+    team.g.hand_back("window:7")
+    with pytest.raises(E.LookFirst):
+        team.click(lease, window=7)
 
 
 # -- what the badge says -------------------------------------------------------------------------------
@@ -375,11 +624,88 @@ def test_an_agent_cannot_press_it(one):
     assert one.presses == [("Take over", True)]
 
 
+def with_(view, **changes):
+    return View(**{**view.__dict__, **changes})
+
+
 def test_after_it_has_moved_it_sleeps_again(one):
     one.now[0] += 5
-    one.show(View(**{**WORKS.__dict__, "bounds": Rect(-8700, -8700, -8100, -8300)}))
+    one.show(with_(WORKS, bounds=Rect(-8700, -8700, -8100, -8300)))
     click(one)
     assert not one.presses
+
+
+def test_a_press_that_began_before_it_moved_does_nothing(one):
+    one.now[0] += 5
+
+    def moves():
+        one.show(with_(WORKS, bounds=Rect(-8700, -8700, -8100, -8300)))
+        one.now[0] += 5
+
+    click(one, between=moves)
+    assert not one.presses
+
+
+def test_a_press_that_began_with_another_agent_there_does_nothing(one):
+    one.now[0] += 5
+    click(one, between=lambda: one.show(with_(WORKS, name="agent 2")))
+    assert not one.presses
+
+
+def test_the_button_stays_where_it_is_under_the_mouse(one, monkeypatch):
+    one.now[0] += 5
+    was, longer = one.size, with_(WORKS, say="typing in Address of the customer")
+    monkeypatch.setattr(one, "_has_mouse", lambda: True)
+    click(one, between=lambda: one.show(longer))
+    assert one.size == was and one.presses
+    monkeypatch.setattr(one, "_has_mouse", lambda: False)
+    one.show(longer)
+    assert one.size[0] > was[0]
+    click(one)  # and it has moved now
+    assert len(one.presses) == 1
+
+
+def test_another_agent_there_gets_its_room_also_under_the_mouse(one, monkeypatch):
+    was = one.size
+    monkeypatch.setattr(one, "_has_mouse", lambda: True)
+    one.show(with_(WORKS, others=(("agent 2", 1),)))
+    assert one.size[0] > was[0] + 50
+
+
+def test_words_that_do_not_fit_are_cut():
+    img, button = badge.draw(WORKS)
+    for say in ("typing in Address of the customer", "on", ""):
+        cut, same = badge.draw(with_(WORKS, say=say), wide=img.width)
+        assert cut.size == img.size and same == button
+
+
+def test_a_program_cannot_close_it(monkeypatch):
+    monkeypatch.setattr(badge, "_monitor", lambda bounds: (Rect(-9000, -9000, -7000, -7000), 1.0))  # out of sight
+    user32, to_destroy = ctypes.WinDLL("user32"), []
+
+    def source():  # on the thread of the badges, as only that one can destroy them
+        for hwnd in to_destroy:
+            user32.DestroyWindow(hwnd)
+        to_destroy.clear()
+        return [WORKS]
+
+    group = badge.Badges(source, lambda *a: None)
+
+    def until(what):
+        end = time.time() + 5
+        while not what() and time.time() < end:
+            time.sleep(0.02)
+        return what()
+
+    group.start()
+    assert until(lambda: group.shown)
+    hwnd = group.shown["window:1"].hwnd
+    user32.SendMessageW(hwnd, badge.WM_CLOSE, 0, 0)
+    assert user32.IsWindow(hwnd)
+    to_destroy.append(hwnd)  # and if it is gone all the same, there is another
+    assert until(lambda: not to_destroy and not user32.IsWindow(hwnd) and "window:1" in group.shown)
+    assert group.shown["window:1"].hwnd != hwnd
+    group.stop()
 
 
 def test_it_is_no_window_that_an_agent_can_see(one):
@@ -440,5 +766,18 @@ def test_an_agent_with_the_whole_screen_is_told_whose_window_it_is(team):
 def test_a_window_taken_while_a_step_is_checked(team):
     _, lease = take(team, "window:1")
     team.g.checks.desktop = lambda: team.g.take_over("window:1")  # after the check of the lease
-    with pytest.raises(E.TakenOver):
+    with pytest.raises(E.TakenOver) as e:
         team.click(lease)
+    assert "may have worked" not in str(e.value)
+
+
+def test_a_window_taken_after_a_step_was_sent(team):
+    _, lease = take(team, "window:1")
+
+    def verify(target, params, result):
+        team.g.take_over("window:1")
+        raise OutOfScope("the window is not in scope")
+
+    target = Target("element", rect=Rect(10, 10, 30, 30), name="Next", control_type="Button", hwnd=1, pid=1)
+    with team.g.turn, pytest.raises(E.TakenOver, match="was sent just before that and may have worked"):
+        team.g.run(team.token, lease, "click", lambda t, p: {"background": True}, target=target, verify=verify)

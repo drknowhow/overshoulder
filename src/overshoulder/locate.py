@@ -28,7 +28,7 @@ from overshoulder.driver import capture
 from overshoulder.driver import windows as w
 from overshoulder.driver.windows import Rect
 from overshoulder.gateway.errors import GatewayError
-from overshoulder.gateway.limits import black_out, capture_rects
+from overshoulder.gateway.limits import masked
 
 MOUSE_ACTIONS = frozenset({"click", "double_click", "right_click", "drag"})
 # A ref is stale once more than this share of its box's pixels has changed.
@@ -140,12 +140,11 @@ def scope_pixels(scope, tries: int = SETTLE_TRIES) -> tuple[Image.Image, Rect]:
 
 def _capture(scope, bounds: Rect, printed: bool = False) -> Image.Image:
     binding = getattr(scope, "binding", None)
-    if binding is not None:
-        img = (capture.printed_image if printed else capture.window_image)(binding.hwnd, bounds)
-        if img is None:
-            raise GatewayError("could not capture the window's own pixels; try again")
-        return black_out(img, bounds, capture_rects(scope))
-    return black_out(capture.grab(bounds), bounds, capture_rects(scope))
+    of_window = capture.printed_image if printed else capture.window_image
+    img = masked(scope, bounds, capture.grab if binding is None else lambda b: of_window(binding.hwnd, b))
+    if img is None:
+        raise GatewayError("could not capture the window's own pixels; try again")
+    return img
 
 
 def window_of(scope, origin: Rect, rel: Rect) -> int | None:

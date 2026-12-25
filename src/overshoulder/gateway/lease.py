@@ -29,7 +29,7 @@ QUEUE_STALE_S = 30.0
 TAKEN = "the person took over this window"
 PASSED = "another agent acts in this window now"
 IDLE_S = 120.0  # an agent that has done nothing for this long gives its turn to one that waits for the window
-KEPT = ("scope_spec", "log_text", "session_limits")  # what of Lease.meta goes on in the next lease of an agent
+KEPT = ("log_text", "session_limits")  # what of Lease.meta goes on in the next lease of an agent
 HELD_S = 1800.0  # how long an agent keeps its place while the person has its window
 NOTICE_S = 300.0  # and how long it has to find out that they have handed it back
 # The watchdog's pause while the person uses the PC. It holds back only actions that need their real

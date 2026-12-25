@@ -13,7 +13,7 @@ from test_gateway import Clock, ok_checks  # noqa: E402
 from test_mcp_server import call, daemon  # noqa: E402, F401
 from test_several import Team, in_thread, scope_of  # noqa: E402
 
-from overshoulder import badge, brand  # noqa: E402
+from overshoulder import approvals, badge, brand  # noqa: E402
 from overshoulder.driver.windows import Rect  # noqa: E402
 from overshoulder.gateway import errors as E  # noqa: E402
 from overshoulder.gateway.lease import IDLE_S, LeaseManager  # noqa: E402
@@ -165,6 +165,33 @@ def test_a_step_under_way_stops_when_the_turn_passes(two):
     one.take(watch=True)
     step.join(5)
     assert isinstance(got["error"], E.NotYourTurn)
+
+
+def test_a_question_about_a_step_closes_when_the_turn_passes(tmp_path):
+    shown = threading.Event()
+
+    def box(q, stop):
+        shown.set()
+        stop.wait(10)
+
+    chain = approvals.ApproverChain(lambda: [SimpleNamespace(name="screen", ask=box)], 60)
+    one = Agent(Team(tmp_path, approver=chain))
+    step, got = in_thread(one.team.click, one.take(), name="Send")
+    assert shown.wait(5)
+    one.take(watch=True)
+    step.join(5)
+    assert isinstance(got["error"], E.NotYourTurn) and not chain.asking
+
+
+def test_one_that_waits_for_the_person_is_not_idle(daemon):  # noqa: F811
+    d, port, token = daemon
+    d.gw.checks, d.gw.scope_factory = ok_checks(), scope_of
+    session = call(port, token, "take_scope", {"scope": "window:16"})["session"]
+    [lease] = d.gw.leases.all()
+    lease.acted_at = 0.0
+    call(port, token, "wait_for", {"conditions": [{"kind": "window_appears", "title_re": "no such window"}],
+                                   "timeout_s": 0.1, "session": session})
+    assert lease.acted_at > 0
 
 
 def test_watching_asks_the_person_too_but_handing_over_does_not(tmp_path):

@@ -530,6 +530,8 @@ class Daemon:
                     except Paused as e:
                         raise WaitError(str(e)) from e
                     d.gw.leases.validate(request, waiting=True)
+                    if request.lease_id:  # to wait for the person is not to be idle
+                        d.gw.leases.touch(request.lease_id)
                     if d.gw.registry.authenticate(token).token_sha256 != client.token_sha256:
                         raise WaitError("the client's token changed during the wait")
                     pauses = d.gw.leases.pauses()
