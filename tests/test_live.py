@@ -17,6 +17,7 @@ from test_mcp_server import call, daemon  # noqa: E402, F401
 
 from overshoulder import changes, live, service  # noqa: E402
 from overshoulder import settings as st  # noqa: E402
+from overshoulder.driver import uia  # noqa: E402
 from overshoulder.driver.uia import Reading  # noqa: E402
 from overshoulder.driver.windows import Rect  # noqa: E402
 from overshoulder.gateway import errors as E  # noqa: E402
@@ -89,6 +90,20 @@ def test_long_texts_and_long_lists_are_cut_to_what_is_new():
 def test_a_password_field_is_named_as_one_and_its_text_is_not_there():
     told = compare(seen(), seen(control(1, "Password", "Edit", password=True)))
     assert told["appeared"][0]["password"] is True and "value" not in told["appeared"][0]
+
+
+def test_what_is_in_a_password_field_is_not_read(monkeypatch):
+    ids = uia._uia_ids()
+
+    def field(password):
+        has = {ids.UIA_IsValuePatternAvailablePropertyId: True, ids.UIA_ValueValuePropertyId: "4711",
+               ids.UIA_RuntimeIdPropertyId: (1, password)}
+        return SimpleNamespace(CachedName="PIN", CachedAutomationId="", CachedControlType=0, CachedIsEnabled=True,
+                               CachedIsPassword=password, GetCachedPropertyValue=has.get,
+                               CachedBoundingRectangle=SimpleNamespace(left=0, top=0, right=9, bottom=9))
+
+    monkeypatch.setattr(uia, "_all_that", lambda *args: [field(True), field(False)])
+    assert [(c.password, c.state) for c in uia.read_all(MAIN)] == [(True, {}), (False, {"value": "4711"})]
 
 
 def test_the_picture_tells_where_something_else_is_shown():
@@ -305,6 +320,19 @@ def test_a_row_ends_when_the_person_takes_the_window(app):
     assert out["changes_unread"]["code"] == "taken_over"  # nothing of it is told any more
 
 
+def test_a_row_ends_with_the_window(app):
+    app.on["Next"] = lambda: setattr(app.scope, "alive", False)
+    out = app.do("steps", clicks("Next", "Back"))
+    assert out["done"] == 1 and out["stopped"] == {"step": 2, "why": "the window closed"}
+
+
+def test_to_find_a_control_for_a_step_is_not_to_look(app):
+    app.look()
+    app.s.gw.leases.get(app.lease).meta["unseen"] = True  # the person or another agent did something there
+    out = app.do("steps", [{"action": "click", "find": {"name": "Back"}}])
+    assert out["stopped"]["error"]["code"] == "look_first" and app.pressed == ["Look"]
+
+
 def test_no_other_step_of_the_agent_comes_between(app):
     app.on = {"Next": lambda: app.show(control(3, "Finish")), "Finish": lambda: app.show(control(4, "Thanks"))}
     other = threading.Thread(target=lambda: app.do("act", "click", ref="Back"), daemon=True)
@@ -355,12 +383,12 @@ def test_others_have_the_turn_while_it_waits_and_the_agents_next_step_ends_it(ap
     t = threading.Thread(target=lambda: out.update(app.do("watch", 20)), daemon=True)
     t.start()
     time.sleep(0.1)
-    with app.s.gw.turn:  # another agent's
-        pass
     began = time.monotonic()
+    with app.s.gw.turn:  # another agent's
+        assert time.monotonic() - began < 3
     app.do("act", "click", ref="Back")
     t.join(5)
-    assert out["changed"] is False and time.monotonic() - began < 3 and app.pressed[-1] == "Back"
+    assert out["changed"] is False and time.monotonic() - began < 5 and app.pressed[-1] == "Back"
 
 
 def test_a_watch_ends_with_the_lease(app):
