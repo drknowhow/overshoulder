@@ -42,15 +42,17 @@ DEFAULT_PORT = 47621
 INSTRUCTIONS = """Overshoulder lets you see and operate desktop apps on this Windows PC, one scope at a time.
 1. windows() lists candidate windows; take_scope("window:<hwnd>") leases one (or "screen:1"/"screen:all",
    which a person must approve). Only one agent drives at a time; if busy you get your queue position.
-2. observe() returns the scope's UI elements with refs (e1, e2...). find() filters them. Apps that draw
-   their own buttons (games, canvases, some older apps) show no elements for them: find(text="Save")
-   reads the screen with OCR and returns t-refs (t1, t2...) with source "ocr", and observe(text=true)
-   lists all the text it reads. For an icon with no text, find(describe="the gear icon") asks a vision
-   model, if the person has turned one on, and returns a v-ref (v1...) with source "vision" and whether
-   something on screen confirms it; an action on an unconfirmed v-ref asks the person first. t- and
-   v-refs take click, double_click, right_click and drag, and go stale when the pixels under them change.
-3. act(action, ref=... | x=..,y=..) runs one action and verifies it. Prefer refs and invoke/set_value
-   over coordinates. Actions: """ + ", ".join(ACTIONS) + """. A drag also takes the drop point:
+2. observe() returns the scope's UI elements with refs (e1, e2...), an open dialog's first. find()
+   filters them. Apps that draw their own buttons (games, canvases, some older apps) show no elements
+   for them: find(text="Save") reads the screen with OCR and returns t-refs (t1, t2...) with source
+   "ocr", and observe(text=true) lists all the text it reads. For an icon with no text,
+   find(describe="the gear icon") asks a vision model, if the person has turned one on, and returns a
+   v-ref (v1...) with source "vision" and whether something on screen confirms it; an action on an
+   unconfirmed v-ref asks the person first. t- and v-refs take click, double_click, right_click and
+   drag, and go stale when the pixels under them change.
+3. act(action, ref=... | x=..,y=..) runs one action and verifies it; dialog_closed means that the
+   dialog it was in has closed. Prefer refs and invoke/set_value over coordinates.
+   Actions: """ + ", ".join(ACTIONS) + """. A drag also takes the drop point:
    to_ref or to_x/to_y. For a t-ref, v-ref or x/y target the result also says how much changed in
    the target's own area ("area"); expect={"text_appears": "Saved"} checks with OCR that the words
    showed up, and expect={"area_changed": true} that the target's area changed.

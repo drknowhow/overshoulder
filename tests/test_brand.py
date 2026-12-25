@@ -1,11 +1,17 @@
+import tomllib
 from pathlib import Path
 from urllib.parse import unquote
 
-from overshoulder import brand
+from overshoulder import __version__, brand
 from overshoulder import settings as st
 from overshoulder.settings_page import render_page
 
 BRAND_DIR = Path(__file__).resolve().parents[1] / "docs" / "brand"
+
+
+def test_the_program_says_the_version_it_is_released_as():
+    project = tomllib.loads((BRAND_DIR.parents[1] / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert __version__ == project["version"]
 
 
 def test_committed_mark_matches_the_code():
