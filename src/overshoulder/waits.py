@@ -154,7 +154,8 @@ class Waiter:
         kind = c["kind"]
         allowed = self.settings.wait_processes
         if kind == "window_appears":
-            return {"seen": {i.hwnd for i in _match_windows(c, allowed, self.hidden, self.busy)}}
+            # A window becoming free is not a new window.
+            return {"seen": {i.hwnd for i in _match_windows(c, allowed, self.hidden)}}
         if kind in ("window_closes", "title_changes"):
             wins = _match_windows(c, allowed, self.hidden, self.busy)
             if not wins:
@@ -176,8 +177,12 @@ class Waiter:
         kind = c["kind"]
         allowed = self.settings.wait_processes
         if kind == "window_appears":
-            new = [i for i in _match_windows(c, allowed, self.hidden, self.busy) if i.hwnd not in st["seen"]]
-            return f"window opened: {new[0].title!r} ({new[0].process})" if new else None
+            for info in _match_windows(c, allowed, self.hidden):
+                if info.hwnd not in st["seen"]:
+                    if not self.busy or not self.busy(info.hwnd):
+                        return f"window opened: {info.title!r} ({info.process})"
+                    st["seen"].add(info.hwnd)
+            return None
         if kind == "window_closes":
             from overshoulder.driver import windows as w
             gone = [h for h in st["hwnds"] if not (self.busy and self.busy(h)) and not w.is_window(h)]

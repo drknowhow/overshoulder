@@ -121,6 +121,8 @@ the session or leaves the queue. After expiry, panic or a gateway restart, start
 
 `windows`, `wait_for` and `status` accept the key but work without one. Without it you are an
 observer. You can see which windows are busy, but waits cannot inspect another session's controls.
+A wait continues as an observer when your lease or queue entry expires. Releasing the session,
+changing scope or a panic stops it.
 Keep the key private. Another caller with both the same client credential and the key could use it.
 The person sees a label such as `editor 2` on questions and in the log.
 

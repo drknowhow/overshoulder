@@ -41,8 +41,9 @@ def test_re_scope_retires_pending_calls_refs_and_consent_but_keeps_limits(desk):
     assert "file_dialogs" not in leases.active().meta
     assert leases.active().scope.limits.effective.no_typing
     assert leases.request(client, start.session.key).lease_id != old.lease_id
-    with pytest.raises(E.LeaseInvalid):
-        leases.validate(old)
+    for waiting in (False, True):
+        with pytest.raises(E.LeaseInvalid):
+            leases.validate(old, waiting=waiting)
 
 
 def test_only_live_session_keys_work_and_queue_order_survives_retries(desk):
@@ -131,6 +132,8 @@ def test_panic_during_approval_cancels_even_after_resume(desk):
     gw.approver = CallbackApprover(answer)
     with pytest.raises(E.LeaseRevoked):
         svc.acquire(token, "window:16", request=start)
+    with pytest.raises(E.LeaseRevoked):
+        gw.leases.validate(start, waiting=True)
     assert seen == ["editor 1"]
     assert gw.leases.active() is None
 

@@ -480,7 +480,8 @@ class Daemon:
         async def wait_for(ctx: Context, conditions: list[dict], timeout_s: float = 300,
                            session: str | None = None) -> dict:
             """Wait until the person finishes something, then return. Pass session to watch your own
-            window. Without it you can watch only windows that are free.
+            window. Without it or after your session expires you can watch only free windows.
+            Releasing or changing scope stops the wait.
             Returns as soon as ANY condition holds, or {"fired": false} at the timeout (capped by the
             person's settings). Condition kinds: window_appears {title_re|process}, window_closes
             {title_re|hwnd}, title_changes {title_re, to_re?}, element_appears / element_gone
@@ -502,7 +503,7 @@ class Daemon:
                         d.gw.check_config()
                     except Paused as e:
                         raise WaitError(str(e)) from e
-                    d.gw.leases.validate(request)
+                    d.gw.leases.validate(request, waiting=True)
                     if d.gw.registry.authenticate(token).token_sha256 != client.token_sha256:
                         raise WaitError("the client's token changed during the wait")
                     pauses = d.gw.leases.pauses()
@@ -529,7 +530,7 @@ class Daemon:
                     return {"ok": False, "error": {"code": e.code, "message": str(e)}}
                 except Unauthorized as e:
                     return {"ok": False, "error": {"code": e.code, "message": str(e)}}
-                d.gw.leases.validate(request)
+                d.gw.leases.validate(request, waiting=True)
                 label = request.session.label if request.session else client.name
                 d.gw.log.write("wait", client=label, conditions=len(conditions), **out)
                 return {"ok": True, **out}

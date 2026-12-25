@@ -134,6 +134,40 @@ def test_only_the_holder_can_wait_inside_a_busy_window(daemon, monkeypatch):
     assert not call(port, token, "wait_for", args)["fired"] and not looked
     assert call(port, token, "wait_for", {**args, "session": key})["fired"] and looked == [16]
 
+    waiter = waits.Waiter([{"kind": "window_appears", "process": "notes.exe"}], settings.load_or_default(),
+                          busy=d.svc.busy_windows(None))
+    call(port, token, "release_scope", {"session": key})
+    waiter.refresh(settings.load_or_default(), busy=d.svc.busy_windows(None))
+    assert waiter.check() is None
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_wait_outlives_natural_expiry_but_cannot_look_inside_a_busy_window(daemon, monkeypatch, queued):
+    from overshoulder import waits
+    from tests.test_gateway import Clock, FakeScope, ok_checks
+
+    d, port, token = daemon
+    clock = Clock()
+    d.gw.leases._clock = clock
+    d.gw.checks = ok_checks()
+    d.gw.scope_factory = lambda spec: FakeScope(owned=[16])
+    key = call(port, token, "take_scope", {"scope": "window:16"})["session"]
+    if queued:
+        key = call(port, token, "take_scope", {"scope": "window:16"})["session"]
+
+    def poll(*args, authorize, **kwargs):
+        authorize()
+        clock.t += 40 if queued else 130
+        if not queued:
+            client = d.gw.registry.authenticate(token)
+            d.svc.acquire(token, "window:16", request=d.gw.leases.request(client, None, start=True))
+        assert authorize()[-1](16)
+        return {"fired": False}
+
+    monkeypatch.setattr(waits, "wait", poll)
+    assert call(port, token, "wait_for", {"session": key, "conditions": [{"kind": "window_appears"}]})["ok"]
+    assert call(port, token, "release_scope", {"session": key})["error"]["code"] == "lease_invalid"
+
 
 def test_lists_the_agent_tools(daemon):
     _, port, token = daemon
