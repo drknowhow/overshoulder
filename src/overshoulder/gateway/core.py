@@ -20,6 +20,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -471,6 +472,7 @@ TEXT_PARAMS = ("text", "value")
 # How long a borrowed window may stay in front for the agent's next step (a menu or dialog it opened)
 # before the person's window is put back anyway. It goes back at once when they use the PC.
 KEEP_MAX_S = 30.0
+KEEP_FOR_OTHERS_S = 10.0
 OPENS_S = 0.15  # an app takes a moment to open the menu or dialog that a click asked for
 
 
@@ -590,6 +592,41 @@ class Borrow:
         return fg
 
 
+class Turn:
+    """One step at a time, whichever agent it is for: UI Automation and SendInput are not safe to drive from many
+    threads at once. A step that waits for the person gives the turn to the others meanwhile. The checks that came
+    before the wait are then made again."""
+
+    def __init__(self):
+        self._lock, self._mine = threading.Lock(), threading.local()
+
+    def __enter__(self) -> None:
+        self._lock.acquire()
+        self._mine.held = True
+
+    def __exit__(self, *exc) -> None:
+        self._mine.held = False
+        self._lock.release()
+
+    @contextmanager
+    def given(self):
+        if not getattr(self._mine, "held", False):
+            yield
+            return
+        self.__exit__()
+        try:
+            yield
+        finally:
+            self.__enter__()
+
+
+def in_the_way(one, other) -> bool:
+    """Whether two agents can't have these scopes at the same time: both are for one window of an app, dialogs
+    included, or one is for a whole screen."""
+    a, b = (getattr(s, "binding", None) for s in (one, other))
+    return a is None or b is None or (w.root_owner(a.hwnd) or a.hwnd) == (w.root_owner(b.hwnd) or b.hwnd)
+
+
 class Gateway:
     def __init__(self, registry: ClientRegistry | None = None, leases: LeaseManager | None = None,
                  log: ActionLog | None = None, approver: policy.Approver | None = None,
@@ -601,7 +638,8 @@ class Gateway:
         if not allow_elevated and policy.self_elevated():
             raise Denied("refusing to run elevated; start Overshoulder from a normal (non-admin) process")
         self.registry = registry or ClientRegistry()
-        self.leases = leases or LeaseManager()
+        self.leases = leases or LeaseManager(places=lambda: getattr(self.settings_source(), "max_agents", 1),
+                                             clash=in_the_way)
         self.log = log or ActionLog(default_home() / "logs" / f"actions-{time.strftime('%Y%m%d')}.jsonl")
         self.approver = approver or policy.DenyAll()
         self.checks = checks or Checks()
@@ -614,8 +652,8 @@ class Gateway:
         self.human_wait_s = human_wait_s
         # The person's settings (input mode), read at each use so a save on the settings page applies at once.
         self.settings_source = settings_source or _current_settings
-        # Where the agent last acted (screen pixels), shown on screen by the watchdog as its pointer.
-        self.pointer: dict | None = None
+        self.turn = Turn()
+        self._questions: set[object] = set()  # open ones, and those that wait for one before them
         # Borrow mode: a menu or dialog an agent opened stays in front for its next step, and what it borrowed
         # from the person goes back later. lease id -> (the borrow, monotonic time it was kept).
         self._kept: dict[str, tuple[Borrow, float]] = {}
@@ -657,8 +695,8 @@ class Gateway:
                 raise Unauthorized("the client token changed")
             label = agent.label if agent else client.name
             session = limits if isinstance(limits, Limits) else Limits.from_dict(limits)
-            held = self.leases.active()
-            if held is not None and held.client == client.name and held.session is agent:
+            held = self.leases.of(agent or client.name)
+            if held is not None:
                 session = held.meta.get("session_limits", Limits()).merge(session)
             inner = self.scope_factory(scope_spec)
             lim = self.lease_limits(client.name, session)
@@ -671,7 +709,7 @@ class Gateway:
             scope = NarrowedScope(inner, lambda n=client.name, s=session: self.lease_limits(n, s),
                                   window_processes=self.checks.window_processes)
             grant = self.registry.grant_for(client, scope.kind)
-            self.leases.check_turn(client.name, request)
+            self.leases.check_turn(client.name, request, scope)
             approved_by = None
             if grant == "approve":
                 eff = lim.chosen
@@ -679,9 +717,8 @@ class Gateway:
                        "reason": f"{label} wants {scope.kind} scope {scope.describe()}"
                                  + (f" (limits: {eff.describe()})" if eff else ""),
                        **self._asked_about(scope, None)}
-                with self.leases.scope_question(request):
-                    self.ask(req, agent if agent and not request.new else client.name,
-                             lambda: self.leases.check_turn(client.name, request))
+                self.ask(req, agent if agent and not request.new else client.name,
+                         lambda: self.leases.check_turn(client.name, request, scope))
                 approved_by = req.get("answered_by")
             self.checks.follow_focus()
             if agent and self.registry.authenticate(token).token_sha256 != agent.credential:
@@ -704,7 +741,7 @@ class Gateway:
                 for ended, before in list(self._presences):
                     presence.take_over(before, time.monotonic() - ended < LEFT_S)
                 lease.meta["presence"], lease.meta["end_watch"] = presence if end else None, end
-                if end and self.leases.active() is not lease:
+                if end and self.leases.get(lease.id) is not lease:
                     end()
             lease.meta["scope_spec"] = scope_spec
             lease.meta["log_text"] = bool(log_text)
@@ -722,9 +759,8 @@ class Gateway:
     def hidden_for(self, client_name: str, request: Request | None = None) -> Limits:
         """Every limit on what this client may see now: the person's, plus its lease's own if it holds one.
         For the calls that need no lease (windows, wait_for)."""
-        lease = self.leases.active()
-        owns = lease and lease.client == client_name and lease.session is (request.session if request else None)
-        session = lease.meta.get("session_limits", Limits()) if owns else Limits()
+        lease = self.leases.of(request.session if request and request.session else client_name)
+        session = lease.meta.get("session_limits", Limits()) if lease else Limits()
         return self.lease_limits(client_name, session).effective
 
     def lease_limits(self, client_name: str, session: Limits) -> LeaseLimits:
@@ -739,11 +775,10 @@ class Gateway:
 
     def release(self, token: str, lease_id: str) -> None:
         client = self.registry.authenticate(token)
-        held = self.leases.active()
+        held = self.leases.get(lease_id)
         self.leases.release(lease_id, client.name)
         self._give_back(lease_id)
-        self.log.write("lease_released", client=held.label if held and held.id == lease_id else client.name,
-                       lease=lease_id)
+        self.log.write("lease_released", client=held.label if held else client.name, lease=lease_id)
 
     def _watch_for(self, presence: Presence) -> Callable[[], None] | None:
         """Tell it what the person does from now on. Answering a question in Overshoulder's own box is no part of it.
@@ -770,7 +805,8 @@ class Gateway:
                 raise PersonActive("the person is working in this window, so nothing was sent to it. Do something "
                                    "else first, or ask them; you go on when they have left it")
             self.leases.heartbeat_unchecked(lease.id, client)
-            time.sleep(0.1)
+            with self.turn.given():
+                time.sleep(0.1)
         self._must_look(presence, windows, "nothing was sent")
 
     @staticmethod
@@ -828,8 +864,8 @@ class Gateway:
     def keep_hint(self, lease_id: str, row: dict) -> None:
         """How one of a profile's hints fared in this lease (learn.py, hint rows): folded into the app's
         profile with the lease's action rows when it ends."""
-        lease = self.leases.active()
-        if lease is None or lease.id != lease_id:
+        lease = self.leases.get(lease_id)
+        if lease is None:
             return
         rows = lease.meta.setdefault("rows", [])
         if len(rows) < learn.MAX_ROWS:
@@ -842,17 +878,15 @@ class Gateway:
                 rows.append(row)
 
     def status(self) -> dict:
-        out = {**self.leases.status(), "input_mode": self.settings_source().input_mode}
+        def more(lease) -> dict:
+            session = lease.meta.get("session_limits", Limits())
+            return {"limits": self.lease_limits(lease.client, session).to_dict(), "pointer": lease.meta.get("pointer")}
+
+        out = {**self.leases.status(more), "input_mode": self.settings_source().input_mode}
         from overshoulder import settings as st  # imported late: settings imports this package's clients module
         if problem := st.problem():
             out["settings_problem"] = problem
-        lease = self.leases.active()
-        if out.get("active") and lease is not None:
-            session = lease.meta.get("session_limits", Limits())
-            out["active"]["limits"] = self.lease_limits(lease.client, session).to_dict()
-        pointer = self.pointer
-        out["pointer"] = ({k: v for k, v in pointer.items() if k != "lease"}
-                          if lease and pointer and pointer["lease"] == lease.id else None)
+        out["pointer"] = out["active"] and out["active"]["pointer"]
         return out
 
     def ask(self, req: dict, agent, check: Callable[[], object]) -> None:
@@ -861,8 +895,11 @@ class Gateway:
         if (panics := getattr(self.approver, "panics", None)) is not None:
             req["panics"] = panics  # taken before check(), so that no panic slips in between the two
         check()
+        question = object()
+        self._questions.add(question)
         try:
-            policy.require_approval(self.approver, req)
+            with self.leases.question(agent), self.turn.given():
+                policy.require_approval(self.approver, req)
         except ApprovalDenied as e:
             if req.get("cancelled"):
                 raise LeaseRevoked("a panic closed the question, so nothing was done") from None
@@ -870,20 +907,23 @@ class Gateway:
                 self.log.note("agent_stopped", client=req.get("client"), reason="two No's in a row")
                 raise ApprovalDenied(f"{e}. {STOPPED.format(req.get('client'))}", e.answered_by) from None
             raise
+        finally:
+            self._questions.discard(question)
         self.leases.answered(agent, True)
 
     # -- watchdog hooks ------------------------------------------------------------------------
 
     def panic(self, reason: str = "panic key") -> None:
-        """Revoke the active lease AND pause, so no client can simply re-acquire until resume()."""
+        """Revoke all leases AND pause, so no client can simply re-acquire until resume()."""
         with self._panic_lock:
-            lease = self.leases.panic(reason)
+            ended = self.leases.panic(reason)
             self._keep_panic(reason)
         for box in (self.approver, *self.boxes):
             if cancel := getattr(box, "cancel", None):
                 cancel()
-        self.log.note("lease_revoked", reason=reason, lease=getattr(lease, "id", None),
-                      client=getattr(lease, "label", None))
+        for lease in ended or [None]:
+            self.log.note("lease_revoked", reason=reason, lease=getattr(lease, "id", None),
+                          client=getattr(lease, "label", None))
 
     def _kept_panic(self) -> str | None:
         """The panic that stood when the gateway last stopped."""
@@ -1094,8 +1134,8 @@ class Gateway:
             shown = to_target if to_target is not None else target  # where the pointer ends up
             if shown is not None and (shown.kind == "point" or (shown.rect and not shown.rect.empty)):
                 x, y = shown.point()
-                self.pointer = {"x": x, "y": y, "action": action, "client": lease.label, "lease": lease.id,
-                                "at": time.time()}
+                # Where it last acted (screen pixels), which the watchdog shows.
+                lease.meta["pointer"] = {"x": x, "y": y, "action": action, "client": lease.label, "at": time.time()}
             params["abort"] = lambda: self._check_background(lease_id, client.name, scope, windows, read_only)
             params["gate"] = lambda: self._gate(token, lease_id, client.name, scope, action, read_only,
                                                  [t for t in (target, to_target) if t is not None], approved,
@@ -1150,8 +1190,8 @@ class Gateway:
             # Every refusal and driver failure is logged before it propagates.
             if lease is None:
                 logged_params = _redact_text(logged_params)
-                held = self.leases.active()
-                if held and held.id == lease_id and held.client == client_name:
+                held = self.leases.get(lease_id)
+                if held and held.client == client_name:
                     client_name = held.label
             error = e.to_dict() if isinstance(e, GatewayError) else \
                 {"code": getattr(e, "code", type(e).__name__), "message": str(e)}
@@ -1187,8 +1227,8 @@ class Gateway:
         """The log row of an action that never got to run(): its ref is unknown or gone, or the app is busy."""
         try:
             client = self.registry.authenticate(token).name
-            held = self.leases.active()
-            if held and held.id == lease_id and held.client == client:
+            held = self.leases.get(lease_id)
+            if held and held.client == client:
                 client = held.label
         except GatewayError:
             client = None
@@ -1552,7 +1592,7 @@ class Gateway:
             return Borrow(self, scope, action, target, lease_id, client, s.input_mode, saved, waited, to_target, keys)
 
         b, kept = None, self._kept.get(lease_id)
-        if kept is not None and s.input_mode == "borrow" and self._untouched_since(kept[1]):
+        if kept is not None and s.input_mode == "borrow" and self._untouched_since(kept[1]) and not self._questions:
             # The agent's window is still in front from its last step and the person has not touched
             # anything since: carry on, and later give back the window they had before. The new watch
             # opens before the kept one ends, so that no key of theirs slips in between.
@@ -1612,8 +1652,7 @@ class Gateway:
     def _watch_kept(self, lease_id: str, kept: tuple[Borrow, float], watch) -> None:
         try:
             while self._kept.get(lease_id) is kept:
-                held = self.leases.active()
-                if (watch.seen or not watch.ok or held is None or held.id != lease_id
+                if (watch.seen or not watch.ok or self.leases.get(lease_id) is None
                         or time.monotonic() - kept[1] > KEEP_MAX_S):
                     self._they_are_back(lease_id, kept, watch)
                 time.sleep(0.02)
@@ -1633,23 +1672,38 @@ class Gateway:
                 self._returning.release()
 
     def _wait_for_person(self, s, lease_id: str, client: str, begun: float) -> float:
-        """Wait until the person's input may be used: no human-input pause and, in "borrow" mode, idle
-        for s.borrow_idle_s. Gives up human_wait_s after begun. Returns the seconds waited."""
+        """Wait until the person's input may be used: no human-input pause, no question they may be about to answer, no
+        other agent with a menu open in front and, in "borrow" mode, idle for s.borrow_idle_s. Gives up human_wait_s
+        after begun. Returns the seconds waited. Meanwhile other agents have their turn."""
         t0 = time.monotonic()
         while True:
             self.leases.check(lease_id, client, human_ok=True)  # a panic or operator pause stops it at once
             human = self.leases.human_paused()
             idle = self.checks.person_idle_s()
-            if not human and (s.input_mode != "borrow" or idle >= s.borrow_idle_s):
+            taken = "a question to the person is open" if self._questions else self._others_in_front(lease_id)
+            if not human and not taken and (s.input_mode != "borrow" or idle >= s.borrow_idle_s):
                 return time.monotonic() - t0
             if time.monotonic() - begun >= self.human_wait_s:
+                if taken and not human:
+                    raise PersonActive(f"{taken}, so the person's mouse and keyboard are not free; retry later")
                 if s.input_mode == "borrow":
                     raise PersonActive(
                         f"the person is using the PC (last input {idle:.1f}s ago). Input mode 'borrow' waits for "
                         f"{s.borrow_idle_s}s without input and gave up after {self.human_wait_s:g}s; retry later")
                 raise Paused(f"driving is paused: {HUMAN_PAUSE}")
-            time.sleep(0.25)
+            with self.turn.given():
+                time.sleep(0.25)
             self.leases.heartbeat_unchecked(lease_id, client)
+
+    def _others_in_front(self, lease_id: str) -> str:
+        """Why the front is taken, if another agent keeps something open there for its next step. Its window goes back
+        after KEEP_FOR_OTHERS_S when an agent waits for that."""
+        for other, (_, at) in list(self._kept.items()):
+            if other != lease_id:
+                if time.monotonic() - at < KEEP_FOR_OTHERS_S:
+                    return "another agent has a menu or dialog open in front"
+                self._give_back(other)
+        return ""
 
     def _bring_scope_forward(self, scope, target: Target | None) -> bool:
         """Put the scope's window (or the target's dialog) in front for real input. A screen scope acts

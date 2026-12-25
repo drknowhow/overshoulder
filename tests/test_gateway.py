@@ -1147,7 +1147,7 @@ def test_a_key_pressed_while_a_field_gets_the_focus_arrives_in_their_own_window(
     monkeypatch.setattr(actions.inp, "type_text", lambda *a, **k: typed.append(a))
 
     def perform(t, p):
-        actions.Ladder(g.leases.active().scope, p, "input").type_text(object(), "abc")
+        actions.Ladder(g.leases.all()[0].scope, p, "input").type_text(object(), "abc")
 
     with pytest.raises(E.PersonActive):
         g.run(token, lease_id, "type", perform, params={"text": "abc"})

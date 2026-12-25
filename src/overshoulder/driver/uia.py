@@ -14,7 +14,7 @@ import itertools
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -70,19 +70,14 @@ class Element:
 
 
 class ElementCache:
-    """Ref -> live UIA element. One per lease; cleared when the lease changes."""
+    """Ref -> live UIA element, one per lease. ids: where the refs get their numbers."""
 
-    def __init__(self, limit: int = 5000):
+    def __init__(self, limit: int = 5000, ids: Iterator[int] | None = None):
         self._lock = threading.Lock()
         self._by_ref: dict[str, Element] = {}
         self._by_runtime: dict[tuple, str] = {}
-        self._ids = itertools.count(1)
+        self._ids = ids or itertools.count(1)
         self.limit = limit
-
-    def clear(self) -> None:
-        with self._lock:
-            self._by_ref.clear()
-            self._by_runtime.clear()
 
     def put(self, info, root_hwnd: int, depth: int) -> Element:
         with self._lock:

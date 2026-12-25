@@ -81,6 +81,8 @@ def widened_settings(old: dict, new: dict) -> list[str]:
         out.append(f"input mode {_short(o['input_mode'], NAME_CHARS)} -> {n['input_mode']}")
     if o["yield_window"] and not n["yield_window"]:
         out.append("agents go on while you are in their window")
+    if n["max_agents"] > o["max_agents"]:
+        out.append(f"agents at the same time {o['max_agents']} -> {n['max_agents']}")
     if n["waits_enabled"] and not o["waits_enabled"]:
         out.append("detection switched on")
     added = (set(n["wait_kinds"] or []) - set(o["wait_kinds"] or [])) & set(WAIT_KINDS)

@@ -128,7 +128,8 @@ def test_the_drop_point_reaches_perform_and_the_log(gw):  # noqa: F811
     assert out["ok"] and seen["to"].point() == (80, 90)
     last = rows(g)[-1]
     assert last["ok"] and last["to"] == {**last["to"], "kind": "point", "x": 80, "y": 90}
-    assert g.pointer["x"] == 80 and g.pointer["y"] == 90  # the agent's pointer ends at the drop
+    pointer = g.status()["agents"][0]["pointer"]
+    assert pointer["x"] == 80 and pointer["y"] == 90  # the agent's pointer ends at the drop
 
 
 def test_a_drop_onto_the_recycle_bin_asks_with_the_drop_targets_name(gw):  # noqa: F811

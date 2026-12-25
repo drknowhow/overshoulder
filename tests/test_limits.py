@@ -182,7 +182,7 @@ def test_taking_a_scope_again_keeps_the_limits_the_lease_had(tmp_path):
 
 def test_denied_programs_windows_are_out_of_scope(tmp_path):
     g, token, lease = make(tmp_path, limits={"deny_processes": ["chrome"]})
-    scope = g.leases.active().scope
+    scope = g.leases.all()[0].scope
     assert scope.owns_window(0x10) and not scope.owns_window(0x20)
     assert scope.describe()["hidden"] == ["chrome.exe"]
 
@@ -205,7 +205,7 @@ def test_a_point_in_a_window_scope_goes_to_that_window_even_where_a_denied_one_c
     g, token, lease = make(tmp_path, scope=scope, limits={"deny_processes": ["chrome"]})
     target = Target("point", x=60, y=5)  # chrome's window is on top here
     assert g.run(token, lease["lease_id"], "click", noop, target=target)["ok"]
-    assert g._asked_about(g.leases.active().scope, target)["process"] == "notepad.exe"
+    assert g._asked_about(g.leases.all()[0].scope, target)["process"] == "notepad.exe"
 
 
 def test_keys_are_refused_when_a_denied_program_has_the_focus(tmp_path):
@@ -222,7 +222,7 @@ def test_a_window_scope_on_a_denied_program_is_refused(tmp_path):
     token = g.registry.add("agent-a", window="allow", limits={"deny_processes": ["chrome"]})
     with pytest.raises(E.Narrowed) as ex:
         g.acquire(token, "window:32")
-    assert ex.value.set_by == "person" and g.leases.active() is None
+    assert ex.value.set_by == "person" and not g.leases.all()
 
 
 def test_windows_and_waits_leave_out_denied_programs(tmp_path, monkeypatch):

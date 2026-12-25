@@ -6,6 +6,7 @@ approvals and the action log apply uniformly. Results are plain JSON-able dicts.
 
 from __future__ import annotations
 
+import itertools
 import json
 import tempfile
 import threading
@@ -49,15 +50,22 @@ NO_PROFILE_NOTE = ("No profile for this app yet: one is learned as you work. pro
                    "its controls now.")
 
 
+class Refs:
+    """What the refs of one lease stand for, and the profile its hints are read from. numbers: where the next ref of
+    each kind gets its number. All leases count on together, so that a ref of one never names a control of another."""
+
+    def __init__(self, numbers):
+        self.cache, self.found = uia.ElementCache(ids=numbers[0]), locate.FoundCache(ids=numbers[1])
+        self.known: tuple | None = None  # (app id, Profile or None)
+
+
 class Service:
     def __init__(self, gateway: Gateway | None = None, shots_dir: Path | None = None):
         enable_dpi_awareness()
         self.gw = gateway or Gateway()
-        self.cache = uia.ElementCache()
-        self.found = locate.FoundCache()  # t-refs and v-refs: found on the scope's pixels
+        self._refs: dict[str, Refs] = {}  # lease id -> its refs
+        self._numbers = itertools.count(1), itertools.count(1)
         self.locator_for = vision.locator_for  # settings -> vision.Locator; tests swap in a fake model
-        self._cache_lease: str | None = None
-        self._known: tuple | None = None  # (lease id, app id, Profile or None): the profile hints read
         self.shots_dir = shots_dir or default_home() / "shots"
         self.recordings_dir = self.shots_dir.parent / "recordings"
         self._recordings: dict = {}  # lease id -> Recording
@@ -72,33 +80,32 @@ class Service:
             self._catalog = catalog.Catalog(self.gw.profiles.dir.parent)
         return self._catalog
 
+    def refs(self, lease_id: str) -> Refs:
+        return self._refs.setdefault(lease_id, Refs(self._numbers))
+
     # -- discovery and lease -------------------------------------------------------------------
 
     def busy_windows(self, request):
         """A wait must not walk a peer's window, including an owned dialog reached from its parent."""
-        lease = self.gw.leases.active()
-        if lease is None or (request and request.lease_id == lease.id):
+        held = [a.scope.inner for a in self.gw.leases.all() if not (request and request.lease_id == a.id)]
+        if not held:
             return None
-        scope = lease.scope.inner
-        binding = getattr(scope, "binding", None)
 
-        def busy(hwnd):
-            if scope.owns_window(hwnd):
-                return True
-            if binding:
-                return (w.root_owner(hwnd) or hwnd) == (w.root_owner(binding.hwnd) or binding.hwnd)
-            return False
+        def within(scope, hwnd) -> bool:
+            binding = getattr(scope, "binding", None)
+            return scope.owns_window(hwnd) or \
+                binding is not None and (w.root_owner(hwnd) or hwnd) == (w.root_owner(binding.hwnd) or binding.hwnd)
 
-        return busy
+        return lambda hwnd: any(within(scope, hwnd) for scope in held)
 
     def windows(self, token: str, title_re: str | None = None, process: str | None = None, *,
                 request=None) -> list[dict]:
         client = self.gw.registry.authenticate(token)
         hidden = self.gw.hidden_for(client.name, request)
-        lease = self.gw.leases.active()
+        held = self.gw.leases.all()
         return [{"hwnd": x.hwnd, "title": x.title, "process": x.process, "class": x.class_name,
                  "rect": [x.bounds.left, x.bounds.top, x.bounds.right, x.bounds.bottom],
-                 "in_use": lease.label if lease and lease.scope.inner.owns_window(x.hwnd) else None,
+                 "in_use": next((a.label for a in held if a.scope.inner.owns_window(x.hwnd)), None),
                  "scope": f"window:{x.hwnd}"}
                 for x in sc.find_windows(title_re=title_re, process=process) if not hidden.denies(x.process)]
 
@@ -106,11 +113,9 @@ class Service:
                 limits: dict | None = None, *, request=None) -> dict:
         """limits: {"read_only", "no_typing", "deny_processes"} to narrow this session (gateway.limits)."""
         out = self.gw.acquire(token, scope, ttl_s, log_text=log_text, limits=limits, request=request)
-        if out["lease_id"] != self._cache_lease:
-            self.cache.clear()
-            self.found.clear()
-            self._cache_lease = out["lease_id"]
-        self._known = None
+        for ended in [i for i in list(self._refs) if self.gw.leases.get(i) is None]:
+            self._refs.pop(ended, None)
+        self.refs(out["lease_id"]).known = None
         if (brief := self._brief(out["lease_id"])) is not None:
             out["profile"] = brief
         return out
@@ -122,13 +127,14 @@ class Service:
         app = getattr(getattr(scope, "binding", None), "app", None)
         if app is None or not getattr(self.gw.settings_source(), "learn_profiles", True):
             return None
-        if self._known is None or self._known[:2] != (lease_id, app.id):
+        refs = self.refs(lease_id)
+        if refs.known is None or refs.known[0] != app.id:
             try:
                 prof = self.gw.profiles.load(app.id)
             except (OspError, OSError):
                 prof = None  # an unreadable profile gives no hints; the CLI shows what is wrong with it
-            self._known = (lease_id, app.id, prof)
-        return self._known[2]
+            refs.known = (app.id, prof)
+        return refs.known[1]
 
     def _brief(self, lease_id: str) -> dict | None:
         scope = self._scope(lease_id)
@@ -152,18 +158,15 @@ class Service:
     def release(self, token: str, lease_id: str) -> dict:
         finished = self.stop_recordings_for(lease_id)
         self.gw.release(token, lease_id)
-        self.cache.clear()
-        self.found.clear()
+        self._refs.pop(lease_id, None)
         return {"released": True, **({"recording": finished} if finished else {})}
 
     def status(self) -> dict:
         return self.gw.status()
 
     def _scope(self, lease_id: str):
-        lease = self.gw.leases.active()
-        if lease is None or lease.id != lease_id:
-            return None
-        return lease.scope
+        lease = self.gw.leases.get(lease_id)
+        return lease and lease.scope
 
     # -- observation ---------------------------------------------------------------------------
 
@@ -178,12 +181,12 @@ class Service:
                                   for x in w.top_windows() if scope.owns_window(x.hwnd)]
             elements = []
             for root in _roots(scope):
-                elements += uia.describe_all(uia.walk(self.cache, root, max_nodes=max_nodes,
+                elements += uia.describe_all(uia.walk(self.refs(lease_id).cache, root, max_nodes=max_nodes,
                                                       only_named=only_named))
             out["elements"] = elements[:max_nodes]
             out["truncated"] = len(elements) > max_nodes
             if text:
-                out["texts"] = self._read_text(scope)
+                out["texts"] = self._read_text(lease_id, scope)
             if screenshot:
                 out["screenshot"] = str(self._shot(scope, "observe"))
             return out
@@ -206,18 +209,18 @@ class Service:
         def perform(_t, p):
             scope = self._scope(lease_id)
             if describe is not None:
-                return self._locate(scope, describe, lease_id)
+                return self._locate(lease_id, scope, describe)
             if text is not None:
-                return self._read_text(scope, text)
+                return self._read_text(lease_id, scope, text)
             if (name is not None or auto_id) and not name_re and scope.kind == "window":
                 if hits := self._anchored(lease_id, scope, name, control_type, auto_id):
                     return hits
             hits = []
             for root in _roots(scope):
-                els = uia.walk(self.cache, root, max_nodes=max_nodes)
+                els = uia.walk(self.refs(lease_id).cache, root, max_nodes=max_nodes)
                 hits += uia.describe_all(uia.find(els, name, name_re, control_type, auto_id))
             if not hits and name and not (name_re or control_type or auto_id) and self._ocr_unavailable() is None:
-                hits = self._read_text(scope, name)
+                hits = self._read_text(lease_id, scope, name)
             return hits
 
         return self.gw.run(token, lease_id, "find", perform, read_only=True,
@@ -230,7 +233,7 @@ class Service:
                              "what is there now")
         target = self._aimed(token, lease_id, "read_value", ref)
         return self.gw.run(token, lease_id, "read_value",
-                           lambda t, p: uia.read(self.cache.get(ref)), target=target, read_only=True,
+                           lambda t, p: uia.read(self.refs(lease_id).cache.get(ref)), target=target, read_only=True,
                            params={"ref": ref})["result"]
 
     def profile(self, token: str, lease_id: str, op: str = "get", item: dict | None = None) -> dict:
@@ -259,11 +262,11 @@ class Service:
             if op == "add":
                 return self._add_note(lease_id, app, item)
             if op == "export":
-                return self._export(scope, app, p["gate"])
+                return self._export(lease_id, scope, app, p["gate"])
             elements = []
             for root in _roots(scope):
                 view = learn.view_id(root == scope.binding.hwnd, w.class_name(root))
-                for el in uia.walk(self.cache, root, max_nodes=LOOK_NODES):
+                for el in uia.walk(self.refs(lease_id).cache, root, max_nodes=LOOK_NODES):
                     try:
                         accel, access = uia.keys_of(el.info)
                         elements.append({"view": view, "type": el.info.control_type or "", "name": el.info.name or "",
@@ -272,13 +275,13 @@ class Service:
                         continue  # vanished mid-look
             res = learn.revise(store, app, lambda prof: learn.look(prof, lease_id, elements, app.version),
                                lambda st: f"look: {st['controls']} controls, {st['keys']} keys, {st['new']} new items")
-            self._known = None  # the next hint reads the new revision
+            self.refs(lease_id).known = None  # the next hint reads the new revision
             return {"app": app.describe(), "looked_at": len(elements), **res}
 
         params = {"op": op, **({"kind": item.get("kind")} if op == "add" else {})}  # the note's text is not logged
         return self.gw.run(token, lease_id, f"profile_{op}", perform, read_only=True, params=params)["result"]
 
-    def _export(self, scope, app, gate) -> dict:
+    def _export(self, lease_id: str, scope, app, gate) -> dict:
         """A scrubbed copy of the app's profile, saved once the person says yes at the desk (or phone)."""
         prof = self.gw.profiles.load(app.id)
         if prof is None:
@@ -286,13 +289,13 @@ class Service:
         shared, report = share.export(prof)
         if not shared.items:
             raise ValueError("nothing in this profile has been seen often enough to share yet")
-        lease = self.gw.leases.active()
+        lease = self.gw.leases.get(lease_id)
         req = {"kind": "action", "client": lease.label if lease else "", "action": "profile_export",
                "reason": f"save a copy of what agents learned about {app.name} to share: {report['kept']} items "
                          "(its controls, the methods that work, shortcuts and notes). It holds no window titles, "
                          "typed text or file names.",
                "target": None, "scope": scope.describe()}
-        self.gw.ask(req, lease and (lease.session or lease.client), gate)
+        self.gw.ask(req, lease and lease.owner, gate)
         gate()  # the session may have expired or been revoked while the person answered
         path = self.gw.profiles.dir.parent / "exports" / f"{app.id}.osp"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -300,7 +303,7 @@ class Service:
         return {"app": app.describe(), "path": str(path), **report, "approved_by": req.get("answered_by")}
 
     def _add_note(self, lease_id: str, app, item: dict) -> dict:
-        lease = self.gw.leases.active()
+        lease = self.gw.leases.get(lease_id)
         if lease is not None and lease.meta.get("notes_added", 0) >= ADDS_PER_LEASE:
             raise ValueError(f"a session adds at most {ADDS_PER_LEASE} notes")
         added = {}
@@ -315,7 +318,7 @@ class Service:
             raise GatewayError(f"the profile could not be saved: {res['error']}")
         if lease is not None:
             lease.meta["notes_added"] = lease.meta.get("notes_added", 0) + 1
-        self._known = None
+        self.refs(lease_id).known = None
         return {"app": app.describe(), "added": added, "rev": res.get("rev"), "note": UNTRUSTED_NOTE}
 
     def screenshot(self, token: str, lease_id: str) -> dict:
@@ -338,7 +341,7 @@ class Service:
             self.recordings_dir.mkdir(parents=True, exist_ok=True)
             folder = tempfile.mkdtemp(prefix=f"{stamp}-{safe}-", dir=self.recordings_dir)
             rec = Recording(lease.scope, Path(folder), fps=max(1, min(int(fps), 30)),
-                            lease_id=lease_id, client=lease.client, alive=lambda: self.gw.leases.active() is lease)
+                            lease_id=lease_id, client=lease.client, alive=lambda: self.gw.leases.get(lease_id) is lease)
             rec.start()
             self._recordings[lease_id] = rec
             lease.meta["finish_recording"] = lambda: self.stop_recordings_for(lease_id)
@@ -512,7 +515,7 @@ class Service:
             dialog = scope.for_window(t.hwnd if t is not None else None)
             if dialog is not scope:  # the target is in a dialog, which the window's own picture never shows
                 before["dialog"] = (dialog, self._pixels(dialog, settled), dialog.bounds())
-            el = self.cache.get(ref) if ref else None
+            el = self.refs(lease_id).cache.get(ref) if ref else None
             ladder = Ladder(scope, p, method, order=self._order_for(lease_id, scope, action, t))
             if action == "invoke":
                 out = ladder.invoke(_need(el, action), t)
@@ -533,7 +536,7 @@ class Service:
                     uia.activate(scope.binding.hwnd)
                 out = ladder._done("activate", background=False)
             elif action == "drag":
-                out = ladder.drag(t, p["to_target"], [el, self.cache.get(to_ref) if to_ref else None])
+                out = ladder.drag(t, p["to_target"], [el, self.refs(lease_id).cache.get(to_ref) if to_ref else None])
             elif action in ("click", "double_click", "right_click"):
                 if t is None:
                     raise ValueError(f"{action} needs a ref or x/y")
@@ -576,10 +579,10 @@ class Service:
                         verdict[key] = _area_change(was, now, origin, tt)
             el_ref = None if locate.is_found_ref(ref) else ref  # a t- or v-ref has no element to read back
             if action == "drag" and el_ref and t is not None and t.rect is not None:
-                state = uia.element_state(self.cache.get(el_ref))
+                state = uia.element_state(self.refs(lease_id).cache.get(el_ref))
                 verdict["moved"] = state is None or state["rect"] != t.rect  # gone counts: it may have been dropped in
-            if el_ref and uia.element_state(self.cache.get(el_ref)) is not None:
-                readback = uia.read(self.cache.get(el_ref))
+            if el_ref and uia.element_state(self.refs(lease_id).cache.get(el_ref)) is not None:
+                readback = uia.read(self.refs(lease_id).cache.get(el_ref))
                 verdict["readback"] = {k: (v[:200] if isinstance(v, str) else v) for k, v in readback.items()}
             if expect:
                 verdict.update(self._check_expect(expect, ref, lease_id, verdict, shots))
@@ -601,15 +604,15 @@ class Service:
     def _aimed(self, token: str, lease_id: str, action: str, ref: str) -> Target:
         """_element_target for an action. If it refuses, that is logged, as every refusal in Gateway.run is."""
         try:
-            return self._element_target(ref)
+            return self._element_target(lease_id, ref)
         except GatewayError as e:
             self.gw.log_refusal(token, lease_id, action, ref, e)
             raise
 
-    def _element_target(self, ref: str) -> Target:
+    def _element_target(self, lease_id: str, ref: str) -> Target:
         if locate.is_found_ref(ref):
-            return self._found_target(ref)
-        el = self.cache.get(ref)
+            return self._found_target(lease_id, ref)
+        el = self.refs(lease_id).cache.get(ref)
         if el is None:
             raise GatewayError(f"unknown ref {ref!r}; observe or find first")
         self.gw.require_answer(el.root_hwnd)
@@ -633,12 +636,11 @@ class Service:
             raise GatewayError(f"element {ref} no longer exists; observe again")
         return Target(**{**t.__dict__, "revalidate": fresh})
 
-    def _found_target(self, ref: str) -> Target:
+    def _found_target(self, lease_id: str, ref: str) -> Target:
         """A t- or v-ref as a target, checked against the scope's pixels now (locate.still_there)."""
-        f = self.found.get(ref)
+        f = self.refs(lease_id).found.get(ref)
         if f is None:
             raise GatewayError(f"unknown ref {ref!r}; find it first")
-        lease_id = self._cache_lease
 
         def fresh() -> Target:
             scope = self._scope(lease_id)
@@ -664,17 +666,18 @@ class Service:
             return "Windows OCR is not available on this PC (no language with OCR is installed)"
         return None
 
-    def _read_text(self, scope, query: str | None = None) -> list[dict]:
+    def _read_text(self, lease_id: str, scope, query: str | None = None) -> list[dict]:
         """The text on the scope's pixels as t-refs: every phrase, or the runs of words that read query."""
         if (why := self._ocr_unavailable()) is not None:
             raise GatewayError(why)
         img, origin = locate.scope_pixels(scope)
         passes = ocr.scan(img)
         hits = ocr.merged(passes) if query is None else ocr.find(passes, query)
-        return [self.found.add(ph.text, ph.box, locate.window_of(scope, origin, ph.box), img).describe(origin)
+        found = self.refs(lease_id).found
+        return [found.add(ph.text, ph.box, locate.window_of(scope, origin, ph.box), img).describe(origin)
                 for ph in hits]
 
-    def _locate(self, scope, description: str, lease_id: str | None = None) -> list[dict]:
+    def _locate(self, lease_id: str, scope, description: str) -> list[dict]:
         """Where the vision model sees the described control, as a v-ref, or [] if it says it isn't there.
         A box the profile kept for these words is checked first (_seen_before), without the model."""
         settings = self.gw.settings_source()
@@ -691,7 +694,7 @@ class Service:
         if box is None:
             return []
         confirmed_by = self._confirm(scope, img, origin, box, description)
-        f = self.found.add(description, box, locate.window_of(scope, origin, box), img, source="vision",
+        f = self.refs(lease_id).found.add(description, box, locate.window_of(scope, origin, box), img, source="vision",
                            confirmed_by=confirmed_by)
         if confirmed_by:
             crop = img.crop((box.left, box.top, box.right, box.bottom))
@@ -699,11 +702,11 @@ class Service:
                        box=[box.left, box.top, box.right, box.bottom], size=list(img.size), dh=locate.dhash(crop))
         return [{**f.describe(origin), "model": locator.name}]
 
-    def _seen_before(self, lease_id: str | None, scope, img, origin: Rect, description: str) -> list[dict] | None:
+    def _seen_before(self, lease_id: str, scope, img, origin: Rect, description: str) -> list[dict] | None:
         """The box the profile kept for this description, if the window is the same size, the pixels there
         still look the same and the screen confirms it again now (_confirm): the confirmation comes from
         the screen, never from the file. None means ask the model."""
-        prof = self._profile_of(lease_id, scope) if lease_id else None
+        prof = self._profile_of(lease_id, scope)
         if prof is None or scope.kind != "window":
             return None
         item = prof.get("paint", learn.paint_id(prof.app_id, "main", description))
@@ -722,7 +725,7 @@ class Service:
         self._hint(lease_id, scope, hint="paint", view="main", desc=description, hit=bool(confirmed_by))
         if not confirmed_by:
             return None
-        f = self.found.add(description, box, locate.window_of(scope, origin, box), img, source="vision",
+        f = self.refs(lease_id).found.add(description, box, locate.window_of(scope, origin, box), img, source="vision",
                            confirmed_by=confirmed_by)
         return [{**f.describe(origin), "via": "profile"}]
 
@@ -746,7 +749,7 @@ class Service:
         aid, hits = dec(known[0].fields["aid"]), []
         for root in _roots(scope):
             try:
-                els = uia.by_automation_id(self.cache, root, aid)
+                els = uia.by_automation_id(self.refs(lease_id).cache, root, aid)
             except Exception:  # an anchor never fails a find: the walk follows
                 els = []
             hits += uia.describe_all(uia.find(els, name, None, control_type, aid))
@@ -817,7 +820,8 @@ class Service:
             if needle not in hay:
                 problems.append(f"{needle!r} not found in the element's text")
         if (want := expect.get("element")) is not None:
-            els = [e for r in _roots(self._scope(lease_id)) for e in uia.walk(self.cache, r, max_nodes=2000)]
+            cache = self.refs(lease_id).cache
+            els = [e for r in _roots(self._scope(lease_id)) for e in uia.walk(cache, r, max_nodes=2000)]
             if not uia.find(els, want.get("name"), want.get("name_re"), want.get("control_type"),
                             want.get("auto_id")):
                 problems.append(f"no element matching {want}")

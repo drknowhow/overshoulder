@@ -206,10 +206,10 @@ def test_the_settings_page_names_the_key_that_works_and_says_when_none_does(daem
     link = _http("GET", f"{base}/settings?t={d.settings_sessions.new_link()}")
     cookie = {k.lower(): v for k, v in link[1].items()}["set-cookie"].split(";")[0]
     page = _http("GET", f"{base}/settings", cookie=cookie)[2]
-    assert "Agents are stopped: the watchdog isn&#x27;t running" in page and "stops the driving agent" not in page
+    assert "Agents are stopped: the watchdog isn&#x27;t running" in page and "stops every agent" not in page
     d.gw.beat("ctrl+alt+o")
     page = _http("GET", f"{base}/settings", cookie=cookie)[2]
-    assert "<b>Ctrl+Alt+O</b> stops the driving agent" in page and "Agents are stopped" not in page
+    assert "<b>Ctrl+Alt+O</b> stops every agent" in page and "Agents are stopped" not in page
 
 
 def test_only_the_persons_status_names_the_version(daemon, operator):  # noqa: F811
@@ -260,8 +260,10 @@ def test_a_wait_goes_on_when_the_pc_wakes_and_the_watchdog_is_back_a_moment_late
     w.slept(600)
     assert "watchdog" in d.gw.leases.pauses()
     assert not w.over(within=0.6), w.out
-    assert d._desk.acquire(timeout=1)  # it holds up nobody meanwhile
-    d._desk.release()
+    other = threading.Thread(target=d.call, args=(lambda: None,), daemon=True)
+    other.start()
+    other.join(1)
+    assert not other.is_alive(), "it holds up nobody meanwhile"
     d.gw.beat("ctrl+alt+p")
     w.file.write_text("x")
     assert w.over(within=5) and w.out["ok"] and w.out["fired"], w.out

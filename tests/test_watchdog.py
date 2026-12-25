@@ -64,12 +64,14 @@ def test_a_panic_key_that_windows_would_take_as_another_is_refused(wrong):
 
 
 def test_the_agents_pointer_shows_its_last_action_point_for_a_while():
-    from overshoulder.watchdog import POINTER_SHOW_S, pointer_target
-    status = {"active": {"client": "a"}, "pointer": {"x": 10, "y": 20, "at": 100.0, "client": "a"}}
-    assert pointer_target(status, 101.0) == (10, 20)
-    assert pointer_target(status, 100.0 + POINTER_SHOW_S + 1) is None  # gone a while after the last action
-    assert pointer_target({**status, "active": None}, 101.0) is None  # gone when the scope is released
-    assert pointer_target(None, 101.0) is None  # daemon down
+    from overshoulder.watchdog import POINTER_SHOW_S, agents_in, pointer_target
+    a, b = ({"client": c, "place": n, "pointer": {"x": n, "y": 20, "at": 100.0}} for n, c in ((0, "a"), (2, "b")))
+    agents = agents_in({"agents": [a, b], "active": a, "pointer": a["pointer"]})
+    assert [pointer_target(agents.get(n), 101.0) for n in range(3)] == [(0, 20), None, (2, 20)]
+    assert pointer_target(b, 100.0 + POINTER_SHOW_S + 1) is None  # gone a while after the last action
+    assert not agents_in({"agents": [], "active": None}) and not agents_in(None)
+    old = {"active": {"client": "a"}, "pointer": b["pointer"]}  # a gateway of 0.1
+    assert pointer_target(agents_in(old)[0], 101.0) == (2, 20) and not agents_in({**old, "active": None})
 
 
 @pytest.fixture

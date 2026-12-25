@@ -1,6 +1,6 @@
 """The watchdog: the person's side of the desk. A separate process the MCP server cannot stop.
 
-- Panic hotkey (Ctrl+Alt+P by default): revokes the active lease and pauses until an operator resumes. It
+- Panic hotkey (Ctrl+Alt+P by default): revokes every lease and pauses until an operator resumes. It
   is sent again until the gateway takes it.
 - A sign of life to the gateway four times a second, which says whether that key works. Without it the gateway
   stops the agents.
@@ -54,7 +54,7 @@ class WatchdogState:
         recent = now - self.last_physical < self.idle_resume_s
         if paused == HUMAN_REASON or "human" in (status.get("pauses") or ()):
             return None if recent else "resume"
-        return "pause" if status.get("active") and not paused and recent else None
+        return "pause" if agents_in(status) and not paused and recent else None
 
 
 class Panic:
@@ -86,12 +86,25 @@ class Panic:
 POINTER_SHOW_S = 8.0  # the agent's pointer fades out this long after its last action
 
 
-def pointer_target(status: dict | None, now: float) -> tuple[int, int] | None:
-    """Where to draw the agent's pointer: its last action point while a lease is active, for a while."""
-    p = (status or {}).get("pointer")
-    if not p or not (status or {}).get("active") or now - p.get("at", 0) > POINTER_SHOW_S:
+def agents_in(status: dict | None) -> dict[int, dict]:
+    """The agents that work now, by the place each has. A gateway of 0.1 has at most one."""
+    status = status or {}
+    if "agents" in status:
+        return {a["place"]: a for a in status["agents"]}
+    return {0: {**status["active"], "pointer": status.get("pointer")}} if status.get("active") else {}
+
+
+def pointer_target(agent: dict | None, now: float) -> tuple[int, int] | None:
+    """Where to draw an agent's pointer: the point of its last action, for a while."""
+    p = (agent or {}).get("pointer")
+    if not p or now - p.get("at", 0) > POINTER_SHOW_S:
         return None
     return int(p["x"]), int(p["y"])
+
+
+def outline_colour(status: dict) -> str:
+    paused = status.get("paused")
+    return brand.SCOPE_GREEN if not paused else brand.PAUSED_AMBER if paused == HUMAN_REASON else brand.STOP_RED
 
 
 # -- daemon client -------------------------------------------------------------------------------
@@ -337,6 +350,93 @@ def _click_through(tk_window) -> None:
     user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
 
 
+class OnScreen:
+    """What the person sees of one agent: an outline around its window, and its pointer where it last acted. Both let
+    clicks through and are left out of screenshots."""
+
+    def __init__(self, root):
+        import tkinter as tk
+        self.root = root
+        self.frame, self.canvas = self._window(tk)
+        self.canvas.pack(fill="both", expand=True)
+        self.geom: str | None = None
+        # A small window whose top-left pixel is the arrow's tip.
+        self.pointer, canvas = self._window(tk, width=POINTER_SIZE, height=POINTER_SIZE)
+        canvas.pack()
+        canvas.create_polygon([c * 1.6 + 2 for xy in POINTER_SHAPE for c in xy], fill=POINTER_COLOUR,
+                              outline="white", width=2)
+        self.pointer.geometry(f"{POINTER_SIZE}x{POINTER_SIZE}+0+0")
+        self.at = self.start = self.to = None  # where the pointer is, and what it glides from and to
+        self.step, self.gliding = 0, False
+        for window in (self.frame, self.pointer):
+            window.withdraw()
+            window.update_idletasks()
+            _click_through(window)
+
+    def _window(self, tk, **size):
+        window = tk.Toplevel(self.root)
+        window.overrideredirect(True)
+        window.attributes("-topmost", True)
+        window.configure(bg=KEY)
+        window.attributes("-transparentcolor", KEY)
+        return window, tk.Canvas(window, bg=KEY, highlightthickness=0, **size)
+
+    def draw(self, agent: dict | None, colour: str) -> None:
+        self._draw_outline((agent or {}).get("bounds"), colour)
+        self._draw_pointer(pointer_target(agent, time.time()))
+
+    def _draw_outline(self, bounds, colour: str) -> None:
+        if not bounds:
+            if self.geom:
+                self.frame.withdraw()
+                self.geom = None
+            return
+        left, top, right, bottom = bounds
+        x, y = left - BORDER - 1, top - BORDER - 1
+        w, h = right - left + 2 * BORDER + 2, bottom - top + 2 * BORDER + 2
+        geom = f"{w}x{h}+{x}+{y}"
+        if geom != self.geom:
+            self.frame.geometry(geom)
+            self.frame.deiconify()
+            _click_through(self.frame)
+            self.geom = geom
+        self.canvas.delete("all")
+        # Drawn just outside the scope, so even a capture that ignored the affinity flag would miss it.
+        self.canvas.create_rectangle(BORDER // 2, BORDER // 2, w - BORDER // 2, h - BORDER // 2,
+                                     outline=colour, width=BORDER)
+
+    def _draw_pointer(self, target: tuple[int, int] | None) -> None:
+        if target is None:
+            if self.at is not None:
+                self.pointer.withdraw()
+                self.at = self.to = None
+        elif self.at is None:  # appears where the agent acts
+            self.at = self.to = target
+            self.pointer.geometry(f"+{target[0] - 2}+{target[1] - 2}")
+            self.pointer.deiconify()
+            _click_through(self.pointer)
+        elif target != self.to:
+            self.start, self.to, self.step = self.at, target, 0
+            if not self.gliding:
+                self.gliding = True
+                self._glide()
+
+    def _glide(self) -> None:
+        """Move the pointer toward its target in a few frames, so the person can follow it."""
+        if self.to is None:  # it was taken away meanwhile
+            self.gliding = False
+            return
+        self.step += 1
+        k = min(self.step / 6, 1.0)
+        (sx, sy), (ex, ey) = self.start, self.to
+        self.at = (round(sx + (ex - sx) * k), round(sy + (ey - sy) * k))
+        self.pointer.geometry(f"+{self.at[0] - 2}+{self.at[1] - 2}")
+        if k < 1.0:
+            self.root.after(30, self._glide)
+        else:
+            self.gliding = False
+
+
 def run(port: int | None = None, hotkey: str = DEFAULT_HOTKEY, idle_resume_s: float = 5.0) -> None:
     import tkinter as tk
 
@@ -355,63 +455,7 @@ def run(port: int | None = None, hotkey: str = DEFAULT_HOTKEY, idle_resume_s: fl
 
     root = tk.Tk()
     root.withdraw()
-    frame = tk.Toplevel(root)
-    frame.overrideredirect(True)
-    frame.attributes("-topmost", True)
-    frame.configure(bg=KEY)
-    frame.attributes("-transparentcolor", KEY)
-    canvas = tk.Canvas(frame, bg=KEY, highlightthickness=0)
-    canvas.pack(fill="both", expand=True)
-    frame.withdraw()
-    frame.update_idletasks()
-    _click_through(frame)
-    shown = {"geom": None}
-
-    # The agent's pointer: a small window whose top-left pixel is the arrow's tip.
-    pointer = tk.Toplevel(root)
-    pointer.overrideredirect(True)
-    pointer.attributes("-topmost", True)
-    pointer.configure(bg=KEY)
-    pointer.attributes("-transparentcolor", KEY)
-    pcanvas = tk.Canvas(pointer, bg=KEY, highlightthickness=0, width=POINTER_SIZE, height=POINTER_SIZE)
-    pcanvas.pack()
-    pcanvas.create_polygon([c * 1.6 + 2 for xy in POINTER_SHAPE for c in xy], fill=POINTER_COLOUR,
-                           outline="white", width=2)
-    pointer.geometry(f"{POINTER_SIZE}x{POINTER_SIZE}+0+0")
-    pointer.withdraw()
-    pointer.update_idletasks()
-    _click_through(pointer)
-    moving = {"pos": None, "from": None, "to": None, "step": 0, "running": False}
-
-    def glide():
-        """Move the pointer toward its target in a few frames, so the person can follow it."""
-        moving["step"] += 1
-        k = min(moving["step"] / 6, 1.0)
-        (sx, sy), (ex, ey) = moving["from"], moving["to"]
-        moving["pos"] = (round(sx + (ex - sx) * k), round(sy + (ey - sy) * k))
-        pointer.geometry(f"+{moving['pos'][0] - 2}+{moving['pos'][1] - 2}")
-        if k < 1.0:
-            root.after(30, glide)
-        else:
-            moving["running"] = False
-
-    def draw_pointer(status):
-        target = pointer_target(status, time.time())
-        if target is None:
-            if moving["pos"] is not None:
-                pointer.withdraw()
-                moving["pos"] = moving["to"] = None
-            return
-        if moving["pos"] is None:  # appears where the agent acts
-            moving["pos"] = moving["to"] = target
-            pointer.geometry(f"+{target[0] - 2}+{target[1] - 2}")
-            pointer.deiconify()
-            _click_through(pointer)
-        elif target != moving["to"]:
-            moving["from"], moving["to"], moving["step"] = moving["pos"], target, 0
-            if not moving["running"]:
-                moving["running"] = True
-                glide()
+    shown: dict[int, OnScreen] = {}  # by the agent's place
 
     def poll():
         root.after(TICK_MS, poll)  # first, so that a fault below doesn't end the signs of life
@@ -423,33 +467,11 @@ def run(port: int | None = None, hotkey: str = DEFAULT_HOTKEY, idle_resume_s: fl
             op.pause()
         elif decision == "resume":
             op.resume_human()
-        draw(status)
-        draw_pointer(status)
-
-    def draw(status):
-        active = (status or {}).get("active")
-        bounds = (active or {}).get("bounds")
-        if not bounds:
-            if shown["geom"]:
-                frame.withdraw()
-                shown["geom"] = None
-            return
-        left, top, right, bottom = bounds
-        x, y = left - BORDER - 1, top - BORDER - 1
-        w, h = right - left + 2 * BORDER + 2, bottom - top + 2 * BORDER + 2
-        geom = f"{w}x{h}+{x}+{y}"
-        colour = brand.PAUSED_AMBER if status.get("paused") else brand.SCOPE_GREEN
-        if status.get("paused") and status["paused"] != HUMAN_REASON:
-            colour = brand.STOP_RED
-        if geom != shown["geom"]:
-            frame.geometry(geom)
-            frame.deiconify()
-            _click_through(frame)
-            shown["geom"] = geom
-        canvas.delete("all")
-        # Drawn just outside the scope, so even a capture that ignored the affinity flag would miss it.
-        canvas.create_rectangle(BORDER // 2, BORDER // 2, w - BORDER // 2, h - BORDER // 2,
-                                outline=colour, width=BORDER)
+        agents = agents_in(status)
+        for place in agents.keys() - shown.keys():
+            shown[place] = OnScreen(root)
+        for place, view in shown.items():
+            view.draw(agents.get(place), outline_colour(status or {}))
 
     print(f"watchdog: auto-pause on physical input; daemon port {port or DEFAULT_PORT}", flush=True)
     root.after(TICK_MS, poll)

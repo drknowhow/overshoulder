@@ -46,7 +46,8 @@ DEFAULT_PORT = 47621
 
 INSTRUCTIONS = """Overshoulder lets you see and operate desktop apps on this Windows PC, one scope at a time.
 1. windows() lists candidate windows; take_scope("window:<hwnd>") leases one (or "screen:1"/"screen:all",
-   which a person must approve). Only one agent drives at a time; if busy you get your queue position.
+   which a person must approve). Other agents may work beside you, each in its own window: windows() names
+   who has one. If yours is taken or every place is, you get your queue position.
    Keep the private session returned by take_scope, even on lease_busy. Pass it as session on EVERY
    scoped tool, retry and re-scope, including release_scope. Omitting it on take_scope starts a new
    session. Never share it. After expiry or panic start over and get fresh refs.
@@ -152,8 +153,7 @@ class Daemon:
         self.port_ref = {"port": port}
         self.settings_sessions = Sessions()
         self.gw = self.svc.gw
-        # pywinauto/COM and SendInput are not safe to drive from many threads at once; serialize.
-        self._desk = threading.Lock()
+        self._desk = self.gw.turn
         self.operator_key = ensure_operator_key()
         self._stop = threading.Event()
         from overshoulder.agentbox import Watch
@@ -317,7 +317,7 @@ class Daemon:
 
         @mcp.tool()
         async def release_scope(ctx: Context, session: str) -> dict:
-            """Give the desktop back or leave the queue. Use the session from take_scope."""
+            """Give the window back or leave the queue. Use the session from take_scope."""
             def go(token, request):
                 if request.lease_id is None:
                     d.gw.leases.leave_queue(request.session)
@@ -559,9 +559,11 @@ class Daemon:
 
         @mcp.tool()
         async def status(ctx: Context, session: str | None = None) -> dict:
-            """Who holds the desktop, the queue, pauses and input mode. Session keys are private."""
+            """Which agents work (places: how many may at once), the queue, pauses and input mode. Session keys are
+            private."""
             def go(token, request):
                 status = d.gw.status()
+                status["agents"] = [a["client"] for a in status["agents"]]
                 if active := status["active"]:
                     status["active"] = {"client": active["client"]}
                 status.pop("pointer", None)

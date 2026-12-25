@@ -19,6 +19,7 @@ import itertools
 import re
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 from PIL import Image, ImageDraw
@@ -88,17 +89,13 @@ class Found:
 
 
 class FoundCache:
-    """Ref -> Found. One per lease; cleared when the lease changes, like uia.ElementCache."""
+    """Ref -> Found, one per lease like uia.ElementCache."""
 
-    def __init__(self, limit: int = 2000):
+    def __init__(self, limit: int = 2000, ids: Iterator[int] | None = None):
         self._lock = threading.Lock()
         self._by_ref: dict[str, Found] = {}
-        self._ids = itertools.count(1)
+        self._ids = ids or itertools.count(1)
         self.limit = limit
-
-    def clear(self) -> None:
-        with self._lock:
-            self._by_ref.clear()
 
     def add(self, text: str, rel: Rect, hwnd: int | None, img: Image.Image, source: str = "ocr",
             confirmed_by: str = "") -> Found:

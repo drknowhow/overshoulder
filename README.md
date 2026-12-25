@@ -106,14 +106,15 @@ Then ask the agent something like "take the Notepad window as your scope and typ
 | `redact` | While recording, hide an element in every frame of the tutorial |
 | `annotate`, `render` | Edit one of its recordings' annotation layer and render it again |
 | `profile` | What earlier sessions learned about the scope's app; add a note for the next agent ([below](#app-profiles)) |
-| `release_scope`, `status` | Give the desktop back; see who is driving |
+| `release_scope`, `status` | Give the window back; see who is working |
 
 ### Keep the session key
 
 Call `take_scope(scope="window:123")` to start. Save the returned `session` even if you get
-`lease_busy`. Your `label` identifies you in the queue and on busy windows. One session drives
-at a time. Retry with that key within 30 seconds to keep your
-place. A second call without it starts a separate session, even from the same client.
+`lease_busy`. Your `label` identifies you in the queue and on busy windows. Up to four sessions work side by
+side, each in a window of its own. If the window is taken or every place is, retry with that key within
+30 seconds to keep your place in the queue. A second call without it starts a separate session, even from the same
+client.
 
 Pass the key as `session` to `observe`, `find`, `read`, `act`, `screenshot`, `profile`, `record_start`,
 `record_stop`, `redact` and `release_scope`. Reuse it after reconnecting. To change windows, call
@@ -235,7 +236,11 @@ print them; the settings page lists them and has a switch that turns learning an
 The gateway is the only path to the desktop. Every action goes through the same checks, and every
 refusal is logged.
 
-- **One driver at a time.** An agent holds a lease with a time limit, and others queue behind it.
+- **One agent to a window.** An agent holds a lease with a time limit on its window, dialogs included. Up to four
+  work side by side; the next one waits in a queue, and so does one that wants a window another agent has. An agent
+  with a whole screen works alone. A question to you holds up only the agent it is about, and while it is open no
+  agent borrows your mouse or keyboard. The panic key stops all of them. How many may work at once is on the settings
+  page; with 1, they take turns.
 - **Scope.** A window scope is tied to that window and the process instance that owns it. Background
   actions go only to the scope's own windows. When real input is used, the click target is checked
   against the window actually under the pointer, and keystrokes are refused if focus has left the
@@ -295,8 +300,8 @@ refusal is logged.
   start the programs yourself; then press the panic key again.
   The watchdog is a separate process, so agents can't stop it. If it ends, hangs or can't get its key,
   the gateway stops every agent within five seconds until the key works again; `overshoulder status`
-  and the settings page say why. It also outlines the active scope and
-  shows the agent's own blue pointer where it last acted; neither appears in recordings.
+  and the settings page say why. It also outlines each agent's window
+  and shows the agent's own blue pointer where it last acted; neither appears in recordings.
 - **Settings that give agents more.** The gateway keeps the settings, phone and client files as you
   last accepted them, in memory and in `accepted-config.json`. A change that gives agents more (a new
   client or token, a looser grant or limit, a higher input mode, a new phone channel or destination,
