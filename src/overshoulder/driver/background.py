@@ -933,6 +933,15 @@ def in_use(hwnd: int) -> bool:
     return bool(hwnd) and w.is_shown(hwnd) and not user32.IsIconic(hwnd) and not w.is_cloaked(hwnd)
 
 
+_jumped: set[int] = set()  # the processes of apps that came in front by themselves while on another desktop
+
+
+def jumped(hwnd: int) -> bool:
+    """Whether the app of a window has come in front by itself while it was on another desktop. Windows switches the
+    person's screen there some 20 ms later (measured), if their window is not back by then."""
+    return w.app_pid(hwnd) in _jumped
+
+
 @dataclass
 class GuardResult:
     stolen: bool = False  # the app came in front by itself, or another program while they typed
@@ -945,7 +954,8 @@ class ForegroundGuard:
     An app may come in front for what it was sent, also a moment after the action has returned, so the guard
     goes on for GUARD_S after it. The person's window is put back at once if they are using the PC, and before
     the next key they press is delivered. If they are not, that waits until the action is done: an app that is
-    taken from the front halfway may drop a click or a drag. When they went there themselves, it stays.
+    taken from the front halfway may drop a click or a drag. For an app on another desktop it never waits, as their
+    screen would switch there. When they went there themselves, it stays.
 
     A window of another program may be there because of the action, or because they opened something that took its
     time. So it goes back only while they are typing.
@@ -960,6 +970,7 @@ class ForegroundGuard:
         self.result = GuardResult()
         self.theirs = self._first = theirs  # the window the person works in, now and when this began
         self._app = 0  # the process of the app; its window may close while other ones open
+        self._elsewhere = False  # the app is on another desktop
         self._typed = 0.0  # when they last typed into the window they work in
         self._away = (0, False)  # a window that came while they used nothing, and whether typing was their last act
         self._until = float("inf")
@@ -977,7 +988,7 @@ class ForegroundGuard:
         looking = ForegroundGuard.end()
         self.theirs = self._first = looking or self.theirs or user32.GetForegroundWindow() or 0
         try:
-            self._app = w.app_pid(self.hwnd)
+            self._app, self._elsewhere = w.app_pid(self.hwnd), w.is_cloaked(self.hwnd)
         except Exception:  # the action it guards has its own result
             log.exception("the guard of the person's window failed")
         self._tick = inp.last_input_tick()
@@ -1012,7 +1023,7 @@ class ForegroundGuard:
         try:
             while clock() < self._until:
                 self._watch.look_for_press()
-                self.look(away=not self._done and inp.person_idle_s() >= GUARD_S)
+                self.look(away=not self._done and not self._elsewhere and inp.person_idle_s() >= GUARD_S)
                 time.sleep(0.005)
         finally:
             self._watch.__exit__(None, None, None)
@@ -1055,6 +1066,8 @@ class ForegroundGuard:
             self._moved_to(now)
             return
         self.result.stolen, self._came = self.result.stolen or bool(came), came
+        if self._elsewhere and self._app and came and self._is_target(came):
+            _jumped.add(self._app)
         self._tries += bool(now)
         self._blank += not now
         if self._tries > GUARD_TRIES:  # it keeps coming: leave it, and say so

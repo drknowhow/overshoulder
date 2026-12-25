@@ -482,9 +482,11 @@ class Checks:
     # whether a window is an open menu of another one's app.
     app_window_at: Callable[[int, int, int], int] = w.app_window_at
     is_menu_of: Callable[[int, int], bool] = w.is_menu_of
-    # Whether a window is on a desktop that is not in view, and whether it is a browser's or built like one.
+    # Whether a window is on a desktop that is not in view, whether it is a browser's or built like one, and whether its
+    # app has come in front by itself from there.
     elsewhere: Callable[[int], bool] = desktops.elsewhere
     shows_pages: Callable[[int], bool] = bg.shows_pages
+    jumped: Callable[[int], bool] = bg.jumped
 
     def __post_init__(self):
         if self.foreground_in_scope is None:
@@ -680,7 +682,6 @@ class Gateway:
         # Borrow mode: a menu or dialog an agent opened stays in front for its next step, and what it borrowed
         # from the person goes back later. lease id -> (the borrow, monotonic time it was kept).
         self._kept: dict[str, tuple[Borrow, float]] = {}
-        self._jumped: set[str] = set()  # programs that came in front by themselves while on another desktop
         self._returning = threading.Lock()  # held while one of them is given back
         self._going_back: set[object] = set()  # one for each that is being given back or waits for that
         # The windows that are active behind the person's own, and the lease each is for.
@@ -1430,9 +1431,6 @@ class Gateway:
             elif not read_only:  # done with their input, it takes another direct try before it may have that again
                 direct = isinstance(result, dict) and result.get("background")
                 done[:] = [x for x in done if not x.again(step)][1 - STEPS_KEPT:] + ([step] if direct else [])
-                if binding is not None and isinstance(result, dict) and (result.get("focus") or {}).get("stolen") \
-                        and self.checks.elsewhere(binding.hwnd):
-                    self._jumped.add(binding.process.lower())
             self.leases.count_action(lease)
             try:
                 verdict = verify(target, params, result) if verify else {"ok": True, "method": "none"}
@@ -1792,7 +1790,7 @@ class Gateway:
             return
         if self.checks.shows_pages(binding.hwnd):
             raise OtherDesktop("a browser's picture stands still there, and it switches their screen when it is used")
-        if binding.process.lower() in self._jumped:
+        if self.checks.jumped(binding.hwnd):
             raise OtherDesktop("this app comes in front by itself, which switches their screen")
 
     def _rest(self, token: str, lease_id: str, scope, seconds: float) -> None:

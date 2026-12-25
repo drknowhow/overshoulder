@@ -160,6 +160,19 @@ def test_while_nobody_uses_the_pc_the_action_is_finished_first(desk):
     assert desk.front == LETTER and guard.result.restored
 
 
+def test_an_app_on_another_desktop_goes_back_at_once_and_is_remembered(desk, monkeypatch):
+    """Their screen would switch there 20 ms after it came in front."""
+    monkeypatch.setattr(bg, "_jumped", set())
+    desk.idle = 60.0
+    with _guard():
+        desk.after(APP)
+    assert not bg.jumped(APP)  # it is on their own desktop
+    monkeypatch.setattr(bg.w, "is_cloaked", lambda h: h == APP)
+    with _guard() as guard:
+        assert not bg.jumped(APP) and desk.after(APP, LETTER) == LETTER
+    assert guard.result.restored and bg.jumped(APP) and not bg.jumped(LETTER)
+
+
 def test_a_key_arrives_in_their_own_window_even_then(desk):
     desk.idle = 60.0
     with _guard():

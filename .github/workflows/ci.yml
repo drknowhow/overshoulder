@@ -31,4 +31,4 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install -e ".[dev]"
-      - run: python -m pytest -q -rs tests/test_desktop_focus.py tests/test_desktop_badge.py tests/test_desktop_watchdog.py tests/test_desktop_marks.py tests/test_desktop_live.py
+      - run: python -m pytest -q -rs tests/test_desktop_focus.py tests/test_desktop_badge.py tests/test_desktop_watchdog.py tests/test_desktop_marks.py tests/test_desktop_live.py tests/test_desktop_agents.py

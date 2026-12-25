@@ -128,8 +128,9 @@ def test_the_dialogs_of_a_window_there_are_its_own(monkeypatch):
 @pytest.fixture
 def away(tmp_path):
     """An agent in a window that the person moved to another desktop, and what is known of the app."""
-    team = Team(tmp_path, checks={"elsewhere": lambda h: team.away, "shows_pages": lambda h: team.browser})
-    team.away, team.browser = True, False
+    team = Team(tmp_path, checks={"elsewhere": lambda h: team.away, "shows_pages": lambda h: team.browser,
+                                  "jumped": lambda h: team.jumped})
+    team.away, team.browser, team.jumped = True, False, False
     return team
 
 
@@ -176,11 +177,8 @@ def test_a_browser_is_moved_there_while_an_agent_waits_for_something_in_it(away)
 
 def test_an_app_that_came_in_front_from_there_is_left_alone_until_it_is_back(away):
     lease = away.take("window:16")
-    jumps = lambda t, p: {"focus": {"stolen": True, "restored": True}}  # noqa: E731
-    away.away = False
-    assert away.click(lease, jumps)["ok"] and away.click(lease)["ok"]  # beside the person's window it may
-    away.away = True
-    assert away.click(lease, jumps)["ok"]
+    assert away.click(lease)["ok"]
+    away.jumped = True
     with pytest.raises(E.OtherDesktop, match="comes in front by itself"):
         away.click(lease)
     away.away = False

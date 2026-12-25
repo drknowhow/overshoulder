@@ -18,6 +18,7 @@ from bghelpers import Hands, Win32App, live_service, user32  # noqa: E402
 from test_desktop_focus import LETTER, browser  # noqa: E402
 
 from overshoulder import settings as st  # noqa: E402
+from overshoulder.driver import background as bg  # noqa: E402
 from overshoulder.driver import desktops, uia  # noqa: E402
 from overshoulder.driver import windows as w  # noqa: E402
 from overshoulder.gateway import errors as E  # noqa: E402
@@ -116,10 +117,10 @@ def test_an_app_that_comes_in_front_there_brings_nobody_along(two):
     with Win32App("jumper") as app:
         two.go_back(app)
         two.take(app)
-        out = two.act("invoke", "Jump")
-        until(two.is_as_it_was, "their screen has switched")
+        two.act("invoke", "Later")  # it comes when the action is long done
+        until(lambda: bg.jumped(app.hwnd["main"]), "it did not come in front")
         time.sleep(1)
-        assert two.is_as_it_was() and out["result"]["focus"]["stolen"], out
+        assert two.is_as_it_was()
         with pytest.raises(E.OtherDesktop, match="comes in front by itself"):
             two.act("invoke", "Ask")
 
