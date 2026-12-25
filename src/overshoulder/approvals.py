@@ -35,13 +35,11 @@ def _short(text: object, limit: int = 200) -> str:
 
 
 def _summary(request: dict, also: str = "") -> str:
-    lines = [f"{request.get('client', 'An agent')} asks to:", "", f"    {_short(request.get('reason', '?'), 1000)}", ""]
-    if request.get("target"):
-        t = request["target"]
-        # The name is whatever the app calls the control, so a hostile page can name a Pay button "Close";
-        # it is quoted as the app's words, and the picture (when there is one) shows the control itself.
-        named = f"{_short(t['name'])!r} (the app's name for it)" if t.get("name") else t.get("kind", "")
-        lines.append(f"Target: {named} {t.get('control_type', '')}".rstrip())
+    # Changed settings come as one change a line, with a count of any left out (guard.py): a Yes accepts them all.
+    # A line has room for every program that is denied by default.
+    reason, changes = str(request.get("reason", "?")), request.get("kind") == "config"
+    said = [_short(s, 600) for s in reason.split("\n")] if changes else [_short(reason, 400)]
+    lines = [f"{request.get('client', 'An agent')} asks to:", "", *(f"    {s}" for s in said), ""]
     if request.get("process"):
         lines.append(f"Program: {request['process']}")
     if request.get("hwnd"):
@@ -50,7 +48,13 @@ def _summary(request: dict, also: str = "") -> str:
         except Exception:  # the window may have closed; the question still stands
             title = ""
         if title:
-            lines.append(f"Window: {_short(title)}")
+            lines.append(f"Window: {_short(title, 120)}")
+    if request.get("target"):
+        t = request["target"]
+        # The name is whatever the app calls the control, so a hostile page can name a Pay button "Close";
+        # it is quoted as the app's words, and the picture (when there is one) shows the control itself.
+        named = f"{_short(t['name'], 120)!r} (the app's name for it)" if t.get("name") else t.get("kind", "")
+        lines.append(f"Target: {named} {t.get('control_type', '')}".rstrip())
     if request.get("scope"):
         lines.append(f"Scope: {_short(json.dumps(request['scope']))}")
     if also:

@@ -86,11 +86,12 @@ def _png_b64(img: Image.Image) -> str:
     return base64.b64encode(buf.getvalue()).decode()
 
 
-def _post_json(url: str, payload: dict, headers: dict | None = None, timeout: float = TIMEOUT_S) -> dict:
+def _post_json(url: str, payload: dict, headers: dict | None = None, timeout: float = TIMEOUT_S,
+               direct: bool = False) -> dict:
     req = urllib.request.Request(url, json.dumps(payload).encode(),
                                  {"Content-Type": "application/json", **(headers or {})})
     try:
-        with netutil.urlopen(req, timeout=timeout) as r:
+        with netutil.urlopen(req, timeout=timeout, direct=direct) as r:
             return json.loads(r.read())
     except urllib.error.HTTPError as e:
         raise VisionError(f"{url} answered {e.code}: {e.read()[:300].decode(errors='replace')}") from e
@@ -134,12 +135,13 @@ class OllamaLocator:
             "model": self.model, "stream": False, "keep_alive": self.keep_alive,
             "options": {"temperature": 0},
             "messages": [{"role": "user", "content": PROMPT.format(description=description, grid=GRID),
-                          "images": [_png_b64(img)]}]})
+                          "images": [_png_b64(img)]}]}, direct=True)
         return parse_box(str((out.get("message") or {}).get("content", "")), img.size)
 
     def unload(self) -> None:
         """Free the graphics memory now instead of after keep_alive."""
-        _post_json(f"{self.url.rstrip('/')}/api/generate", {"model": self.model, "keep_alive": 0}, timeout=30)
+        _post_json(f"{self.url.rstrip('/')}/api/generate", {"model": self.model, "keep_alive": 0}, timeout=30,
+                   direct=True)
 
 
 @dataclass

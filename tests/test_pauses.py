@@ -187,6 +187,22 @@ def test_a_yes_lifts_the_panic_and_the_operators_pause_with_it(gw):  # noqa: F81
     assert g.resume() and not g.status()["paused"] and not _held(g, token)
 
 
+def test_the_log_says_who_lifted_a_panic(gw):  # noqa: F811
+    g, _, _, _ = gw
+    g.pause("operator pause")
+    assert g.resume() and "answered_by" not in g.log.tail(1)[0]  # nobody was asked
+    g.panic()
+
+    def program_clicks(req):
+        req["answered_by"] = "desktop (clicked by a program)"
+        return True
+
+    g.approver = policy.CallbackApprover(program_clicks)
+    assert g.resume()
+    row = g.log.tail(1)[0]
+    assert row["event"] == "resumed" and row["answered_by"] == "desktop (clicked by a program)"
+
+
 def test_a_no_leaves_everything_as_it_was(gw):  # noqa: F811
     g, _, _, _ = gw
     g.pause("operator pause")

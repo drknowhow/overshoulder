@@ -1,16 +1,18 @@
 """Agents act only while the watchdog says that its panic key works: they stop within 5 seconds of it going away."""
 
 import json
+import socketserver
 import sys
 import threading
 import time
+import urllib.request
 
 import pytest
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows-only driver")
 
 from test_gateway import FakeScope, gw  # noqa: E402,F401  (fixture reuse)
-from test_mcp_server import daemon  # noqa: E402,F401
+from test_mcp_server import call, daemon  # noqa: E402,F401
 from test_settings_http import _http  # noqa: E402
 
 from overshoulder.gateway import errors as E  # noqa: E402
@@ -65,7 +67,22 @@ def test_a_watchdog_without_its_key_does_not_count(leases):
     leases.beat("ctrl+alt+p", held=False)
     assert not _may_act(leases)
     assert "another program holds the panic key ctrl+alt+p" in leases.paused_reason()
-    assert "--hotkey" in leases.paused_reason()  # the way out
+    assert "--hotkey" in leases.paused_reason(for_person=True)  # the way out
+
+
+def test_another_key_that_is_taken_too_is_the_one_that_is_named(leases):
+    """The person restarted the watchdog with another key."""
+    leases.beat("ctrl+alt+p")
+    leases.clock.now += 60
+    leases.beat("ctrl+alt+o", held=False)
+    key, problem = leases.panic_key()
+    assert key == "ctrl+alt+o" and "another program holds the panic key ctrl+alt+o" in problem
+
+
+def test_the_key_that_works_keeps_its_name_beside_one_that_is_taken(leases):
+    leases.beat("ctrl+alt+p")
+    leases.beat("ctrl+alt+o", held=False)
+    assert leases.panic_key() == ("ctrl+alt+p", None)
 
 
 def test_a_watchdog_whose_keyboard_thread_hangs_counts_from_when_it_last_ran(leases):
@@ -145,6 +162,31 @@ def test_a_beat_needs_the_operator_key_and_answers_with_the_status(daemon, opera
     assert operator("status")[1]["panic_key"] == "ctrl+alt+p"
 
 
+def _names_a_way_out(text) -> bool:
+    return any(x in text for x in ("overshoulder ", "`", "--", "autostart"))
+
+
+@pytest.mark.parametrize("taken", [False, True])
+def test_an_agent_is_told_that_only_the_person_can_fix_it_and_the_person_is_told_how(daemon, operator,  # noqa: F811
+                                                                                     taken):
+    d, port, token = daemon
+    d.gw.leases.need_watchdog()
+    if taken:
+        d.gw.beat("ctrl+alt+p", held=False)
+    fact = "another program holds the panic key" if taken else "the watchdog isn't running"
+    with pytest.raises(E.Paused) as refused:
+        d.gw.leases.acquire("a", FakeScope())
+    waited = call(port, token, "wait_for", {"conditions": [{"kind": "file", "path": "C:/none", "event": "exists"}],
+                                            "timeout_s": 1})
+    status = call(port, token, "status")
+    for told in (str(refused.value), waited["error"]["message"], status["paused"], status["pauses"]["watchdog"]):
+        assert fact in told and "only the person can fix this" in told and not _names_a_way_out(told)
+    shown = operator("status")[1]
+    for told in (shown["paused"], shown["pauses"]["watchdog"], d.gw.leases.panic_key()[1],
+                 operator("resume", {})[1]["status"]["paused"], d.gw.log.tail(1)[0]["still_paused"]):
+        assert fact in told and _names_a_way_out(told) and "tell them" not in told
+
+
 def test_the_settings_page_names_the_key_that_works_and_says_when_none_does(daemon):  # noqa: F811
     d, port, _ = daemon
     d.gw.leases.need_watchdog()
@@ -170,12 +212,106 @@ def test_the_resume_command_says_what_still_holds_agents(monkeypatch, capsys, pa
     assert f"still paused: {status['paused']}" in err and ("need your Yes" in err) is need_a_yes
 
 
+def test_the_resume_command_understands_a_gateway_from_before_the_update(monkeypatch, capsys):
+    from overshoulder import cli
+    status = {"paused": "panic key; an operator must resume", "active": None, "queue": []}
+    monkeypatch.setattr(cli, "_operator", lambda *a, **kw: {"ok": False, "status": status})
+    assert cli.main(["resume"]) == 1
+    assert "still paused: panic key" in capsys.readouterr().err
+
+
 # -- the watchdog's side -----------------------------------------------------------------------------------------
 
+GOOD = b'HTTP/1.0 200 OK\r\n\r\n{"ok": true, "status": {"paused": null}}'
+ODD = {"cut short": b'HTTP/1.0 200 OK\r\nContent-Length: 90\r\n\r\n{"ok": tr', "not HTTP": b"SSH-2.0-other\r\n",
+       "a list": b"HTTP/1.0 200 OK\r\n\r\n[1, 2]", "a number": b"HTTP/1.0 200 OK\r\n\r\n7", "nothing": b""}
+
+
 @pytest.fixture
-def key():
+def answering():
+    """answering(*replies): a program on the gateway's port that sends these bytes, one after the other and then
+    the last one again. Returns its port and the requests it got."""
+    servers = []
+
+    def start(*replies):
+        left, got = list(replies), []
+
+        class Reply(socketserver.StreamRequestHandler):
+            def handle(self):
+                head = b""
+                while not head.endswith(b"\r\n\r\n"):
+                    head += self.rfile.read(1)
+                length = [x for x in head.lower().split(b"\r\n") if x.startswith(b"content-length:")]
+                self.rfile.read(int(length[0].split(b":")[1]) if length else 0)
+                got.append(head.split(b" ")[1].decode())
+                self.wfile.write(left.pop(0) if len(left) > 1 else left[0])
+
+        servers.append(socketserver.ThreadingTCPServer(("127.0.0.1", 0), Reply))
+        threading.Thread(target=servers[-1].serve_forever, daemon=True).start()
+        return servers[-1].server_address[1], got
+
+    yield start
+    for s in servers:
+        s.shutdown()
+        s.server_close()
+
+
+@pytest.mark.parametrize("odd", ODD)
+def test_a_panic_is_sent_again_after_an_odd_reply(answering, odd):
+    from overshoulder.watchdog import Operator, Panic
+    port, got = answering(ODD[odd], GOOD)
+    p = Panic(Operator(port, "key").panic, "ctrl+alt+p", retry_s=0.01)
+    p.press()
+    assert _until(lambda: len(got) == 2)
+    time.sleep(0.05)
+    p.press()  # the next press is sent too
+    assert _until(lambda: len(got) == 3)
+
+
+def test_a_panic_is_sent_again_after_any_error():
+    from overshoulder.watchdog import Panic
+    sent = []
+
+    def send(reason):
+        sent.append(reason)
+        if len(sent) == 1:
+            raise RuntimeError("odd")
+        return {"ok": True}
+
+    Panic(send, "ctrl+alt+p", retry_s=0.01).press()
+    assert _until(lambda: len(sent) == 2)
+
+
+@pytest.mark.parametrize("odd", ODD)
+def test_an_odd_reply_to_a_sign_of_life_counts_as_none(answering, odd):
+    from overshoulder.watchdog import Operator
+    port, got = answering(ODD[odd], ODD[odd], GOOD)
+    op = Operator(port, "key")
+    state = {"hotkey": "ctrl+alt+p", "held": True, "age_s": 0.0}
+    assert op.beat(state) is None and got == ["/operator/beat", "/operator/status"]
+    assert op.beat(state) == {"paused": None}
+
+
+def test_the_way_to_the_gateway_goes_through_no_proxy(answering, monkeypatch):
+    from overshoulder import cli
+    from overshoulder.watchdog import Operator
+    port, got = answering(GOOD)
+    for name in ("HTTP_PROXY", "http_proxy"):
+        monkeypatch.setenv(name, "http://127.0.0.1:9")  # nothing answers there
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(urllib.request, "_opener", None)  # urlopen keeps the one it made for earlier tests
+    assert Operator(port, "key").panic("panic key") and cli._operator("status", port, method="GET")
+    assert got == ["/operator/panic", "/operator/status"]
+
+
+@pytest.fixture
+def key(monkeypatch):
+    """key(): a real panic key without the input hooks, so that no test holds up the person's own mouse and
+    keyboard: Windows waits for a hook's thread at every key and mouse move."""
     from overshoulder import watchdog as wd
-    made = []
+    made, hooks = [], []
+    monkeypatch.setattr(wd.user32, "SetWindowsHookExW", lambda *a: hooks.append(a[0]) or 0)
 
     def make(hotkey="ctrl+alt+shift+f11"):
         k = wd.PanicKey(hotkey, on_panic=lambda: None, on_physical=lambda: None)
@@ -186,6 +322,7 @@ def key():
     yield make
     for k in made:
         k.stop()
+    assert len(hooks) == 2 * len(made)  # it asked the stand-in for its keyboard and mouse hooks
 
 
 def _until(done, timeout=5.0):

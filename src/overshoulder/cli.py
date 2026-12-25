@@ -14,11 +14,12 @@ from overshoulder.gateway.clients import ClientRegistry, default_home
 def _operator(verb: str, port: int, body: dict | None = None, method: str = "POST",
               timeout: float = 10) -> dict:
     from overshoulder.server import ensure_operator_key
+    from overshoulder.watchdog import no_proxy
     data = json.dumps(body or {}).encode() if method == "POST" else None
     req = urllib.request.Request(f"http://127.0.0.1:{port}/operator/{verb}", data=data, method=method,
                                  headers={"x-overshoulder-operator": ensure_operator_key(),
                                           "content-type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with no_proxy.open(req, timeout=timeout) as r:
         return json.loads(r.read())
 
 
@@ -527,7 +528,12 @@ def main(argv: list[str] | None = None) -> int:
         serve(a.port, listen_wsl=a.listen_wsl)
         return 0
     if a.cmd == "watchdog":
-        from overshoulder.watchdog import run
+        from overshoulder.watchdog import parse_hotkey, run
+        try:
+            parse_hotkey(a.hotkey)
+        except ValueError as e:
+            print(e, file=sys.stderr)
+            return 2
         run(a.port, a.hotkey, a.idle_resume)
         return 0
     if a.cmd == "client":
@@ -588,7 +594,12 @@ def main(argv: list[str] | None = None) -> int:
         from overshoulder import autostart
         fn = {"install": lambda: autostart.install(hotkey=a.hotkey), "uninstall": autostart.uninstall,
               "status": autostart.status}
-        print(json.dumps(fn[a.action](), indent=2))
+        try:
+            out = fn[a.action]()
+        except ValueError as e:  # the panic key, which may also be the one chosen at an earlier install
+            print(f"{e}. Choose a panic key with --hotkey", file=sys.stderr)
+            return 2
+        print(json.dumps(out, indent=2))
         return 0
     if a.cmd == "agent-box":
         return _agent_box(a)
@@ -631,7 +642,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(out, indent=2))
         if not out.get("ok"):
             print(f"still paused: {out['status']['paused']}", file=sys.stderr)
-            if {"panic", "config"} & out["status"]["pauses"].keys():
+            # A gateway from before an update sends no "pauses".
+            if {"panic", "config"} & (out["status"].get("pauses") or {}).keys():
                 print("a panic, and settings changed outside Overshoulder, need your Yes in the box on this PC's "
                       "screen", file=sys.stderr)
             return 1

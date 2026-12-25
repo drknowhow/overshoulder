@@ -283,6 +283,32 @@ def test_action_runs_once_and_is_logged(gw):
     assert last["event"] == "action" and last["ok"] and last["action"] == "click"
 
 
+def test_an_action_on_a_name_with_half_an_emoji_is_reported_as_done(gw):
+    """Apps cut names in the middle of one, and after an error the agent would send the click again."""
+    g, token, lease_id, _ = gw
+    t = Target("element", rect=Rect(0, 0, 9, 9), name="Party \ud83c", control_type="ListItem")
+    assert g.run(token, lease_id, "click", lambda t, p: "clicked", target=t)["ok"]
+    assert rows(g)[-1]["target"]["name"] == "Party \ud83c" == g.log.tail(1)[0]["target"]["name"]
+
+
+def test_a_panic_and_a_pause_stand_though_nothing_can_be_written(gw, tmp_path, monkeypatch):
+    g, token, lease_id, _ = gw
+
+    def full(*a, **k):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(g.log, "write", full)
+    monkeypatch.setattr(g, "_panic_file", tmp_path)  # a folder, which can't be written either
+    g.pause("changed settings", "config")
+    assert g.status()["paused"] and g.unpause("config") and not g.status()["paused"]
+    g.panic("panic key")
+    assert "panic key" in g.status()["paused"]
+    g.approver = policy.CallbackApprover(lambda req: False)
+    assert not g.resume()
+    g.approver = policy.CallbackApprover(lambda req: True)
+    assert g.resume() and not g.status()["paused"]
+
+
 def test_point_outside_scope_is_refused_and_not_performed(gw):
     g, token, lease_id, _ = gw
     calls = []
@@ -1499,6 +1525,20 @@ def test_the_desk_box_quotes_the_apps_name_and_names_the_window(monkeypatch):
     text = approvals._summary({"client": "agent-a", "reason": "invoke on 'Close'", "hwnd": 0x10,
                                "target": {"name": "Close", "kind": "element", "control_type": "Button"}})
     assert "'Close' (the app's name for it) Button" in text and "Window: Checkout - Shop" in text
+
+
+def test_the_box_names_the_program_and_the_window_before_an_apps_own_words(monkeypatch):
+    from overshoulder import approvals
+    monkeypatch.setattr(approvals.w, "title", lambda h: "t" * 500)
+    text = approvals._summary({"kind": "action", "client": "agent-a", "reason": "r" * 900, "hwnd": 0x10,
+                               "process": "shop.exe", "target": {"name": "n" * 900, "control_type": "Button"},
+                               "scope": {"title": "s" * 900}})
+    lines = [x for x in text.split("\n") if x]
+    assert [x.split(":")[0].strip() for x in lines[2:6]] == ["Program", "Window", "Target", "Scope"]
+    assert lines[1] == f"    {'r' * 400}... (900 characters)"
+    assert lines[3] == f"Window: {'t' * 120}... (500 characters)"
+    assert lines[4].startswith(f"Target: '{'n' * 120}... (900 characters)'")
+    assert lines[5].count("s") < 200 + 5
 
 
 # -- wider consequential checks -----------------------------------------------------------------

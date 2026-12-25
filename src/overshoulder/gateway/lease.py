@@ -32,10 +32,14 @@ PANIC_SUFFIX = "; an operator must resume"  # how a panic's reason ends
 # "operator" with `overshoulder resume`, "human" (HUMAN_PAUSE) when they stop using the PC.
 PAUSE_KINDS = ("panic", "config", "watchdog", "operator", "human")
 BEAT_S = 4.0  # agents stop when the watchdog has not said for this long that its panic key works
-NO_WATCHDOG = ("the watchdog isn't running, doesn't answer or is an older version, so there is no panic key. "
-               "`overshoulder watchdog` starts it; `overshoulder autostart install` restarts both programs")
-KEY_TAKEN = ("another program holds the panic key {}. The watchdog takes it once it is free, or another one given with "
-             "--hotkey (`overshoulder watchdog`, `overshoulder autostart install`)")
+NO_WATCHDOG = "the watchdog isn't running, doesn't answer or is an older version, so there is no panic key"
+KEY_TAKEN = "another program holds the panic key {}"
+# What follows it. An agent gets no command: one with a shell could start the watchdog or change the person's
+# panic key by itself.
+FOR_AGENTS = "; only the person can fix this; tell them"
+START_WATCHDOG = ". `overshoulder watchdog` starts it; `overshoulder autostart install` restarts both programs"
+FREE_KEY = (". The watchdog takes it once it is free, or another one given with --hotkey (`overshoulder watchdog`, "
+            "`overshoulder autostart install`)")
 REVOKED_MEMORY = 1000
 
 
@@ -175,17 +179,19 @@ class LeaseManager:
             if a and a.id == lease_id and a.client == client:
                 a.expires_at = max(a.expires_at, self._clock() + 5.0)
 
-    def pauses(self) -> dict[str, str]:
-        """Every pause in force, kind -> reason, strongest first."""
+    def pauses(self, for_person: bool = False) -> dict[str, str]:
+        """Every pause in force, kind -> reason, strongest first. for_person: the reasons say what to do about a
+        panic key that doesn't work, which is not for agents."""
         with self._lock:
             now = dict(self._pauses)
-            if reason := self._no_panic_key():
+            if reason := self._no_panic_key(for_person):
                 now["watchdog"] = reason
             return {k: now[k] for k in PAUSE_KINDS if k in now}
 
-    def paused_reason(self, human_ok: bool = False) -> str | None:
-        """The strongest pause in force; human_ok leaves out the one for the person using the PC."""
-        return next((r for k, r in self.pauses().items() if not (human_ok and k == "human")), None)
+    def paused_reason(self, human_ok: bool = False, for_person: bool = False) -> str | None:
+        """The strongest pause in force; human_ok leaves out the one for the person using the PC. for_person:
+        as in pauses()."""
+        return next((r for k, r in self.pauses(for_person).items() if not (human_ok and k == "human")), None)
 
     def human_paused(self) -> bool:
         """Whether the person is using the PC, whatever else holds agents."""
@@ -225,26 +231,28 @@ class LeaseManager:
         the key last ran. One working watchdog is enough: a second one can't have the key the first one holds.
         Returns why agents were stopped until now, if this lets them go on."""
         with self._lock:
-            before, now = self._no_panic_key(), self._clock()
+            before, now = self._no_panic_key(for_person=True), self._clock()
             if held:
                 self._well_at = max(self._well_at, now - max(age_s, 0.0))
             else:
                 self._taken_at = now
-            if held or not self.hotkey:
+            if held or self._no_panic_key() is not None:  # one that is taken doesn't replace one that works
                 self.hotkey = hotkey
             return before if self._no_panic_key() is None else None
 
     def panic_key(self) -> tuple[str, str | None]:
-        """The panic key as the watchdog named it last, and why it doesn't work now, or None."""
+        """The panic key as the watchdog named it last, and why it doesn't work now, or None. For the person."""
         with self._lock:
-            return self.hotkey, self._no_panic_key()
+            return self.hotkey, self._no_panic_key(for_person=True)
 
-    def _no_panic_key(self) -> str | None:
+    def _no_panic_key(self, for_person: bool = False) -> str | None:
         """Why the person has no panic key now, or None."""
         now = self._clock()
         if not self._needs_watchdog or now - self._well_at < BEAT_S:
             return None
-        return KEY_TAKEN.format(self.hotkey) if now - self._taken_at < BEAT_S else NO_WATCHDOG
+        if now - self._taken_at < BEAT_S:
+            return KEY_TAKEN.format(self.hotkey) + (FREE_KEY if for_person else FOR_AGENTS)
+        return NO_WATCHDOG + (START_WATCHDOG if for_person else FOR_AGENTS)
 
     def panic(self, reason: str) -> Lease | None:
         """End the active lease and pause in one step, so that no other client gets the desktop in between.

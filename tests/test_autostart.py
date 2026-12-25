@@ -42,7 +42,8 @@ def test_a_first_install_uses_the_usual_key(tasks):
     assert autostart.install()["panic_key"] == "ctrl+alt+p"
 
 
-@pytest.mark.parametrize("wrong", ["p", "ctrl+alt", "ctrl+alt+nosuchkey", "ctrl+alt+'; calc; '"])
+@pytest.mark.parametrize("wrong", ["p", "ctrl+alt", "ctrl+win+p", "ctrl+a+p", "ctrl+alt+nosuchkey",
+                                   "ctrl+alt+'; calc; '"])
 def test_a_key_that_cannot_work_changes_nothing(tasks, wrong):
     with pytest.raises(ValueError):
         autostart.install(hotkey=wrong)
@@ -56,3 +57,16 @@ def test_installing_again_restarts_what_runs(tasks):
     assert len(scripts) == 2
     for s in scripts:
         assert s.index("Stop-ScheduledTask") < s.index("Register-ScheduledTask") < s.index("\nStart-ScheduledTask")
+
+
+def test_the_commands_say_what_is_wrong_with_the_key_and_start_nothing(tasks, monkeypatch, capsys):
+    from overshoulder import cli, watchdog
+    monkeypatch.setattr(watchdog, "run", lambda *a: pytest.fail("the watchdog started"))
+    for args in (["watchdog", "--hotkey", "ctrl+win+p"], ["autostart", "install", "--hotkey", "ctrl+win+p"]):
+        assert cli.main(args) == 2
+        assert "one other key" in capsys.readouterr().err
+    tasks.args[WATCHDOG] = "-m overshoulder.launch watchdog --hotkey ctrl+win+p"  # chosen when it was still taken
+    assert cli.main(["autostart", "install"]) == 2
+    err = capsys.readouterr().err
+    assert "'ctrl+win+p'" in err and "--hotkey" in err
+    assert not any("Register-ScheduledTask" in s for s in tasks.scripts)

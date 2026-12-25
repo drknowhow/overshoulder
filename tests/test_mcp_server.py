@@ -135,6 +135,34 @@ def test_operator_endpoints_need_the_operator_key(daemon):
     assert body["status"]["paused"]
 
 
+HALF = "Party \ud83c"  # apps cut names in the middle of an emoji
+
+
+@pytest.mark.parametrize("tool, args", [("act", {"action": "click", "ref": "e1"}), ("annotate", {"recording": "r"})])
+def test_the_agent_gets_its_answer_with_half_an_emoji_in_it(daemon, monkeypatch, tool, args):
+    """Without one it would take a click that is done for one that failed, and send it again."""
+    d, port, token = daemon
+    monkeypatch.setattr(d, "lease_for", lambda token: "lease")
+    monkeypatch.setattr(d.svc, tool, lambda *a, **k: {"ok": True, HALF: [{"name": HALF, "n": 1, "x": None}]})
+    assert call(port, token, tool, args) == {"ok": True, "Party \ufffd": [{"name": "Party \ufffd", "n": 1, "x": None}]}
+
+
+@pytest.mark.parametrize("verb", ["status", "panic", "beat"])
+def test_the_watchdog_gets_its_answer_with_half_an_emoji_in_the_windows_title(daemon, monkeypatch, verb):
+    from overshoulder.watchdog import Operator
+    d, port, _ = daemon
+    status = d.gw.status
+    monkeypatch.setattr(d.gw, "status", lambda: {**status(), "active": {"scope": {"title": HALF}}})
+    op = Operator(port, d.operator_key)
+    if verb == "status":
+        got = op._req("status", method="GET")
+    elif verb == "panic":
+        got = op.panic("panic key")["status"]
+    else:
+        got = op._req("beat", {"hotkey": "ctrl+alt+p", "held": True, "age_s": 0.0, "pid": 1})["status"]
+    assert got["active"]["scope"]["title"] == "Party \ufffd"
+
+
 def test_answered_status_polls_stay_out_of_the_access_log(tmp_path, monkeypatch):
     """The watchdog sends its sign of life every 250 ms; logging each one grew serve.log by ~22 MB a day."""
     import logging

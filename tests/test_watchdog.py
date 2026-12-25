@@ -52,6 +52,13 @@ def test_parse_hotkey_requires_a_modifier():
         parse_hotkey("p")
 
 
+@pytest.mark.parametrize("wrong", ["ctrl+a+p", "ctrl+win+p", "ctrl+p+win", "alt+win", "win+p", "ctrl+alt"])
+def test_a_panic_key_that_windows_would_take_as_another_is_refused(wrong):
+    """RegisterHotKey fires on exactly the keys it is given, so none may be left out in silence."""
+    with pytest.raises(ValueError, match="any of ctrl, alt and shift.* and one other key"):
+        parse_hotkey(wrong)
+
+
 def test_the_agents_pointer_shows_its_last_action_point_for_a_while():
     from overshoulder.watchdog import POINTER_SHOW_S, pointer_target
     status = {"active": {"client": "a"}, "pointer": {"x": 10, "y": 20, "at": 100.0, "client": "a"}}

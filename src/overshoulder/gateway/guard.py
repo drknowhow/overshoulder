@@ -32,9 +32,15 @@ from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 
+from overshoulder.approvals import _short
+
 CONFIG_PAUSE = "settings changed outside Overshoulder; waiting for the person to accept them on screen"
 # Seconds between a question that got no answer and the next one.
 ASK_AGAIN_S = 5.0
+# The question shows every change, for a Yes accepts them all: what the file holds is cut to NAME_CHARS each, and
+# of each file the changes past MAX_CHANGES are counted. Only the client list can have that many.
+NAME_CHARS = 80
+MAX_CHANGES = 12
 
 _INPUT_RANK = {"never": 0, "borrow": 1, "full": 2}
 _GRANT_RANK = {"deny": 0, "approve": 1, "allow": 2}
@@ -50,22 +56,40 @@ def _phone_defaults() -> dict:
     return asdict(PhoneSettings())
 
 
+def _name(value: object) -> str:
+    """A name or value from a file, quoted."""
+    return _short(repr(value), NAME_CHARS)
+
+
+def _names(values) -> str:
+    return ", ".join(_short(v, NAME_CHARS) for v in sorted(values))
+
+
+def _allowed_builtin(limits: dict) -> set[str]:
+    """What a client may use of the programs denied to every client. Anything else in its list does nothing, and must
+    not push these out of the question."""
+    from overshoulder.gateway.limits import BUILTIN_DENY, process_key
+    return {process_key(p) for p in limits.get("allow_builtin") or []} & BUILTIN_DENY
+
+
 def widened_settings(old: dict, new: dict) -> list[str]:
+    from overshoulder.settings import WAIT_KINDS
     base = _settings_defaults()
     o, n = {**base, **old}, {**base, **new}
     out = []
     if _INPUT_RANK.get(n["input_mode"], 0) > _INPUT_RANK.get(o["input_mode"], 0):
-        out.append(f"input mode {o['input_mode']} -> {n['input_mode']}")
+        out.append(f"input mode {_short(o['input_mode'], NAME_CHARS)} -> {n['input_mode']}")
     if n["waits_enabled"] and not o["waits_enabled"]:
         out.append("detection switched on")
-    added = sorted(set(n["wait_kinds"] or []) - set(o["wait_kinds"] or []))
+    added = (set(n["wait_kinds"] or []) - set(o["wait_kinds"] or [])) & set(WAIT_KINDS)
     if added:
-        out.append(f"detection kinds added: {', '.join(added)}")
+        out.append(f"detection kinds added: {_names(added)}")
     ow, nw = set(o["wait_processes"] or []), set(n["wait_processes"] or [])
     if ow and (not nw or nw - ow):
         out.append("detection may watch more programs")
     if n["vision_mode"] != "off" and n["vision_mode"] != o["vision_mode"]:
-        out.append(f"vision model {o['vision_mode']} -> {n['vision_mode']} (screenshots go to it)")
+        was, now = (_short(x["vision_mode"], NAME_CHARS) for x in (o, n))
+        out.append(f"vision model {was} -> {now} (screenshots go to it)")
     elif n["vision_mode"] != "off" and any(n[k] != o[k] for k in (
             "vision_local_url", "vision_local_model", "vision_cloud_url", "vision_cloud_model",
             "vision_cloud_key")):
@@ -101,34 +125,36 @@ def widened_phone(old: dict, new: dict) -> list[str]:
 
 
 def widened_clients(old: dict, new: dict) -> list[str]:
+    """The weightiest changes first: the question shows only so many, and whoever wrote the file chose its order."""
     o = {c.get("name"): c for c in (old.get("clients") or [])}
-    out = []
+    programs, out, powerless = [], [], []
     for c in new.get("clients") or []:
-        name = c.get("name")
-        before = o.get(name)
+        before, name = o.get(c.get("name")), _name(c.get("name"))
         if before is None:
-            grants = f"window={c.get('window', 'approve')}, screen={c.get('screen', 'approve')}"
-            out.append(f"new client {name!r} ({grants})")
-            continue
+            scopes = {k: c.get(k, "approve") for k in ("window", "screen")}
+            said = ", ".join(f"{k}={_short(v, NAME_CHARS)}" for k, v in scopes.items())
+            some = any(_GRANT_RANK.get(v, 0) for v in scopes.values())
+            (out if some else powerless).append(f"new client {name} ({said})")
+            before, name = {**c, "limits": {}}, f"new client {name}"  # left to say: what no other new client may do
         if c.get("token_sha256") != before.get("token_sha256"):
-            out.append(f"new token for {name!r}")
+            out.append(f"new token for {name}")
         for grant in ("window", "screen"):
             if _GRANT_RANK.get(c.get(grant, "approve"), 0) > _GRANT_RANK.get(before.get(grant, "approve"), 0):
-                out.append(f"{name!r} {grant} scopes {before.get(grant)} -> {c.get(grant)}")
+                out.append(f"{name} {grant} scopes {_short(before.get(grant), NAME_CHARS)} -> {c.get(grant)}")
         lo, ln = before.get("limits") or {}, c.get("limits") or {}
         for flag in ("read_only", "no_typing"):
             if lo.get(flag) and not ln.get(flag):
-                out.append(f"{name!r} is no longer {flag.replace('_', '-')}")
-        lifted = sorted(set(lo.get("deny_processes") or []) - set(ln.get("deny_processes") or []))
+                out.append(f"{name} is no longer {flag.replace('_', '-')}")
+        lifted = set(lo.get("deny_processes") or []) - set(ln.get("deny_processes") or [])
         if lifted:
-            out.append(f"{name!r} may now reach {', '.join(lifted)}")
+            out.append(f"{name} may now reach {_names(lifted)}")
         ro, rn = set(lo.get("wait_roots") or []), set(ln.get("wait_roots") or [])
         if ro and (not rn or rn - ro):
-            out.append(f"{name!r} file waits may watch more folders")
-        allowed = sorted(set(ln.get("allow_builtin") or []) - set(lo.get("allow_builtin") or []))
+            out.append(f"{name} file waits may watch more folders")
+        allowed = _allowed_builtin(ln) - _allowed_builtin(lo)
         if allowed:
-            out.append(f"{name!r} allowed {', '.join(allowed)} (denied to every client by default)")
-    return out
+            programs.append(f"{name} allowed {_names(allowed)} (denied to every client by default)")
+    return programs + out + powerless
 
 
 WIDENED: dict[str, Callable[[dict, dict], list[str]]] = {
@@ -171,12 +197,18 @@ def _load_saved(path: Path, names) -> dict[str, bytes | None] | None:
         return None
 
 
+def _answerer(req: dict) -> dict:
+    """Who answered, for the log, when the box wrote it into the request."""
+    return {"answered_by": req["answered_by"]} if req.get("answered_by") else {}
+
+
 class ConfigGuard:
     """files: name ("settings" | "phone" | "clients") -> path. ask(request) -> True, False, or None for
-    no answer, asks the person at the desk only. pause(reason) and resume(reason) set and lift the gateway's
-    "config" pause; log(event, **fields) is its action log. ask_again_s: the wait between an unanswered
-    question and the next. saved: where the accepted versions are kept between runs. Without it the files as
-    they are now count as accepted (tests)."""
+    no answer, asks the person at the desk only; it may write who answered into request["answered_by"].
+    pause(reason) and resume(reason) set and lift the gateway's "config" pause; log(event, **fields) writes to
+    its action log and never fails (ActionLog.note). ask_again_s: the wait between an unanswered question and
+    the next. saved: where the accepted versions are kept between runs. Without it the files as they are now
+    count as accepted (tests)."""
 
     def __init__(self, files: dict[str, Path], ask: Callable[[dict], bool | None], pause: Callable[[str], None],
                  resume: Callable[[str], bool], log: Callable[..., None] = lambda *a, **k: None,
@@ -187,6 +219,8 @@ class ConfigGuard:
         self._lock = threading.Lock()
         self.saved = saved
         self._unsaved = False  # no saved copy was found: the defaults stand in for what was accepted
+        self._save_due = False  # the accepted versions are not in the saved copy yet
+        self._save_error = ""  # why the last save failed
         if saved is None:
             self._accepted = {name: _read(p) for name, p in self.files.items()}
         else:
@@ -196,6 +230,18 @@ class ConfigGuard:
         self._asking: threading.Thread | None = None
 
     def _save(self) -> None:
+        """Save the accepted versions. A copy that can't be written now is written at a later check."""
+        self._save_due = True
+        try:
+            self._write_saved()
+        except OSError as e:
+            if str(e) != self._save_error:  # once, not at every check
+                self._log("config_save_error", error=str(e))
+            self._save_error = str(e)
+            return
+        self._save_due, self._save_error = False, ""
+
+    def _write_saved(self) -> None:
         if self.saved is None:
             return
         files = {n: None if raw is None else base64.b64encode(raw).decode("ascii")
@@ -220,7 +266,6 @@ class ConfigGuard:
             if self.asking():
                 return ["a question about changed settings is still open"]
             changed = {}
-            narrowed = False
             for name, path in self.files.items():
                 now = _read(path)
                 if now == self._accepted[name]:
@@ -229,47 +274,78 @@ class ConfigGuard:
                 if why:
                     changed[name] = (now, why)
                 else:
-                    self._accepted[name] = now
+                    self._accepted[name], self._save_due = now, True
                     self._log("config_accepted", file=name, widened=False)
-                    narrowed = True
             if not changed:
-                if narrowed or self._unsaved or (self.saved is not None and not self.saved.exists()):
+                if self._save_due or self._unsaved or (self.saved is not None and not self.saved.exists()):
                     self._unsaved = False
                     self._save()
                 return []
-            reasons = [r for _, why in changed.values() for r in why]
-            if self._unsaved:
-                reasons.insert(0, "no saved copy of the settings you last accepted was found (first start of"
-                                  " this version, or it was removed), so they are compared with the defaults")
+            first = ["no saved copy of the settings you last accepted was found (first start of this version, or it"
+                     " was removed), so they are compared with the defaults"] if self._unsaved else []
             self._pause(CONFIG_PAUSE)
-            self._asking = threading.Thread(target=self._decide, args=(changed, reasons), daemon=True,
+            self._asking = threading.Thread(target=self._decide, args=(changed, first), daemon=True,
                                             name="overshoulder-config-question")
             self._asking.start()
-            return reasons
+            return first + [r for _, why in changed.values() for r in why]
 
-    def _decide(self, changed: dict, reasons: list[str]) -> None:
-        req = {"kind": "config", "client": "A program on this PC",
-               "reason": "change Overshoulder's settings outside its settings page: " + "; ".join(reasons)}
-        while True:
+    def _question(self, client: str, ask: str, changes: dict[str, list[str]], first: list[str] = ()) -> dict:
+        """The request for the box: a line for each change, and a count of those past MAX_CHANGES of a file."""
+        lines = list(first)
+        for name, why in changes.items():
+            lines += why[:MAX_CHANGES]
+            if (more := len(why) - MAX_CHANGES) > 0:
+                lines.append(f"and {more} more change{'s' if more > 1 else ''}: see {self.files[name].name}")
+        return {"kind": "config", "client": client, "reason": "\n".join([f"{ask}:", *(f"- {x}" for x in lines)])}
+
+    def _decide(self, changed: dict, first: list[str]) -> None:
+        no = None  # who said No, while a file they refused could not be put back
+        while changed:
+            if no is not None:  # agents stay paused: they must not go on with it
+                time.sleep(self.ask_again_s)
+                with self._lock:  # often it was only being scanned, and nobody has to answer again
+                    changed = self._put_back(changed, no)
+                first = ["you said No, but the file couldn't be put back; another program may have it open"]
+                if not changed:
+                    break
+            whys = {name: why for name, (_, why) in changed.items()}
+            req = self._question("A program on this PC", "change Overshoulder's settings outside its settings page",
+                                 whys, first)
             try:
-                answer = self._ask(dict(req))
+                answer = self._ask(req)
             except Exception:  # a broken box decides nothing: stay paused and ask again
                 answer = None
-            if answer is not None:
-                break
-            self._log("config_unanswered", why=reasons)
-            time.sleep(self.ask_again_s)
-        yes = bool(answer)
-        with self._lock:
-            for name, (seen, why) in changed.items():
-                if yes:
-                    self._accepted[name] = seen
+            if answer is None:
+                self._log("config_unanswered", why=[*first, *(r for why in whys.values() for r in why)])
+                if no is None:
+                    time.sleep(self.ask_again_s)
+                continue
+            with self._lock:
+                if answer:
+                    for name, (seen, why) in changed.items():
+                        self._accepted[name] = seen
+                        self._log("config_accepted", file=name, widened=True, why=why, **_answerer(req))
+                    changed = {}
                 else:
-                    _write(self.files[name], self._accepted[name])
-                self._log("config_accepted" if yes else "config_restored", file=name, widened=True, why=why)
-            self._unsaved = False
-            self._save()
+                    no = _answerer(req)
+                    changed = self._put_back(changed, no)
+                self._unsaved = False
+                self._save()
         self._resume(CONFIG_PAUSE)
+
+    def _put_back(self, changed: dict, who: dict) -> dict:
+        """Write the accepted versions over these files. Returns those for which that failed."""
+        stuck = {}
+        for name, (seen, why) in changed.items():
+            try:
+                if _read(self.files[name]) != self._accepted[name]:
+                    _write(self.files[name], self._accepted[name])
+            except OSError as e:
+                stuck[name] = (seen, why)
+                self._log("config_restore_error", file=name, error=str(e))
+            else:
+                self._log("config_restored", file=name, widened=True, why=why, **who)
+        return stuck
 
     def wait(self, timeout: float | None = None) -> None:
         t = self._asking
@@ -281,19 +357,19 @@ class ConfigGuard:
         it and accepts the result. Returns None when written, or what widened when the person said no."""
         with self._lock:
             why = WIDENED[name](_parse(self._accepted[name]), new)
+        req = {}
         if why:
-            req = {"kind": "config", "client": "The settings page",
-                   "reason": "change Overshoulder's settings: " + "; ".join(why)}
+            req = self._question("The settings page", "change Overshoulder's settings", {name: why})
             try:
                 yes = bool(self._ask(req))
             except Exception:
                 yes = False
             if not yes:
-                self._log("config_refused", file=name, why=why)
+                self._log("config_refused", file=name, why=why, **_answerer(req))
                 return why
         with self._lock:
             write()
             self._accepted[name] = _read(self.files[name])
             self._save()
-            self._log("config_accepted", file=name, widened=bool(why), why=why)
+            self._log("config_accepted", file=name, widened=bool(why), why=why, **_answerer(req))
         return None

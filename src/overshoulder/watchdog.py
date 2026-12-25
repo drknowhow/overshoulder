@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
+import http.client
 import json
 import os
 import threading
@@ -70,8 +71,14 @@ class Panic:
         while True:
             self._pressed.wait()
             self._pressed.clear()  # a press from here on is sent on its own
-            while not (self._send(self._reason) or {}).get("ok"):
+            while not self._taken():
                 time.sleep(self._retry_s)
+
+    def _taken(self) -> bool:
+        try:
+            return bool((self._send(self._reason) or {}).get("ok"))
+        except Exception:  # whatever came back: without this thread the key would do nothing from then on
+            return False
 
 
 POINTER_SHOW_S = 8.0  # the agent's pointer fades out this long after its last action
@@ -87,6 +94,10 @@ def pointer_target(status: dict | None, now: float) -> tuple[int, int] | None:
 
 # -- daemon client -------------------------------------------------------------------------------
 
+# Calls to the gateway on this PC go straight to it: a proxy may not reach it, and would be handed the operator key.
+no_proxy = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 class Operator:
     def __init__(self, port: int, key: str):
         self.base = f"http://127.0.0.1:{port}/operator"
@@ -98,10 +109,11 @@ class Operator:
                                      headers={"x-overshoulder-operator": self.key,
                                               "content-type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=3) as r:
-                return json.loads(r.read())
-        except (urllib.error.URLError, OSError, ValueError):
+            with no_proxy.open(req, timeout=3) as r:
+                out = json.loads(r.read())
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException):
             return None  # daemon down or restarting; the next poll retries
+        return out if isinstance(out, dict) else None  # another program answers on the gateway's port
 
     def beat(self, state: dict) -> dict | None:
         """Send the sign of life; returns the gateway's status. One older than this watchdog knows only status."""
@@ -140,7 +152,10 @@ kernel32 = ctypes.windll.kernel32
 
 
 def parse_hotkey(spec: str) -> tuple[int, int]:
+    """The modifiers and the key for RegisterHotKey, or ValueError for a combination it can't take whole."""
     from overshoulder.driver.input import vk_for
+    cannot = ValueError(f"panic hotkey {spec!r} can't be used: it needs a modifier (any of ctrl, alt and shift) "
+                        "and one other key, and not the Windows key")
     mods, vk = 0, None
     for part in spec.lower().split("+"):
         part = part.strip()
@@ -150,10 +165,12 @@ def parse_hotkey(spec: str) -> tuple[int, int]:
             mods |= MOD_ALT
         elif part == "shift":
             mods |= MOD_SHIFT
+        elif part == "win" or vk is not None:
+            raise cannot
         else:
             vk = vk_for(part)
     if vk is None or not mods:
-        raise ValueError(f"panic hotkey needs a modifier and a key, got {spec!r}")
+        raise cannot
     return mods | MOD_NOREPEAT, vk
 
 

@@ -103,6 +103,16 @@ def ensure_operator_key() -> str:
     return p.read_text(encoding="utf-8").strip()
 
 
+def _sendable(x):
+    """The same answer with half characters replaced. Apps cut names in the middle of an emoji, and no answer could
+    be sent with one in it, not even that a click is done."""
+    if isinstance(x, str):
+        return x.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+    if isinstance(x, dict):
+        return {_sendable(k): _sendable(v) for k, v in x.items()}
+    return [_sendable(v) for v in x] if isinstance(x, (list, tuple)) else x
+
+
 class Daemon:
     def __init__(self, service: Service | None = None, port: int = DEFAULT_PORT):
         self.svc = service or Service(Gateway(approver=SettingsApprover()))
@@ -136,7 +146,7 @@ class Daemon:
 
         g = ConfigGuard({"settings": st.settings_path(), "phone": phone.phone_path(), "clients": gw.registry.path},
                         ask or ask_box, lambda r: gw.pause(r, "config"), lambda r: gw.unpause("config"),
-                        gw.log.write,
+                        gw.log.note,
                         saved=gw.registry.path.parent / "accepted-config.json")
         gw.config_guard = g
         g.check()  # changes made while the gateway was stopped pause agents before any of them can act
@@ -154,6 +164,13 @@ class Daemon:
 
     def stop(self) -> None:
         self._stop.set()
+
+    def person_status(self) -> dict:
+        """The gateway's status for the person, whose pauses also say what to do about them. Agents get
+        gw.status()."""
+        leases = self.gw.leases
+        return _sendable({**self.gw.status(), "paused": leases.paused_reason(for_person=True),
+                          "pauses": leases.pauses(for_person=True)})
 
     # -- auth and lease plumbing ---------------------------------------------------------------
 
@@ -205,12 +222,12 @@ class Daemon:
         async def authed(ctx: Context, fn):
             """Run fn(token) with the caller's token; auth failures come back as {"ok": false}."""
             headers = ctx.headers
-            return await asyncio.to_thread(d.call, lambda: fn(d.token_from_headers(headers)))
+            return _sendable(await asyncio.to_thread(d.call, lambda: fn(d.token_from_headers(headers))))
 
         async def offline(ctx: Context, fn):
             """authed without the desktop lock, for work that never touches the desktop."""
             headers = ctx.headers
-            return await asyncio.to_thread(d.guard, lambda: fn(d.token_from_headers(headers)))
+            return _sendable(await asyncio.to_thread(d.guard, lambda: fn(d.token_from_headers(headers))))
 
         def failed(out) -> bool:
             return isinstance(out, dict) and out.get("ok") is False
@@ -472,7 +489,8 @@ class Daemon:
             if not operator_ok(request):
                 return JSONResponse({"error": "forbidden"}, status_code=403)
             # For the person only: the agent's own status tool doesn't carry these.
-            return JSONResponse({**d.gw.status(), "panic_key": d.gw.leases.hotkey, "agent_box": d.box_watch.status()})
+            return JSONResponse({**d.person_status(), "panic_key": d.gw.leases.hotkey,
+                                 "agent_box": d.box_watch.status()})
 
         @mcp.custom_route("/operator/{verb}", methods=["POST"])
         async def op_verb(request: Request):
@@ -499,7 +517,7 @@ class Daemon:
                 only_if = body.get("only_if")
                 # A panic asks the person first, which blocks until they answer.
                 lifted = await asyncio.to_thread(d.gw.resume, only_if if isinstance(only_if, str) else None)
-                return JSONResponse({"ok": lifted, "status": d.gw.status()})
+                return JSONResponse({"ok": lifted, "status": d.person_status()})
             elif verb == "protect":
                 try:
                     d.gw.protect_pid(int(body["pid"]))
@@ -517,7 +535,7 @@ class Daemon:
                 return JSONResponse({"url": f"http://127.0.0.1:{d.port_ref['port']}/settings?t={token}{tail}"})
             else:
                 return JSONResponse({"error": f"unknown verb {verb}"}, status_code=404)
-            return JSONResponse({"ok": True, "status": d.gw.status()})
+            return JSONResponse({"ok": True, "status": d.person_status()})
 
         settings_routes(mcp, d.port_ref, d.settings_sessions, d.gw.registry, str(default_home() / "logs"),
                         profiles=d.gw.profiles, cat=d.svc.catalog, config_guard=lambda: d.gw.config_guard,

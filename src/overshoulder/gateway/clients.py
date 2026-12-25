@@ -205,6 +205,6 @@ class ClientRegistry:
     @staticmethod
     def grant_for(client: Client, scope_kind: str) -> str:
         grant = getattr(client, scope_kind, "deny")
-        if grant == "deny":
+        if grant not in ("allow", "approve"):  # an unknown word grants nothing: guard.py counts on that
             raise NotGranted(f"client {client.name!r} may not take {scope_kind} scopes")
         return grant

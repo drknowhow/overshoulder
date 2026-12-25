@@ -509,7 +509,7 @@ class Gateway:
         self._panic_lock = threading.Lock()
         if (reason := self._kept_panic()) is not None:
             self.leases.panic(reason)
-            self.log.write("paused", reason=reason, kept=True)
+            self.log.note("paused", reason=reason, kept=True)
 
     # -- lease lifecycle -----------------------------------------------------------------------
 
@@ -640,8 +640,8 @@ class Gateway:
         with self._panic_lock:
             lease = self.leases.panic(reason)
             self._keep_panic(reason)
-        self.log.write("lease_revoked", reason=reason, lease=getattr(lease, "id", None),
-                       client=getattr(lease, "client", None))
+        self.log.note("lease_revoked", reason=reason, lease=getattr(lease, "id", None),
+                      client=getattr(lease, "client", None))
 
     def _kept_panic(self) -> str | None:
         """The panic that stood when the gateway last stopped."""
@@ -660,25 +660,25 @@ class Gateway:
             else:
                 self._panic_file.write_text(json.dumps({"reason": reason, "at": time.time()}), encoding="utf-8")
         except OSError as e:  # it holds all the same, until the gateway stops
-            self.log.write("panic_file_error", error=str(e))
+            self.log.note("panic_file_error", error=str(e))
 
     def beat(self, hotkey: str, held: bool = True, age_s: float = 0.0, pid: int = 0) -> None:
         """A watchdog's sign of life (LeaseManager.beat), with its pid, whose windows agents never drive."""
         if pid:
             self.protect_pid(pid)
         if (was := self.leases.beat(hotkey, held, age_s)) is not None:
-            self.log.write("resumed", kind="watchdog", was=was)
+            self.log.note("resumed", kind="watchdog", was=was)
 
     def pause(self, reason: str, kind: str | None = None) -> None:
         self.leases.pause(reason, kind)
-        self.log.write("paused", reason=reason)
+        self.log.note("paused", reason=reason)
 
     def unpause(self, kind: str) -> bool:
         """Lift one kind of pause (lease.PAUSE_KINDS). For the part of the gateway that set it, never for a
         request that comes in from outside."""
         lifted = self.leases.unpause(kind)
         if lifted:
-            self.log.write("resumed", kind=kind)
+            self.log.note("resumed", kind=kind)
         return lifted
 
     def resume(self, only_if: str | None = None) -> bool:
@@ -690,9 +690,9 @@ class Gateway:
         if only_if is not None:
             lifted = self.leases.resume(only_if)
             if lifted:
-                self.log.write("resumed", only_if=only_if)
+                self.log.note("resumed", only_if=only_if)
             return lifted
-        panic = self.leases.panicked()
+        panic, answered = self.leases.panicked(), {}
         if panic is not None:
             number, paused = panic
             req = {"kind": "resume", "client": "A resume command",
@@ -707,11 +707,12 @@ class Gateway:
                 if lifted:
                     self._keep_panic(None)
             if not lifted:
-                self.log.write("resume_refused", reason=paused, answered_by=req.get("answered_by"))
+                self.log.note("resume_refused", reason=paused, answered_by=req.get("answered_by"))
                 return False
+            answered = {"answered_by": req.get("answered_by")}
         self.leases.resume()
-        held = self.leases.paused_reason(human_ok=True)
-        self.log.write("resumed", still_paused=held)
+        held = self.leases.paused_reason(human_ok=True, for_person=True)
+        self.log.note("resumed", still_paused=held, **answered)
         return held is None
 
     # -- actions -------------------------------------------------------------------------------
