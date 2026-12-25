@@ -3,7 +3,8 @@
 //     "Waits", "Tool waits" (in a tool bar), "Item waits..." (in "Menu") and "Check waits" run a message loop of
 //     their own until "Done" is pressed, as a dialog does until it is answered; "Fails" does its work, then
 //     raises an error; "Delete everything" is the second item of "Menu"
-// It prints its window handles as one JSON line, then "pressed ..." for each press, until stdin closes.
+// It prints its window handles as one JSON line, then "pressed ..." for each press, until stdin closes. With the
+// argument "painted" its window has nothing but the painted buttons "Save", "Open" and "Delete".
 using System;
 using System.Drawing;
 using System.Runtime.InteropServices;
@@ -25,17 +26,51 @@ class Popup : ToolStripDropDownMenu {
     }
 }
 
-class NetApp : Form {
-    bool done;
-
-    NetApp() {
+class Quiet : Form {
+    protected Quiet() {
         Rectangle all = SystemInformation.VirtualScreen;
         Text = "Overshoulder test app (.NET)";
         FormBorderStyle = FormBorderStyle.FixedToolWindow;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
-        Bounds = new Rectangle(all.Right + 60, all.Top + 60, 380, 160);
+        Bounds = new Rectangle(all.Right + 60, all.Top + 60, 420, 160);
+    }
 
+    protected override bool ShowWithoutActivation { get { return true; } }
+
+    protected override CreateParams CreateParams {
+        get { CreateParams p = base.CreateParams; p.ExStyle |= 0x08000000; return p; }  // WS_EX_NOACTIVATE
+    }
+
+    protected static void Say(string line) { Console.WriteLine(line); Console.Out.Flush(); }
+}
+
+class Painted : Quiet {
+    readonly Font font = new Font("Segoe UI", 12);
+
+    public Painted() {
+        BackColor = Color.White;
+        Shown += delegate { Say("{\"main\": " + Handle.ToInt64() + "}"); };
+    }
+
+    protected override void OnPaint(PaintEventArgs e) {
+        base.OnPaint(e);
+        int left = 10;
+        foreach (string name in new string[] { "Save", "Open", "Delete" }) {
+            Rectangle box = new Rectangle(left, 30, 110, 40);
+            e.Graphics.FillRectangle(Brushes.LightGray, box);
+            e.Graphics.DrawRectangle(Pens.Black, box);
+            TextRenderer.DrawText(e.Graphics, name, font, box, Color.Black,
+                                  TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            left += 130;
+        }
+    }
+}
+
+class NetApp : Quiet {
+    bool done;
+
+    NetApp() {
         Place(new Button(), "Waits", 10, Wait);
         Control answer = Place(new Button(), "Done", 100, delegate { done = true; });
         Place(new Button(), "Fails", 190, delegate { throw new InvalidOperationException("after its work"); });
@@ -71,21 +106,13 @@ class NetApp : Form {
     [DllImport("user32.dll")]
     static extern bool WaitMessage();
 
-    protected override bool ShowWithoutActivation { get { return true; } }
-
-    protected override CreateParams CreateParams {
-        get { CreateParams p = base.CreateParams; p.ExStyle |= 0x08000000; return p; }  // WS_EX_NOACTIVATE
-    }
-
-    static void Say(string line) { Console.WriteLine(line); Console.Out.Flush(); }
-
     [STAThread]
-    static void Main() {
+    static void Main(string[] args) {
         Thread end = new Thread(delegate() { Console.In.ReadToEnd(); Environment.Exit(0); });
         end.IsBackground = true;
         end.Start();
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
         Application.ThreadException += delegate { };
-        Application.Run(new NetApp());
+        Application.Run(args.Length > 0 ? (Form)new Painted() : new NetApp());
     }
 }

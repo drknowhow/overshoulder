@@ -17,6 +17,12 @@ win32app.py asks [CLASS]
     main window          "Bold", and the question "Delete 3 files?" with "Yes", which has the focus, and "No": in a
                          standard dialog, or in a window of its own CLASS as most toolkits make them
 
+win32app.py press [PASSWORD]
+    main window          "Delete these files" in its middle and a link "Remove them for good", and a "Confirm"
+                         dialog with the label "Details:", a read-only field "Delete 3 files?", a list that has the
+                         focus, "OK", which is not marked as the default button, "Cancel", a disabled "Delete", a
+                         text with a link, a read-only field that is hidden, and one that holds a PASSWORD
+
 win32app.py fields
     main window          a message field that sends ("sent ...") and empties itself on Enter, and a number field
 
@@ -30,7 +36,7 @@ win32app.py jumper
 
 It prints its window handles as one JSON line, then a line for each thing that happens to it ("pressed Slow",
 "text abc", and in the jumper "key 0x41" for each key that reaches it), until stdin closes. A line "busy SECONDS"
-on stdin keeps its thread busy, and "front" brings it in front.
+on stdin keeps its thread busy, "front" brings it in front, and "focus link" gives the link the focus.
 """
 
 import ctypes
@@ -137,6 +143,7 @@ def come_front(hwnd: int) -> None:
 
 
 fields: dict[int, int] = {}  # window -> the text field its keys are for
+links: list[int] = []
 
 
 def main_proc(hwnd, msg, wp, lp):
@@ -147,6 +154,11 @@ def main_proc(hwnd, msg, wp, lp):
         user32.KillTimer(hwnd, 1)
         come_front(hwnd)
         return 0
+    if msg == WM_APP + 2:
+        user32.SetFocus(links[0])
+        return 0
+    if msg == 0x4E and ctypes.c_int.from_address(lp + 16).value in (-2, -4):  # WM_NOTIFY: NM_CLICK, NM_RETURN
+        say("pressed the link")
     if msg == WM_SETFOCUS and hwnd in fields:
         user32.SetFocus(fields[hwnd])
         return 0
@@ -218,6 +230,28 @@ def asks(cls: str = "#32770") -> dict:
     user32.EnableWindow(main, False)
     question_open.append(question)
     return {"main": main, "question": question, "yes": yes}
+
+
+def press(password: str = "") -> dict:
+    main = top("Overshoulder press test", left, 60, 520, 420)
+    child(main, "Button", "Delete these files", 130, 150, 260, 60, 101)
+    ctypes.WinDLL("comctl32").InitCommonControlsEx(ctypes.byref((wt.DWORD * 2)(8, 0x8000)))  # ICC_LINK_CLASS
+    links.append(child(main, "SysLink", "<a>Remove them for good</a>", 10, 10, 200, 20))
+    question = top("Confirm", left + 60, 340, 300, 160, main)
+    child(question, "Static", "Details:", 10, 10, 60, 20)
+    child(question, "Edit", "Delete 3 files?", 80, 10, 180, 20, 301, 0x800)  # ES_READONLY
+    files = child(question, "ListBox", "", 10, 40, 100, 60, 305, 0x10000)
+    child(question, "Button", "OK", 120, 40, 70, 24, 1, 0x10000)
+    child(question, "Button", "&Cancel", 200, 40, 70, 24, 2, 0x10000)
+    child(question, "Button", "Delete", 120, 70, 70, 24, 306, 0x8010000)  # WS_DISABLED
+    note = child(question, "SysLink", "Nobody can <a>bring them back</a>", 10, 105, 200, 20)
+    user32.ShowWindow(child(question, "Edit", "hidden", 10, 105, 20, 20, 308, 0x800), 0)
+    if password:
+        child(question, "Edit", password, 220, 105, 40, 20, 309, 0x820)  # ES_READONLY, ES_PASSWORD
+    show(main, question)
+    user32.SetFocus(files)
+    question_open.append(question)
+    return {"main": main, "question": question, "link": links[0], "files": files, "note": note}
 
 
 def fields_only() -> dict:
@@ -351,13 +385,15 @@ def orders(main: int, thread: int) -> None:
             user32.PostMessageW(main, WM_APP, int(float(line.split()[1]) * 1000), 0)
         elif line.startswith("front"):
             user32.PostMessageW(main, WM_APP + 1, 0, 0)
+        elif line.startswith("focus link"):
+            user32.PostMessageW(main, WM_APP + 2, 0, 0)
     user32.PostThreadMessageW(thread, WM_QUIT, 0, 0)
 
 
 if __name__ == "__main__":
     register("OvershoulderWin32Test", main_proc)
-    windows = {"dialogs": dialogs, "asks": asks, "fields": fields_only, "slow": slow, "letter": letter,
-               "jumper": jumper}[sys.argv[1]](*sys.argv[2:])
+    windows = {"dialogs": dialogs, "asks": asks, "press": press, "fields": fields_only, "slow": slow,
+               "letter": letter, "jumper": jumper}[sys.argv[1]](*sys.argv[2:])
     threading.Thread(target=orders, args=(windows["main"], ctypes.windll.kernel32.GetCurrentThreadId()),
                      daemon=True).start()
     say(json.dumps(windows))

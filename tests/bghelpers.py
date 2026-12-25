@@ -247,17 +247,38 @@ class Win32App:
 class NetApp(Win32App):
     """The WinForms app in netapp.cs, compiled into `folder` with the compiler that is part of Windows."""
 
-    COMPILER = Path(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe")
+    SOURCE, USES = "netapp.cs", ()
+    FRAMEWORK = Path(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319")
+    COMPILER = FRAMEWORK / "csc.exe"
 
-    def __init__(self, folder: Path):
+    def __init__(self, folder: Path, *args):
         self.on_desk = False
-        exe = folder / "netapp.exe"
-        subprocess.run([self.COMPILER, "/nologo", f"/out:{exe}", Path(__file__).with_name("netapp.cs")],
-                       check=True, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
-        self._start([str(exe)])
+        exe = folder / Path(self.SOURCE).with_suffix(".exe")
+        if not exe.exists():
+            subprocess.run([self.COMPILER, "/nologo", f"/out:{exe}",
+                            *(f"/r:{self.FRAMEWORK / dll}" for dll in self.USES),
+                            Path(__file__).with_name(self.SOURCE)],
+                           check=True, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        self._start([str(exe), *args])
 
     def press_done(self) -> None:
         user32.PostMessageW(wt.HWND(self.hwnd["done"]), 0xF5, 0, 0)  # BM_CLICK
+
+
+class WpfApp(NetApp):
+    """The WPF app in wpfapp.cs."""
+
+    SOURCE = "wpfapp.cs"
+    USES = (r"WPF\PresentationFramework.dll", r"WPF\PresentationCore.dll", r"WPF\WindowsBase.dll", "System.Xaml.dll")
+
+    def focus(self, name: str) -> None:
+        """Have it give a control the focus itself, which leaves its window behind the person's."""
+        order, before = f"focus {name}", self.said.count(f"focus {name}")
+        self.order(order)
+        end = time.monotonic() + 5
+        while self.said.count(order) == before:
+            assert time.monotonic() < end, f"no answer to {order!r}"
+            time.sleep(0.01)
 
 
 class Hands:

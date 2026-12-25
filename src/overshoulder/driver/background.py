@@ -34,7 +34,8 @@ kernel32 = ctypes.windll.kernel32
 _sending = ctypes.WinDLL("user32", use_last_error=True)
 
 ANSWER_S = 10.0  # an app that takes longer than this to answer a message is busy
-WM_NULL, WM_SETTEXT = 0x0000, 0x000C
+WM_NULL, WM_SETTEXT, WM_GETTEXT, WM_GETDLGCODE = 0x0000, 0x000C, 0x000D, 0x0087
+DLGC_WANTALLKEYS, DLGC_HASSETSEL, DLGC_WANTCHARS = 0x0004, 0x0008, 0x0080
 WM_KEYDOWN, WM_KEYUP, WM_CHAR, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x0100, 0x0101, 0x0102, 0x0104, 0x0105
 WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK = 0x0200, 0x0201, 0x0202, 0x0203
 WM_RBUTTONDOWN, WM_RBUTTONUP = 0x0204, 0x0205
@@ -45,7 +46,7 @@ ERROR_ACCESS_DENIED, ERROR_INVALID_WINDOW_HANDLE, ERROR_TIMEOUT = 5, 1400, 1460
 CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT = 0x0001, 0x0004
 GA_ROOT = 2
 GWL_STYLE = -16
-ES_PASSWORD = 0x0020
+ES_PASSWORD, ES_READONLY, ES_WANTRETURN = 0x0020, 0x0800, 0x1000
 VK_SHIFT, VK_CONTROL, VK_MENU = 0x10, 0x11, 0x12
 VK_UNASSIGNED, HOTKEY_ID, WM_HOTKEY, PM_REMOVE = 0xE8, 0x4F40, 0x0312, 1
 FRONT_S = 0.1  # how long it is tried again to put a window in front
@@ -109,6 +110,23 @@ def _ask(hwnd: int, msg: int, wparam: int = 0, data=None, timeout_s: float | Non
                                     ctypes.byref(ctypes.c_size_t())):
         return 0
     return ctypes.get_last_error() or ERROR_TIMEOUT
+
+
+def dialog_code(hwnd: int) -> int:
+    """Which keys a control wants for itself, as it tells its dialog (DLGC_...); 0 if it doesn't say."""
+    code = ctypes.c_size_t()
+    if not _sending.SendMessageTimeoutW(hwnd, WM_GETDLGCODE, 0, None, SMTO_NORMAL, 500, ctypes.byref(code)):
+        return 0
+    return code.value
+
+
+def text_in(hwnd: int, limit: int = 2000) -> str:
+    """The first characters of a control's text, asked from the control: windows.title gives none of an edit field in
+    another program."""
+    buf = ctypes.create_unicode_buffer(limit)
+    if err := _ask(hwnd, WM_GETTEXT, limit, ctypes.cast(buf, ctypes.c_void_p), timeout_s=1.0):
+        raise NoAnswer(f"window {hwnd:#x} did not give its text (error {err})")
+    return buf.value
 
 
 def answers(top: int, timeout_s: float | None = None) -> bool:
@@ -212,6 +230,16 @@ def _visible_edit_children(top: int) -> list[int]:
 
 def is_edit_class(hwnd: int) -> bool:
     return w.class_name(hwnd).lower().startswith(EDIT_CLASSES)
+
+
+def is_wpf(hwnd: int) -> bool:
+    return w.class_name(hwnd).startswith("HwndWrapper[")
+
+
+def is_button_class(hwnd: int) -> bool:
+    """Whether a window is a button, check box or the like by the name of its class, in any toolkit."""
+    cls = w.class_name(hwnd).lower()
+    return "button" in cls or "btn" in cls
 
 
 def is_button(hwnd: int) -> bool:

@@ -7,12 +7,14 @@ refuse a target that moved or vanished.
 
 from __future__ import annotations
 
+import functools
 import itertools
 import re
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import NamedTuple
 
 from overshoulder.driver import background as bg
 from overshoulder.driver import windows as w
@@ -164,13 +166,16 @@ def window_of(el: Element, at: tuple[int, int] | None = None) -> int:
     The list that a combo box opens is a window of its own, though it is walked with the window the box is in. So is
     the open menu of a WinForms app, whose items name the menu bar as theirs but lie outside it."""
     try:
-        home = _handle_at(_iuia(), el.info.element)
-        x, y = at or _rect(el.info).center()
-        if home and not w.window_rect(home).contains(x, y):
-            return w.menu_at(home, x, y) or -1
-        return w.user32.GetAncestor(home, w.GA_ROOT) or home
+        return _shown_by(el.info.element, at or _rect(el.info).center())
     except Exception:
         return 0
+
+
+def _shown_by(element, at: tuple[int, int]) -> int:
+    home = _handle_at(_iuia(), element)
+    if home and not w.window_rect(home).contains(*at):
+        return w.menu_at(home, *at) or -1
+    return w.user32.GetAncestor(home, w.GA_ROOT) or home
 
 
 def by_automation_id(cache: ElementCache, root_hwnd: int, auto_id: str) -> list[Element]:
@@ -207,6 +212,105 @@ def items_shown_in(menu: int, window: int) -> list:
     infos = [UIAElementInfo(found.GetElement(i)) for i in range(found.Length if found else 0)]
     shown = w.window_rect(menu)
     return [i for i in infos if not _rect(i).empty and shown.contains(*_rect(i).center())]
+
+
+def _all_of(root_hwnd: int, kinds: tuple[str, ...], props: tuple[str, ...]) -> list:
+    """Every element of a window, or those of these control types, found and read in one call, however many there
+    are. Its dialogs are listed under it too."""
+    ask, ids = _iuia(), _uia_ids()
+    of = [ask.CreatePropertyCondition(ids.UIA_ControlTypePropertyId, getattr(ids, f"UIA_{kind}ControlTypeId"))
+          for kind in kinds] or [ask.CreateTrueCondition()]
+    read = ask.CreateCacheRequest()
+    for prop in props:
+        read.AddProperty(getattr(ids, f"UIA_{prop}PropertyId"))
+    found = UIAElementInfo(root_hwnd).element.FindAllBuildCache(
+        ids.TreeScope_Descendants, functools.reduce(ask.CreateOrCondition, of), read)
+    return [found.GetElement(i) for i in range(found.Length if found else 0)]
+
+
+def _kind(element) -> str:
+    """The control type of an element from _all_of, in small letters."""
+    from pywinauto.uia_defines import IUIA
+    return IUIA().known_control_type_ids.get(element.CachedControlType, "").lower()
+
+
+def texts_in(element, limit: int = 20) -> list[str]:
+    """What the texts inside a button say. Its own name may be empty, or only that of the object it stands for."""
+    ask, ids = _iuia(), _uia_ids()
+    try:
+        read = ask.CreateCacheRequest()
+        read.AddProperty(ids.UIA_NamePropertyId)
+        # The items of an open menu are inside the one that opened it, with texts of their own.
+        menu = element.CurrentControlType == ids.UIA_MenuItemControlTypeId
+        found = element.FindAllBuildCache(
+            ids.TreeScope_Children if menu else ids.TreeScope_Descendants,
+            ask.CreatePropertyCondition(ids.UIA_ControlTypePropertyId, ids.UIA_TextControlTypeId), read)
+        names = [found.GetElement(i).CachedName or "" for i in range(min(found.Length, limit) if found else 0)]
+    except Exception:  # it has just vanished
+        return []
+    return [name for name in names if name]
+
+
+class Shown(NamedTuple):
+    """A control that keys can press, as UI Automation shows it."""
+    names: tuple[str, ...]  # its own, and what the texts in it say
+    kind: str  # its control type, in small letters
+    key: str = ""  # the character marked on it, "" if none is told
+    alt: bool = False  # it is told as one to press with Alt
+    default: bool | None = None  # whether Enter presses it while another control has the focus; None if nothing says
+    focus: bool = True  # whether it may be the one that has the focus
+    wpf: bool = False  # that toolkit tells every letter, and takes it without Alt in any window
+
+
+_MARKED = re.compile(r"(alt\W+)?(.)", re.IGNORECASE | re.DOTALL)  # "D", "Alt+D", "Alt, D"
+
+
+def shown_buttons(root_hwnd: int, focus: int = 0, timeout_s: float = 3.0) -> list[Shown]:
+    """The enabled buttons, links, check boxes and menu items of a window, also those scrolled out of sight or in a
+    minimized one: they can have the focus too. Left out are classic buttons, which are windows and say more
+    themselves, and menu items that only open a menu. focus: the window in it that has the focus. The reading runs on a
+    thread of its own, so that an app that is slow to answer can't hold the caller up. Raises if it takes too long."""
+    got = []
+
+    def look() -> list[Shown]:
+        kinds = ("Button", "SplitButton", "Hyperlink", "MenuItem", "CheckBox", "RadioButton")
+        found = _all_of(root_hwnd, kinds, ("Name", "ControlType", "IsEnabled", "AccessKey", "AcceleratorKey",
+                                           "FrameworkId", "NativeWindowHandle", "IsExpandCollapsePatternAvailable"))
+        ask, ids = _iuia(), _uia_ids()
+        dialogs = bool(w.owned_windows(root_hwnd))  # their buttons are listed here too, but have their own focus
+        inside = focus not in (0, root_hwnd)
+        out = []
+        for e in found:
+            kind, own, framework = _kind(e), e.CachedNativeWindowHandle or 0, e.CachedFrameworkId or ""
+            opens = kind == "menuitem" and e.GetCachedPropertyValue(ids.UIA_IsExpandCollapsePatternAvailablePropertyId)
+            if not e.CachedIsEnabled or opens or own and bg.is_button_class(own) \
+                    or dialogs and w.is_owned_by(_top_window_of(ask, e), root_hwnd):
+                continue
+            told = (_MARKED.fullmatch(key or "") for key in (e.CachedAccessKey, e.CachedAcceleratorKey))
+            mark = next(filter(None, told), None)
+            key = mark[2] if mark else ""
+            wpf = framework == "WPF"
+            # Of a button that is the default one and has a letter, WPF tells only the letter.
+            default = {"\r": True, "": False}.get(key) if wpf else None
+            # In a page the whole tree is that of its window.
+            has = not inside or framework == "Chrome" or w.in_one_line(own or _handle_at(ask, e), focus)
+            names = (e.CachedName or "", *(texts_in(e) if wpf or not e.CachedName else ()))
+            out.append(Shown(tuple(dict.fromkeys(names)), kind, key.strip("\r\x1b"), bool(mark and mark[1]), default,
+                             has, wpf))
+        return out
+
+    def run() -> None:
+        try:
+            got.append(look())
+        except Exception:  # said below, in the caller's thread
+            pass
+
+    thread = threading.Thread(target=run, name="uia-buttons", daemon=True)
+    thread.start()
+    thread.join(timeout_s)
+    if not got:
+        raise RuntimeError(f"the buttons of window {root_hwnd:#x} could not be read, or not within {timeout_s:g} s")
+    return got[0]
 
 
 def _handle_at(iuia, element) -> int:
@@ -450,6 +554,11 @@ def _iuia():
     return IUIA().iuia
 
 
+def _uia_ids():
+    from pywinauto.uia_defines import IUIA
+    return IUIA().UIA_dll
+
+
 def _probe(elem) -> dict | None:
     if elem is None:
         return None
@@ -500,45 +609,68 @@ def any_password(root_hwnd: int, max_nodes: int = 3000) -> bool | None:
         return None
 
 
-def element_in_window_at(root_hwnd: int, x: int, y: int, max_nodes: int = 3000) -> dict | None:
+# What a click on anything drawn inside it presses, such as the picture on a button.
+PUSHED = frozenset({"button", "splitbutton", "hyperlink", "menuitem"})
+
+
+def element_in_window_at(root_hwnd: int, x: int, y: int) -> dict | None:
     """The smallest element of a window's own tree containing (x, y), even if the window is covered, by a
     dialog of its own too: windows.app_window_at says which of an app's windows a click there is for. An
-    open combo box's list is in the tree but is a window by itself, which such a click does not reach."""
-    best = None
+    open combo box's list is in the tree but is a window by itself, which such a click does not reach. "pressed" is
+    what the smallest button, link or menu item there says: its name and the texts in it, [] if there is none."""
     try:
         under = []
-        for el in walk(ElementCache(), root_hwnd, max_nodes=max_nodes):
-            try:
-                r = _rect(el.info)
-            except Exception:
-                continue
-            if el.depth > 0 and r.contains(x, y):
-                under.append((r.width * r.height, len(under), el))
-        for _, _, el in sorted(under):
-            if window_of(el, (x, y)) in (root_hwnd, 0):
-                best = el
-                break
+        for n, e in enumerate(_all_of(root_hwnd, (), ("ControlType", "BoundingRectangle", "IsOffscreen"))):
+            r = e.CachedBoundingRectangle
+            rect = Rect(r.left, r.top, r.right, r.bottom)
+            if not e.CachedIsOffscreen and rect.contains(x, y):
+                under.append((rect.width * rect.height, n, e))
+        best, pressed = None, []
+        for _, _, e in sorted(under):
+            if (best is None or _kind(e) in PUSHED) and _shown_by(e, (x, y)) in (root_hwnd, 0):
+                best = best or _probe(e)
+                if _kind(e) in PUSHED:
+                    pressed = _says(e)
+                    break
+        return None if best is None else {**best, "pressed": pressed}
     except Exception:
         return None
-    if best is None:
-        return None
-    info = best.info
-    return {"name": info.name or "", "type": info.control_type or "", "pid": info.process_id,
-            "password": _is_password(info)}
+
+
+def _says(element) -> list[str]:
+    return [element.CurrentName or "", *texts_in(element)]
 
 
 def focused_info() -> dict | None:
-    """Name, control type, pid and IsPassword of the element with keyboard focus; None if unknown."""
+    """Name, control type, pid and IsPassword of the element with keyboard focus, and of a button or the like what the
+    texts in it say; None if unknown."""
     try:
-        return _probe(_iuia().GetFocusedElement())
+        e = _iuia().GetFocusedElement()
+        found = _probe(e)
+        if found and found["type"].lower() in PUSHED | {"checkbox", "radiobutton"}:  # a document may hold thousands
+            found["texts"] = texts_in(e)
+        return found
     except Exception:
         return None
 
 
 def info_at_point(x: int, y: int) -> dict | None:
-    """The UIA element under a screen point; None if unknown (e.g. canvas apps)."""
+    """The UIA element under a screen point; None if unknown (e.g. canvas apps). "pressed" as for
+    element_in_window_at: the element itself or one of the few around it."""
     try:
         from ctypes.wintypes import POINT
-        return _probe(_iuia().ElementFromPoint(POINT(x, y)))
+        iuia = _iuia()
+        e = iuia.ElementFromPoint(POINT(x, y))
+        if (found := _probe(e)) is None:
+            return None
+        around, found["pressed"] = found, []
+        for _ in range(6):
+            if around["type"].lower() in PUSHED:
+                found["pressed"] = _says(e)
+                break
+            e = iuia.ControlViewWalker.GetParentElement(e)
+            if (around := _probe(e)) is None:
+                break
+        return found
     except Exception:
         return None

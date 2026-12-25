@@ -18,7 +18,7 @@ from bghelpers import NetApp, Win32App, live_service  # noqa: E402
 from overshoulder import actions  # noqa: E402
 from overshoulder.driver import background as bg  # noqa: E402
 from overshoulder.driver import capture, uia  # noqa: E402
-from overshoulder.gateway import policy  # noqa: E402
+from overshoulder.gateway import core, policy  # noqa: E402
 from overshoulder.gateway.errors import GatewayError  # noqa: E402
 
 SLOW_S = 3.4  # 0.1.0 pressed again after 3 s
@@ -154,6 +154,12 @@ def test_an_item_of_an_open_net_menu_is_clicked_in_the_menu(net, action):
     assert app.wait_pressed() == ["Item waits"]
     act("invoke", "Done")
     assert app.wait_pressed(2) == ["Item waits", "Done"]
+
+
+def test_enter_may_press_any_button_of_a_net_window(net):
+    """.NET draws them, and they don't say which is the default one."""
+    app, _ = net
+    assert dict(core._buttons(app.hwnd["main"])) == {"Waits": "\r", "Done": "\r", "Fails": "\r", "Check waits": "\r"}
 
 
 def test_the_letter_of_an_item_of_an_open_net_menu_asks_as_a_click_on_it_does(net):

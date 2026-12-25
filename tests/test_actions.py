@@ -13,7 +13,7 @@ from overshoulder import actions as A  # noqa: E402
 from overshoulder.driver import background as bg  # noqa: E402
 from overshoulder.driver.windows import Rect  # noqa: E402
 from overshoulder.gateway.core import Target  # noqa: E402
-from overshoulder.gateway.errors import NoAnswer, PatternUnsupported, TargetStale  # noqa: E402
+from overshoulder.gateway.errors import NoAnswer, PatternUnsupported, TargetChanged, TargetStale  # noqa: E402
 
 
 class FakeScope:
@@ -449,6 +449,27 @@ def test_hotkey_is_posted_and_never_retried_with_real_keys(env, monkeypatch):
     monkeypatch.setattr(A.bg, "post_hotkey", calls.hook("posted_keys"))
     out = A.Ladder(FakeScope(), p, "auto").hotkey("ctrl+s").to_dict()
     assert out["method"] == "posted_keys" and "real_keys" not in calls
+
+
+@pytest.mark.parametrize("method", ["background", "auto"])
+@pytest.mark.parametrize("keys", ["hotkey", "posted_chars", "replace_selection"])
+def test_keys_are_not_sent_once_the_focus_has_moved(env, monkeypatch, keys, method):
+    """They were judged for the control that had it; a dialog that has just opened may have it now."""
+    calls, p = env
+    monkeypatch.setattr(A.bg, "is_edit_class", lambda h: keys == "replace_selection")
+    for name in ("post_hotkey", "post_text", "replace_selection"):
+        monkeypatch.setattr(A.bg, name, calls.hook("sent"))
+    monkeypatch.setattr(A.Ladder, "_read", staticmethod(lambda el, h: None))
+    ladder = A.Ladder(FakeScope(), p, method)
+    act = (lambda: ladder.hotkey("space")) if keys == "hotkey" else (lambda: ladder.type_text(None, "abc"))
+    p["gate"] = lambda: monkeypatch.setattr(A.bg, "input_window", lambda top: 0x44)  # during the last checks
+    with pytest.raises(TargetChanged, match="focus moved to another control"):
+        act()
+    assert not {"sent", "borrow", "real_keys", "real_typing"} & set(calls)
+    monkeypatch.setattr(A.bg, "input_window", lambda top: 0x20)
+    del p["gate"]
+    act()
+    assert calls.count("sent") == 1
 
 
 def test_input_method_goes_straight_to_real_input(env, monkeypatch):

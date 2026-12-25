@@ -84,12 +84,17 @@ class BITMAPINFOHEADER(ctypes.Structure):
                 ("biClrImportant", wt.DWORD)]
 
 
-def print_window_bgra(hwnd: int) -> tuple[bytes, Rect] | None:
+def print_window_bgra(hwnd: int, flags: int = PW_RENDERFULLCONTENT) -> tuple[bytes, Rect] | None:
     """The whole window (GetWindowRect area) as top-down BGRA bytes, or None if it cannot be drawn.
 
     PrintWindow gets a window's drawing before DWM stretches it, so a DPI-unaware window on a 125%
     monitor would fill only the top-left 80% of a bitmap of its screen size. It is drawn at its own size
     and scaled to the screen size instead, so every caller gets the window as it looks on screen.
+
+    With PW_RENDERFULLCONTENT Windows has the app draw the window again and can copy it before all of that is there
+    (measured: from a form that paints its own buttons, nine pictures in ten lacked the text of the last one). With
+    flags=0 the app draws into the picture itself, so it is complete, but empty where the app draws with the graphics
+    card, as browsers do.
     """
     outer = w.window_rect(hwnd)
     if outer.width <= 0 or outer.height <= 0:
@@ -100,7 +105,7 @@ def print_window_bgra(hwnd: int) -> tuple[bytes, Rect] | None:
     bmp = gdi32.CreateCompatibleBitmap(wdc, width, height)
     old = gdi32.SelectObject(mdc, bmp)
     try:
-        if not user32.PrintWindow(hwnd, mdc, PW_RENDERFULLCONTENT):
+        if not user32.PrintWindow(hwnd, mdc, flags):
             return None
         bih = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), width, -height, 1, 32, 0, 0, 0, 0, 0, 0)
         buf = ctypes.create_string_buffer(width * height * 4)
@@ -122,12 +127,13 @@ def drawn_size(width: int, height: int, scale: float) -> tuple[int, int]:
 
 
 def stretch_bgra(raw: bytes, size: tuple[int, int], to: tuple[int, int]) -> bytes:
-    """A BGRA buffer resized from `size` to `to`, the way DWM stretches a window that is not DPI aware."""
+    """A BGRA buffer resized from `size` to `to`, the way DWM stretches a window that is not DPI aware. What it says
+    about transparency is left out: GDI leaves that at 0, and resizing would make those pixels black."""
     if size == to:
         return raw
     from PIL import Image
-    img = Image.frombuffer("RGBA", size, raw, "raw", "BGRA", 0, 1).resize(to, Image.Resampling.BILINEAR)
-    return img.tobytes("raw", "BGRA")
+    img = Image.frombuffer("RGB", size, raw, "raw", "BGRX", 0, 1).resize(to, Image.Resampling.BILINEAR)
+    return img.convert("RGBA").tobytes("raw", "BGRA")
 
 
 def crop_bgra(raw: bytes, outer: Rect, inner: Rect) -> tuple[bytes, int, int]:

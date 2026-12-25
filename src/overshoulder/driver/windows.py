@@ -26,6 +26,7 @@ user32.GetWindow.restype = wt.HWND
 user32.GetWindow.argtypes = [wt.HWND, wt.UINT]
 user32.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
 user32.IsWindow.argtypes = [wt.HWND]
+user32.IsChild.argtypes = [wt.HWND, wt.HWND]
 user32.IsWindowVisible.argtypes = [wt.HWND]
 user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
 user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
@@ -142,6 +143,11 @@ def is_owned_by(hwnd: int, owner: int) -> bool:
         if not h or h == owner:
             return bool(h)
     return False
+
+
+def in_one_line(a: int, b: int) -> bool:
+    """Whether two windows are the same, or one lies in the other."""
+    return a in (0, b) or bool(user32.IsChild(a, b) or user32.IsChild(b, a))
 
 
 def shown_owner(hwnd: int) -> int:

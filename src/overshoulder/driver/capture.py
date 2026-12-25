@@ -28,9 +28,19 @@ def save(img: Image.Image, path: Path) -> Path:
 def window_image(hwnd: int, rect: Rect | None = None) -> Image.Image | None:
     """The window's own pixels (PrintWindow), optionally cropped to a screen rect; None if unavailable, also when
     the app doesn't answer."""
+    return _image(hwnd, rect)
+
+
+def printed_image(hwnd: int, rect: Rect | None = None) -> Image.Image | None:
+    """The same as the app itself draws it into a picture: complete, but empty in apps that draw with the graphics
+    card (recorder.print_window_bgra)."""
+    return _image(hwnd, rect, 0)
+
+
+def _image(hwnd: int, rect: Rect | None, *flags: int) -> Image.Image | None:
     from overshoulder.recorder import print_window_bgra
 
-    if not bg.answers(hwnd, ANSWER_S) or (got := print_window_bgra(hwnd)) is None:
+    if not bg.answers(hwnd, ANSWER_S) or (got := print_window_bgra(hwnd, *flags)) is None:
         return None
     raw, outer = got
     img = Image.frombuffer("RGBA", (outer.width, outer.height), raw, "raw", "BGRA", 0, 1).convert("RGB")

@@ -57,6 +57,7 @@ from overshoulder.gateway.errors import (
     NeedsRealInput,
     NoAnswer,
     PatternUnsupported,
+    TargetChanged,
     TargetStale,
     TypingMismatch,
 )
@@ -253,6 +254,15 @@ class Ladder:
     def focus_window(self, top: int) -> int:
         return bg.input_window(top)
 
+    def _judged_window(self) -> int:
+        """The window with the focus that the gateway judged the keys for; 0 if it judged none."""
+        return (self.p.get("scope_focus") or {}).get("hwnd") or 0
+
+    def _require_same_focus(self, top: int) -> None:
+        """Right before keys go out: a dialog that has opened since they were judged may have the focus by now."""
+        if self._judged_window() and self.focus_window(top) != self._judged_window():
+            raise TargetChanged("the focus moved to another control since the keys were checked; observe again")
+
     # -- actions ---------------------------------------------------------------------------------
 
     @staticmethod
@@ -399,20 +409,26 @@ class Ladder:
                 self._no_background_left(f"posted text goes to whatever has the focus, and {why}")
                 return self._real_type(el, text)
         if not hwnd:
-            focus = self.p.get("scope_focus") or {}
-            hwnd = (focus.get("hwnd") if el is None else 0) or (self.focus_window(top) if top else 0)
+            hwnd = (self._judged_window() if el is None else 0) or (self.focus_window(top) if top else 0)
         if not hwnd and getattr(self.scope, "binding", None) is None:
             hwnd = self.focus_window(w.foreground())  # screen scope: the foreground app's focus
         if not hwnd:
             self._no_background_left("no window to send keys to")
             return self._real_type(el, text)
         self.p["background_target"](hwnd, typing=True)
+        why = ""
         if bg.is_chromium(hwnd) and not self._scope_in_front():
             # Measured on VS Code: once a Chromium window has been active and lost the foreground, posted
             # characters reach its input field but are not committed to the document, and read-back of
             # that field cannot tell. Not trusted, so this goes to real input (or is refused).
-            self._attempt("posted_chars", False, "Chromium window in the background")
-            self._no_background_left("Chromium/Electron apps do not reliably accept posted typing in the background")
+            why = "Chromium/Electron apps do not reliably accept posted typing in the background"
+        elif bg.is_wpf(hwnd) and not bg.thread_focus(hwnd):
+            # Measured: UI Automation brings such a window in front to give a field the focus, and when the person's
+            # window is back there the field has lost it again. Without it WPF drops the characters.
+            why = "WPF apps drop posted typing after another window has come in front of them"
+        if why:
+            self._attempt("posted_chars", False, why)
+            self._no_background_left(why)
             return self._real_type(el, text)
         before = self._read(el, hwnd)
         # One message (replace_selection) inserts the whole text at the caret, so no character can arrive
@@ -421,11 +437,17 @@ class Ladder:
         one_message = bg.is_edit_class(hwnd) and "\n" not in text and "\r" not in text
         sends = {"replace_selection": lambda: bg.replace_selection(hwnd, text),
                  "posted_chars": lambda: bg.post_text(hwnd, text, abort=self.p["abort"])}
+
+        def send(name: str):
+            if el is None:
+                self._require_same_focus(top)
+            return sends[name]()
+
         why = "the app did not accept posted characters"
         for name in self._ordered(["replace_selection", "posted_chars"] if one_message else ["posted_chars"]):
             root = bg.root_of(hwnd) or hwnd
             try:
-                self._send(name, root, sends[name])
+                self._send(name, root, lambda n=name: send(n))
             except _NotSent as e:
                 why = str(e)
                 continue
@@ -517,10 +539,15 @@ class Ladder:
         if self.method != "input":
             binding = getattr(self.scope, "binding", None)
             top = binding.hwnd if binding is not None else w.foreground()
-            hwnd = self.focus_window(top)
+            hwnd = self._judged_window() or self.focus_window(top)
             self.p["background_target"](hwnd)
+
+            def send() -> None:
+                self._require_same_focus(top)
+                bg.post_hotkey(hwnd, combo)
+
             try:
-                self._send("posted_keys", bg.root_of(hwnd) or hwnd, lambda: bg.post_hotkey(hwnd, combo))
+                self._send("posted_keys", bg.root_of(hwnd) or hwnd, send)
                 self._attempt("posted_keys", True)
                 self.out.note = f"posted to the app's own thread; nothing says whether it did anything. {LOOK_FIRST}"
                 return self._done("posted_keys")

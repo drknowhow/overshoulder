@@ -141,10 +141,10 @@ def scope_pixels(scope, tries: int = SETTLE_TRIES) -> tuple[Image.Image, Rect]:
     return img, bounds
 
 
-def _capture(scope, bounds: Rect) -> Image.Image:
+def _capture(scope, bounds: Rect, printed: bool = False) -> Image.Image:
     binding = getattr(scope, "binding", None)
     if binding is not None:
-        img = capture.window_image(binding.hwnd, bounds)
+        img = (capture.printed_image if printed else capture.window_image)(binding.hwnd, bounds)
         if img is None:
             raise GatewayError("could not capture the window's own pixels; try again")
         return black_out(img, bounds, capture_rects(scope))
@@ -168,19 +168,34 @@ LABEL_REACH_DOWN = 1.5
 
 
 def label_at(scope, x: int, y: int) -> str:
-    """The text a click at (x, y) would land on or beside, read with OCR, or "" if there is none."""
+    """The texts a click at (x, y) would land on or beside, read with OCR, a line each, or "" if there is none. The
+    first is the best reading and stays the same as long as the app does.
+
+    A window is read in both its pictures (capture.printed_image, window_image), because each can lack a label that the
+    other has. Each pass of ocr.scan counts, also without the gaps in it: OCR can split a word ("Del ete")."""
     from overshoulder.driver import ocr
 
     if not ocr.available():
         return ""
     img, origin = scope_pixels(scope)
+    looks = [img]
+    if getattr(scope, "binding", None) is not None:
+        looks.insert(0, _capture(scope, origin, printed=True))
     px, py = x - origin.left, y - origin.top
     half_w, half_h = LABEL_REGION[0] // 2, LABEL_REGION[1] // 2
     left, top = max(px - half_w, 0), max(py - half_h, 0)
     right, bottom = min(px + half_w, img.width), min(py + half_h, img.height)
     if right <= left or bottom <= top:
         return ""
-    return nearest_label(ocr.merged(ocr.scan(img.crop((left, top, right, bottom)))), px - left, py - top)
+    labels, read = [], []
+    for part in (look.crop((left, top, right, bottom)) for look in looks):
+        if part not in read and any(lo < hi for lo, hi in part.getextrema()):  # not empty
+            passes = ocr.scan(part)
+            for phrases in (ocr.merged(passes), *passes):
+                text = nearest_label(phrases, px - left, py - top)
+                labels += [text, text.replace(" ", "")]
+            read.append(part)
+    return "\n".join(dict.fromkeys(filter(None, labels)))
 
 
 def nearest_label(phrases, x: int, y: int) -> str:

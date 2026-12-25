@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import string
 import threading
 import time
 from collections.abc import Callable
@@ -54,6 +56,9 @@ PANIC_FILE = "panic.json"  # beside the client file; Gateway.write_panic and _ke
 KEYBOARD_ACTIONS = frozenset({"type", "hotkey"})
 # How long an approval stays good once given; a step that runs later asks again.
 APPROVAL_TTL_S = 30.0
+WAITED_S = 0.2  # a press that waited longer than this for the person is judged again
+MAIL_PROGRAMS = frozenset({"outlook.exe", "olk.exe"})
+SURFACES = frozenset({"window", "pane", "group", "custom", "image"})  # the app may have drawn anything on them
 # Half the size of the box an approval picture outlines around a bare point.
 POINT_BOX = 40
 MOUSE_ACTIONS = frozenset({"click", "double_click", "right_click", "drag"})
@@ -75,6 +80,11 @@ class Target:
     ref: str = ""  # opaque id the driver can resolve again
     unconfirmed: bool = False  # a vision box nothing on screen agrees with: an action on it asks
     revalidate: Callable[[], Target] | None = field(default=None, compare=False, repr=False)
+    # Whether an element is shown in a window of its own, such as an open list, where a click on it reaches nothing
+    # that lies under it in hwnd.
+    own_window: Callable[[], bool] | None = field(default=None, compare=False, repr=False)
+    # What the texts inside an element say: a button may have no name, or only that of the object it stands for.
+    texts: Callable[[], list[str]] | None = field(default=None, compare=False, repr=False)
 
     def point(self) -> tuple[int, int]:
         if self.kind == "point":
@@ -108,7 +118,8 @@ def _scope_focus(scope) -> dict | None:
     """
     binding = getattr(scope, "binding", None)
     if binding is None:  # screen scope: the system focus is the scope's focus
-        return uia.focused_info()
+        info = uia.focused_info()
+        return info and {**info, "hwnd": bg.input_window(w.foreground())}
     hwnd = bg.input_window(binding.hwnd)
     info = dict(uia.info_for_handle(hwnd) or {"name": "", "type": "", "pid": w.pid_of(hwnd)})
     info["hwnd"] = hwnd
@@ -117,6 +128,35 @@ def _scope_focus(scope) -> dict | None:
     else:
         info["password"] = uia.any_password(binding.hwnd)
     return info
+
+
+def _with_focus(hwnd: int) -> int:
+    """The control that has the focus in a top-level window, or the window itself if it draws its controls; hwnd if
+    that is a control."""
+    return (bg.thread_focus(hwnd) or hwnd) if bg.root_of(hwnd) == hwnd else hwnd
+
+
+def _takes(hwnd: int, at: tuple[int, int] | None = None) -> policy.Takes:
+    """What the control that has the focus in a window, or the one at a point of it, does with the letters it gets. A
+    window that draws its controls itself wants every key, which says nothing about the one that has the focus."""
+    hwnd = _with_focus(hwnd) if at is None else bg.deepest_child_at(hwnd, *at)
+    if bg.root_of(hwnd) == hwnd or _is_dialog(hwnd):
+        return policy.Takes.NOTHING
+    code, style = bg.dialog_code(hwnd), w.user32.GetWindowLongW(hwnd, bg.GWL_STYLE)
+    if code & bg.DLGC_WANTALLKEYS and not (bg.is_edit_class(hwnd) and not style & bg.ES_WANTRETURN):
+        return policy.Takes.ALL
+    wants = bg.DLGC_WANTCHARS | bg.DLGC_WANTALLKEYS | bg.DLGC_HASSETSEL
+    return policy.Takes.LETTERS if code & wants else policy.Takes.NOTHING
+
+
+def _draws_controls(hwnd: int) -> bool:
+    """Whether the window that gets the keys is one in which the app draws its controls. In the background they don't
+    say which one has the focus. An editor of its own kind says that it is one."""
+    hwnd = _with_focus(hwnd)
+    if w.class_name(hwnd) == "Chrome_RenderWidgetHostHWND":
+        return True
+    kind = (uia.info_for_handle(hwnd) or {}).get("type", "").lower()
+    return kind in ("", "window", "pane") and not bg.dialog_code(hwnd) & bg.DLGC_HASSETSEL
 
 
 def _element_in_scope_at(scope, x: int, y: int) -> dict | None:
@@ -153,32 +193,55 @@ def _dialog_text(hwnd: int) -> str | None:
             return None
         said = [name for kind, name in inside if kind == "text"] or [
             name for kind, name in inside if kind not in ("button", "titlebar", "menubar", "menuitem")]
+    else:
+        said += [re.sub(r"<[^>]*>", "", bg.text_in(h)) for h in w._enum_children(hwnd) if _is_shown_text(h)]
     if not any(s.strip() for s in said):
         return None
     return " ".join(s for s in (w.title(hwnd), *said) if s.strip())
 
 
+def _is_shown_text(hwnd: int) -> bool:
+    """A control other than a static one in which a dialog says something: a field that can't be written in, or a text
+    with links."""
+    cls, style = w.class_name(hwnd).lower(), w.user32.GetWindowLongW(hwnd, bg.GWL_STYLE)
+    return bool(w.user32.IsWindowVisible(hwnd)) and (
+        cls == "syslink" or bg.is_edit_class(hwnd) and style & (bg.ES_READONLY | bg.ES_PASSWORD) == bg.ES_READONLY)
+
+
+IDOK = 1
 BS_TYPE, BS_GROUPBOX, BS_OWNERDRAW = 0xF, 0x7, 0xB
 BS_DEFAULTS = (0x1, 0xD, 0xF)  # the default button: a plain one, a split one, a command link
 
 
 def _buttons(hwnd: int) -> policy.Buttons:
-    """The buttons that keys can press in a window. A Win32 button marks its letter with an & in its name, and by its
-    style that it is the default one; a button that is drawn by the app doesn't say so, and may be. For a dialog
-    without such buttons UI Automation gives them, and any of them may have the focus or be the default one."""
+    """The classic buttons that keys can press in a window. One marks its letter with an & in its name, and by its
+    style that it is the default one; a button that is drawn by the app, as in .NET, doesn't say so, and may be, and so
+    may the one with the number of an OK, which Enter presses in a dialog where none is marked."""
     dialog, out = _is_dialog(hwnd), []
     for h in w._enum_children(hwnd):
-        cls, style = w.class_name(h).lower(), w.user32.GetWindowLongW(h, bg.GWL_STYLE) & BS_TYPE
-        if ("button" not in cls and "btn" not in cls) or style == BS_GROUPBOX \
+        style = w.user32.GetWindowLongW(h, bg.GWL_STYLE) & BS_TYPE
+        if not bg.is_button_class(h) or style == BS_GROUPBOX \
                 or not (w.user32.IsWindowVisible(h) and w.user32.IsWindowEnabled(h)):
             continue
         title = w.title(h).replace("&&", "\0")
-        enter = style in BS_DEFAULTS or dialog and style == BS_OWNERDRAW
+        enter = style in BS_DEFAULTS or style == BS_OWNERDRAW or dialog and w.user32.GetDlgCtrlID(h) == IDOK
         out.append((title.replace("&", "").replace("\0", "&"),
                     _keys_of(title.partition("&")[2][:1], "\r" if enter else "")))
-    if dialog and not out:
-        out = [_named(info) for _, info in _inside(hwnd, "button", "splitbutton", "hyperlink")]
     return out
+
+
+def _keys_on(b: uia.Shown, dialog: bool, alt: bool, unseen: bool, kind: str) -> str | None:
+    """The characters that press a button that UI Automation shows. alt: they are sent with Alt. unseen: nothing says
+    which control has the focus; else kind is its type. Which button is the default one only WPF tells, and in other
+    toolkits' main windows Enter goes to one from a check box or radio button only."""
+    button, pushed = b.kind in ("button", "splitbutton"), b.kind in uia.PUSHED
+    if dialog and pushed and not (b.key or b.wpf):
+        return None  # nothing says which letter it takes
+    default = b.default if b.default is not None else button and (
+        b.wpf or dialog or unseen or kind in ("checkbox", "radiobutton"))
+    may_have_it = unseen and b.focus
+    others = ("\r" if default or may_have_it and pushed else "") + (" " if may_have_it else "")
+    return _keys_of(b.key if dialog or alt or b.wpf and not b.alt else "", others)
 
 
 def _menu_items(hwnd: int) -> policy.Buttons | None:
@@ -199,10 +262,13 @@ def _menu_items(hwnd: int) -> policy.Buttons | None:
 
 def _named(info, others: str = "\r ") -> tuple[str, str | None]:
     """What UI Automation calls a button or menu item, and the characters that press it. Chromium gives an item's
-    letter as its accelerator."""
+    letter as its accelerator. Without a letter any key may press it, or any letter if Enter and Space (others) go to
+    another item."""
     accelerator, access = uia.keys_of(info)
     letter = access[-1:] or (accelerator if len(accelerator) == 1 else "")
-    return info.name or "", _keys_of(letter, others) if letter else None
+    if letter:
+        return info.name or "", _keys_of(letter, others)
+    return info.name or "", None if others else string.ascii_uppercase + string.digits
 
 
 def _keys_of(letter: str, others: str) -> str | None:
@@ -312,6 +378,12 @@ class Checks:
     dialog_text: Callable[[int], str | None] = _dialog_text
     buttons: Callable[[int], policy.Buttons] = _buttons
     menu_items: Callable[[int], policy.Buttons | None] = _menu_items
+    # What the control with the focus in a window, or the one at a point of it, does with letters; whether the app draws
+    # its controls itself in the window that gets the keys; and the buttons that UI Automation shows in one, given the
+    # window with the focus in it.
+    takes: Callable[..., policy.Takes] = _takes
+    draws_controls: Callable[[int], bool] = _draws_controls
+    shown_buttons: Callable[[int, int], list[uia.Shown]] = uia.shown_buttons
     # Whether a top-level window is a file dialog (Open, Save, Browse).
     file_dialog: Callable[[int], bool] = _is_file_dialog
     # A PNG of the scope around a rect with the rect drawn, for an approval about a vision box.
@@ -798,35 +870,11 @@ class Gateway:
                 focused_type = target.control_type if target is not None and action != "hotkey" \
                     else (focus_info or {}).get("type", "")
                 named = to_target if to_target is not None else target  # a drag is judged by where it drops
-                name = named.name if named else ""
-                if named is not None and named.kind == "point":
-                    under = self.checks.element_in_scope_at(self._seen(scope, named), *named.point())
-                    name = (under or {}).get("name", "")
-                reason = policy.approval_reason(action, name, params, focused_type=focused_type)
-                if reason is None and named is not None and named.kind in ("point", "vision") \
-                        and action in policy.POINTED_ACTIONS and getattr(self.settings_source(), "ocr_enabled", True):
-                    # UI Automation names nothing consequential there, and a vision box may not be what it
-                    # was described as; a drawn button's label shows what the click lands on.
-                    try:
-                        label = self.checks.label_at(self._seen(scope, named), *named.point())
-                    except Exception:  # fail closed: a click that can't be checked is asked about
-                        label, reason = "", f"{action} at {named.point()}, where the text could not be read"
-                    if label:
-                        reason = policy.approval_reason(action, label, params, focused_type=focused_type)
-                    if label and reason is None and policy.is_affirmative(label):
-                        name = label
-                if reason is None and named is not None and policy.is_affirmative(name):
-                    # An OK or Yes does whatever its dialog asked; judge it by that text.
-                    hwnd = named.hwnd or (self._point_window(scope, named) if named.kind != "element" else 0)
-                    if hwnd:
-                        hwnd = self.checks.root_of(hwnd) or hwnd
-                    try:
-                        text = self.checks.dialog_text(hwnd) if hwnd else ""
-                    except Exception:  # fail closed: a dialog that can't be read is asked about
-                        text = None
-                    reason = policy.dialog_reason(action, name, text)
                 if action in KEYBOARD_ACTIONS:  # a button they press says more than that Enter may submit a form
-                    reason = self._keys_reason(scope, action, params, target, focus_info) or reason
+                    reason = self._keys_reason(scope, action, params, target, focus_info) \
+                        or policy.approval_reason(action, params=params, focused_type=focused_type)
+                else:
+                    reason = self._press_reason(scope, action, named) if named is not None else None
                 new_dialogs = self._file_dialogs(scope, lease, action, params,
                                                  [t for t in (target, to_target) if t is not None], focus_info)
                 if new_dialogs:
@@ -868,8 +916,11 @@ class Gateway:
             # perform MUST wrap any use of the person's mouse/keyboard (SendInput) in borrow():
             #   with params["borrow"]() as b: fg = b.check(); <SendInput, calling b.abort() between keys>
             # and call background_target(hwnd) before posting to or messaging any window.
-            params["borrow"] = lambda: self._borrow(scope, action, target, lease_id, client.name, to_target,
-                                                    (params, reason or "") if action in KEYBOARD_ACTIONS else None)
+            params["borrow"] = lambda: self._borrow(
+                scope, action, target, lease_id, client.name, to_target,
+                (params, reason or "") if action in KEYBOARD_ACTIONS else None,
+                (lambda: self._judge_again(scope, action, target, to_target, reason or ""))
+                if action in MOUSE_ACTIONS and target is not None else None)
             params["to_target"] = to_target
             params["background_target"] = lambda hwnd, typing=False, menu_of=0: self._allow_background_target(
                 scope, hwnd, typing, menu_of)
@@ -927,17 +978,107 @@ class Gateway:
         if not self.checks.answers(hwnd):
             raise AppBusy(f"it has not answered for {bg.ANSWER_S:g} s")
 
+    @staticmethod
+    def _lands_on_what_is_there(action: str, target: Target) -> bool:
+        """Whether the mouse reaches whatever lies at the target's point rather than the target itself: a word on a
+        button, a picture in it, or a pane or list item with a button over it."""
+        if action not in policy.POINTED_ACTIONS:
+            return False
+        return target.kind != "element" or (target.control_type.lower() not in policy.TAKES_CLICKS
+                                            and not (target.own_window is not None and target.own_window()))
+
+    def _is_judged_by_label(self, action: str, target: Target) -> bool:
+        """Whether the text on screen at the target is read, because UI Automation may not name what an action presses
+        there: at a point, on something the app may have drawn a button on, or on a control without a name."""
+        if action not in policy.PRESSES or not getattr(self.settings_source(), "ocr_enabled", True):
+            return False
+        if target.kind != "element":
+            return self._lands_on_what_is_there(action, target)
+        kind = target.control_type.lower()
+        if target.name:
+            return kind in SURFACES and self._lands_on_what_is_there(action, target)
+        return (target.rect is not None and not target.rect.empty and kind not in policy.TEXT_FIELDS
+                and not (target.own_window is not None and target.own_window()))
+
+    def _under(self, scope, action: str, target: Target) -> dict:
+        """What UI Automation shows where a click or drag would land: the button there, which gets it whatever the
+        target is, and unless the target takes it itself, any other element."""
+        if action not in policy.POINTED_ACTIONS or target.own_window is not None and target.own_window():
+            return {}
+        found = self.checks.element_in_scope_at(self._seen(scope, target), *target.point()) or {}
+        pressed = {"pressed": found.get("pressed", [])}
+        return {**pressed, "name": found.get("name", "")} if self._lands_on_what_is_there(action, target) else pressed
+
+    def _press_reason(self, scope, action: str, target: Target) -> str | None:
+        """Why a press needs approval: for any name of what it hits. That is the target's own, what the texts in it
+        say, what UI Automation shows at the point where the mouse lands, and the text on screen there."""
+        if action not in policy.PRESSES:
+            return None
+        names = [target.name]
+        if target.texts is not None and target.control_type.lower() in policy.LABELLED:
+            names += target.texts()
+        under = self._under(scope, action, target)
+        names += [*under.get("pressed", []), under.get("name", "")]
+        for name in names:
+            if reason := policy.approval_reason(action, name):
+                return reason
+        if self._is_judged_by_label(action, target):
+            try:
+                label = self.checks.label_at(self._seen(scope, target), *target.point())
+            except Exception:  # fail closed: a click that can't be checked is asked about
+                return f"{action} at {target.point()}, where the text could not be read"
+            for name in label.split("\n"):
+                if reason := policy.approval_reason(action, name):
+                    return reason
+                names.append(name)
+        yes = next((name for name in names if policy.is_affirmative(name)), None)
+        if yes is None:
+            return None
+        # An OK or Yes does whatever its dialog asked; judge it by that text.
+        hwnd = target.hwnd or (self._point_window(scope, target) if target.kind != "element" else 0)
+        if hwnd:
+            hwnd = self.checks.root_of(hwnd) or hwnd
+        try:
+            text = self.checks.dialog_text(hwnd) if hwnd else ""
+        except Exception:  # fail closed: a dialog that can't be read is asked about
+            text = None
+        return policy.dialog_reason(action, yes, text)
+
+    def _judge_again(self, scope, action: str, target: Target, to_target: Target | None, asked: str) -> None:
+        """A press that waited for the person: the app may have put another control there meanwhile. asked: what the
+        person was asked about it."""
+        now = self._bind(scope, target, action)
+        if to_target is not None:
+            now = self._bind(scope, to_target, action)
+        why = self._press_reason(scope, action, now)
+        if why and why not in asked:
+            raise TargetChanged("the control there changed while the action waited for the person, so observe again")
+
     def _keys_reason(self, scope, action: str, params: dict, target: Target | None, focus: dict | None) -> str | None:
         """Why keys need approval for a button they press, in the window that gets them."""
-        if action == "type" and target is not None:  # it gets the focus first
-            name, kind, hwnd = target.name, target.control_type, target.hwnd
+        at, unseen, combo = None, False, str(params.get("combo", "")) if action == "hotkey" else ""
+        by_ref = action == "type" and target is not None and target.control_type.lower() != "window"
+        if by_ref:  # it gets the focus first; a window leaves it where it is
+            names, kind, hwnd = [target.name], target.control_type, target.hwnd
+            if target.texts is not None and kind.lower() in policy.LABELLED:
+                names += target.texts()
+            if target.rect is not None and not target.rect.empty:
+                at = target.point()
         else:
             focus = focus or {}
-            hwnd = focus.get("hwnd") or self.checks.foreground()
-            if self._scope_in_front(scope):  # then UI Automation knows the control in any kind of app
-                focus = self.checks.focused_element() or focus
-            name, kind = focus.get("name") or "", focus.get("type") or ""
+            hwnd = focus.get("hwnd") or target is not None and target.hwnd or self.checks.foreground()
+            # In front UI Automation knows the control in any kind of app.
+            seen = self.checks.focused_element() if self._scope_in_front(scope) else None
+            unseen = seen is None and bool(hwnd) and self.checks.draws_controls(hwnd)
+            focus = seen or focus
+            names, kind = [focus.get("name") or "", *focus.get("texts", [])], focus.get("type") or ""
+        if unseen:
+            names, kind = [], ""
         top = (self.checks.root_of(hwnd) or hwnd) if hwnd else 0
+        if action == "hotkey" and policy.deletes_in_mail_or_folders(combo):
+            programs = {p.lower() for p in self.checks.window_processes(top)}
+            if w.class_name(top) in bg.FOLDER_WINDOWS or programs & MAIL_PROGRAMS:
+                return f"hotkey {combo}, which deletes what is selected there"
 
         # Both fail closed, as for a press in a dialog that can't be read.
         def menu() -> policy.Buttons | None:
@@ -946,13 +1087,28 @@ class Gateway:
             except Exception:
                 return None
 
-        def window() -> tuple[str | None, policy.Buttons]:
+        def window(chars: set[str]) -> tuple[str | None, policy.Buttons]:
+            """What the dialog says, and the buttons these keys may press: the classic ones, and those the app draws
+            where one of them may be meant."""
             try:
-                return self.checks.dialog_text(top), self.checks.buttons(top)
+                text, buttons = self.checks.dialog_text(top), self.checks.buttons(top)
+                dialog, alt = text != "", policy.holds_alt(combo)
+                pushes = chars & {"\r", " "} and (unseen or kind.lower() in ("checkbox", "radiobutton"))
+                if pushes or alt or dialog and not buttons or bg.is_wpf(_with_focus(hwnd)):
+                    buttons = buttons + [(name, _keys_on(b, dialog, alt, unseen, kind.lower()))
+                                         for b in self.checks.shown_buttons(top, hwnd) for name in b.names]
+                return text, buttons
             except Exception:
                 return None, []
 
-        return policy.keys_reason(action, params, name, kind, menu, window)
+        def takes() -> policy.Takes:
+            if unseen:
+                return policy.Takes.UNSEEN
+            got = self.checks.takes(hwnd, at) if hwnd and (at or not by_ref) else policy.Takes.NOTHING
+            own_kind = got is policy.Takes.NOTHING and kind.lower() in ("", "pane", "custom", "group")
+            return policy.Takes.MAYBE if own_kind else got
+
+        return policy.keys_reason(action, params, names, kind, menu, window, takes)
 
     def _file_dialogs(self, scope, lease, action: str, params: dict, targets: list[Target],
                       focus_info: dict | None) -> list[int]:
@@ -1066,23 +1222,22 @@ class Gateway:
     def _facts(self, scope, target: Target | None, to_target: Target | None, action: str,
                read_label: bool = False) -> dict:
         """What an approval is about, read from the screen now: each target bound afresh (its window,
-        process, place, name, type and password state), what UI Automation finds at a point, the text at
-        it when read_label, and the focused control where keys go. Two reads are compared, not shown."""
+        process, place, name, type and password state), what a press is judged by besides (_press_reason; the
+        text on screen when read_label), and the focused control where keys go. Two reads are compared, not shown."""
         out: dict = {}
         for key, t in (("target", target), ("to", to_target)):
             if t is None:
                 continue
             fresh = self._bind(scope, t, action)
             f = {**fresh.describe(), "pid": fresh.pid, "hwnd": fresh.hwnd, "password": fresh.is_password}
-            if fresh.kind in ("point", "text", "vision"):
-                seen = self._seen(scope, fresh)
-                f["under"] = (self.checks.element_in_scope_at(seen, *fresh.point()) or {}).get("name", "")
-                if read_label and action in policy.POINTED_ACTIONS \
-                        and getattr(self.settings_source(), "ocr_enabled", True):
-                    try:
-                        f["label"] = self.checks.label_at(seen, *fresh.point())
-                    except Exception:  # unreadable both times compares equal; once is a change
-                        f["label"] = None
+            under = self._under(scope, action, fresh)
+            f["under"], f["pressed"] = under.get("name", ""), under.get("pressed", [])
+            if read_label and self._is_judged_by_label(action, fresh):
+                try:
+                    # The best reading. The others can differ from picture to picture.
+                    f["label"] = self.checks.label_at(self._seen(scope, fresh), *fresh.point()).split("\n")[0]
+                except Exception:  # unreadable both times compares equal; once is a change
+                    f["label"] = None
             out[key] = f
         if action in KEYBOARD_ACTIONS and (target is None or action == "hotkey"):
             focus = self.checks.scope_focus(scope) or {}
@@ -1130,9 +1285,11 @@ class Gateway:
             return False
 
     def _borrow(self, scope, action: str, target: Target | None, lease_id: str, client: str,
-                to_target: Target | None = None, keys: tuple[dict, str] | None = None) -> Borrow:
+                to_target: Target | None = None, keys: tuple[dict, str] | None = None,
+                judge: Callable[[], None] | None = None) -> Borrow:
         """Open a Borrow of the person's mouse and keyboard for one action. keys: for one that presses keys, its
-        params and what the person was asked about it."""
+        params and what the person was asked about it. judge: for one of the mouse, checks after a wait for the
+        person that it still hits what it was judged by."""
         s = self.settings_source()
         if s.input_mode == "never":
             raise NeedsRealInput(
@@ -1159,7 +1316,12 @@ class Gateway:
                 b = None
         if b is None:
             self._give_back(lease_id, moved=True)
-            waited = self._wait_for_person(s, lease_id, client)
+            begun = time.monotonic()
+            waited = again = self._wait_for_person(s, lease_id, client, begun)
+            while judge is not None and again > WAITED_S:
+                judge()
+                again = self._wait_for_person(s, lease_id, client, begun)  # that took a moment, and they may be back
+                waited += again
             b = borrow(self.checks.desk_state() if s.input_mode == "borrow" else None, waited)
         try:
             if not getattr(b.watch, "ok", False):
@@ -1222,9 +1384,9 @@ class Gateway:
             if mine:
                 self._returning.release()
 
-    def _wait_for_person(self, s, lease_id: str, client: str) -> float:
+    def _wait_for_person(self, s, lease_id: str, client: str, begun: float) -> float:
         """Wait until the person's input may be used: no human-input pause and, in "borrow" mode, idle
-        for s.borrow_idle_s. Gives up after human_wait_s. Returns the seconds waited."""
+        for s.borrow_idle_s. Gives up human_wait_s after begun. Returns the seconds waited."""
         t0 = time.monotonic()
         while True:
             self.leases.check(lease_id, client, human_ok=True)  # a panic or operator pause stops it at once
@@ -1232,7 +1394,7 @@ class Gateway:
             idle = self.checks.person_idle_s()
             if not human and (s.input_mode != "borrow" or idle >= s.borrow_idle_s):
                 return time.monotonic() - t0
-            if time.monotonic() - t0 >= self.human_wait_s:
+            if time.monotonic() - begun >= self.human_wait_s:
                 if s.input_mode == "borrow":
                     raise PersonActive(
                         f"the person is using the PC (last input {idle:.1f}s ago). Input mode 'borrow' waits for "

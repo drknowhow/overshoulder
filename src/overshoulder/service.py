@@ -588,7 +588,8 @@ class Service:
                 hwnd = over
             return Target("element", rect=st["rect"], name=st["name"], control_type=st["type"],
                           automation_id=st["auto_id"], is_password=st["password"], pid=st["pid"],
-                          hwnd=hwnd, ref=ref)
+                          hwnd=hwnd, ref=ref, own_window=lambda: uia.window_of(el) not in (0, hwnd),
+                          texts=lambda: uia.texts_in(el.info.element))
 
         t = fresh()
         if t is None:

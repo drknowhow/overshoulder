@@ -5,6 +5,7 @@ OK does come up however an agent reaches them."""
 import contextlib
 import ctypes
 import sys
+import time
 
 import pytest
 
@@ -13,8 +14,10 @@ pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows-only dr
 from bghelpers import Win32App, live_service  # noqa: E402
 
 from overshoulder import settings as st  # noqa: E402
-from overshoulder.driver import uia  # noqa: E402
+from overshoulder.driver import background as bg  # noqa: E402
+from overshoulder.driver import ocr, uia  # noqa: E402
 from overshoulder.driver import windows as w  # noqa: E402
+from overshoulder.gateway import core  # noqa: E402
 from overshoulder.gateway import errors as E  # noqa: E402
 
 
@@ -190,6 +193,108 @@ def test_keys_that_press_no_or_nothing_go_through(question):
     assert app.wait_pressed() == ["No"] and person.asked == []
 
 
+def test_a_drag_from_yes_to_yes_asks_as_a_press_does(tmp_path):
+    with Win32App("asks") as app, _agent_on(app, tmp_path) as (s, token, lease, person):
+        yes = _ref(s, token, lease, name="Yes", control_type="Button")
+        with pytest.raises(E.ApprovalDenied, match="Delete 3 files"):
+            s.act(token, lease, "drag", ref=yes, to_ref=yes, method="background")
+        x, y = uia.element_state(s.cache.get(yes))["rect"].center()
+        with pytest.raises(E.ApprovalDenied, match="Delete 3 files"):
+            s.act(token, lease, "drag", x=x - 5, y=y, to_x=x + 5, to_y=y, method="background")
+        assert app.wait_pressed(timeout=0.3) == []
+
+
+@pytest.fixture
+def press(tmp_path):
+    with Win32App("press") as app, _agent_on(app, tmp_path) as got:
+        yield app, *got
+
+
+@pytest.mark.parametrize("by", ["the window's ref", "a word on it", "a point"])
+def test_a_click_that_lands_on_delete_asks_whatever_it_is_aimed_at(press, by):
+    app, s, token, lease, person = press
+    if by == "a word on it":
+        if not ocr.available():
+            pytest.skip("Windows OCR is not installed")
+        for _ in range(20):  # a picture can be taken before the button is painted again
+            if hits := [h for h in s.find(token, lease, text="these") if h["source"] == "ocr"]:
+                break
+        at = {"ref": hits[0]["ref"]}
+    else:
+        root = next(e for e in s.observe(token, lease)["elements"] if e["depth"] == 0
+                    and e["name"] == "Overshoulder press test")
+        x, y = uia.element_state(s.cache.get(root["ref"]))["rect"].center()
+        at = {"ref": root["ref"]} if by == "the window's ref" else {"x": x, "y": y}
+    ends = {"to_" + k: v for k, v in at.items()}
+    for action, kw in (("click", at), ("drag", {**at, **ends})):
+        with pytest.raises(E.ApprovalDenied, match="'Delete these files'"):
+            s.act(token, lease, action, method="background", **kw)
+    assert app.wait_pressed(timeout=0.3) == []
+
+
+def test_a_question_in_a_read_only_field_counts_as_the_dialogs_text(press):
+    app, s, token, lease, person = press
+    text = core._dialog_text(app.hwnd["question"])
+    assert "Nobody can bring them back" in text and "hidden" not in text
+    with pytest.raises(E.ApprovalDenied, match="Details: Delete 3 files"):
+        s.act(token, lease, "invoke", ref=_ref(s, token, lease, name="OK", control_type="Button"))
+    s.act(token, lease, "invoke", ref=_ref(s, token, lease, name="Cancel", control_type="Button"))
+    assert app.wait_pressed() == ["Cancel"] and len(person.asked) == 1
+
+
+def test_enter_asks_for_the_ok_of_a_dialog_that_marks_no_default_button(press):
+    app, s, token, lease, person = press
+    person.yes = True
+    s.act(token, lease, "hotkey", combo="enter", method="background")
+    assert app.wait_pressed() == ["OK"] and "'OK'" in person.asked[0]
+
+
+# A list takes the focus only together with the place in front of every other window.
+@pytest.mark.parametrize("by", ["the focus", pytest.param("its ref", marks=pytest.mark.desktop)])
+def test_letters_for_a_list_box_are_its_own(press, by):
+    app, s, token, lease, person = press
+    [files] = [e["ref"] for e in s.observe(token, lease)["elements"] if e["type"] == "List"]
+    s.act(token, lease, "type", text="cc", method="background", **({"ref": files} if by == "its ref" else {}))
+    assert app.wait_pressed(timeout=0.3) == [] and person.asked == []
+
+
+def test_a_password_that_a_dialog_shows_is_never_read():
+    with Win32App("press", "hunter2") as app:
+        text = core._dialog_text(app.hwnd["question"])
+        assert "Delete 3 files" in text and "hunter2" not in text
+
+
+def test_the_buttons_that_keys_can_press_are_the_enabled_ones_in_sight(app, press):
+    """Classic buttons are windows and say for themselves whether they have the focus."""
+    assert {name for name, _ in core._buttons(app.hwnd["main"])} == {"Bold", "Delete", "Send"}
+    assert not {"Bold", "Delete", "Send"} & {name for b in uia.shown_buttons(app.hwnd["main"]) for name in b.names}
+    press_app, *_ = press
+    assert dict(core._buttons(press_app.hwnd["question"])) == {"OK": "\r", "Cancel": "C"}  # not "Delete", disabled
+
+
+def test_a_link_may_have_the_focus_only_when_the_window_it_is_in_has_it(press):
+    app, *_ = press
+    for window, may in (("files", False), ("note", True)):
+        [link] = [b for b in uia.shown_buttons(app.hwnd["question"], app.hwnd[window]) if b.kind == "hyperlink"]
+        assert link.names == ("bring them back",) and link.focus is may
+
+
+def test_enter_on_a_link_with_the_focus_asks_for_the_link(press):
+    """To UI Automation a text with links is a pane with the links in it, and tells which one has the focus only by
+    being the window that has it."""
+    app, s, token, lease, person = press
+    app.order("focus link")
+    end = time.monotonic() + 5
+    while bg.thread_focus(app.hwnd["main"]) != app.hwnd["link"] and time.monotonic() < end:
+        time.sleep(0.02)
+    with pytest.raises(E.ApprovalDenied, match="can press 'Remove them for good'"):
+        s.act(token, lease, "hotkey", combo="enter", method="background")
+    assert app.wait_pressed(timeout=0.3) == []
+    person.yes = True
+    s.act(token, lease, "hotkey", combo="enter", method="background")
+    assert app.wait_pressed() == ["the link"]
+
+
 # -- the window behind a dialog ------------------------------------------------------------------------
 
 def test_a_control_behind_a_dialog_is_pressed_where_it_is(app, agent):
@@ -203,6 +308,13 @@ def test_a_control_behind_a_dialog_is_pressed_where_it_is(app, agent):
     s.act(token, lease, "click", ref=ref, method="background")
     assert app.wait_pressed() == ["Delete"]
     assert "Delete" in person.asked[0] and "file dialog" not in person.asked[0]
+
+
+def test_a_dialogs_button_is_not_the_one_at_a_point_of_the_window_behind(app, agent):
+    s, token, lease, _ = agent
+    x, y = uia.element_state(s.cache.get(_ref(s, token, lease, name="Open", control_type="Button")))["rect"].center()
+    assert uia.element_in_window_at(app.hwnd["open"], x, y)["pressed"] == ["Open"]
+    assert (uia.element_in_window_at(app.hwnd["main"], x, y) or {"pressed": []})["pressed"] == []
 
 
 def test_a_point_under_an_open_list_is_judged_by_what_the_click_reaches(app, agent):
