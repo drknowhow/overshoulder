@@ -3,9 +3,13 @@
 //     "Waits", "Tool waits" (in a tool bar), "Item waits..." (in "Menu") and "Check waits" run a message loop of
 //     their own until "Done" is pressed, as a dialog does until it is answered; "Fails" does its work, then
 //     raises an error; "Delete everything" is the second item of "Menu"
-//     a radio button "Choice", and a text field "Name" that opens a dialog with "Fine" as it loses the focus while
-//     its text is "odd", and doesn't let the focus go before that is pressed
-// It prints its window handles as one JSON line, then "pressed ..." for each press, until stdin closes. Arguments:
+//     "Key" never takes the focus, like the keys of a keypad on screen; the check box "Greyed" is disabled; "Choice"
+//     is a radio button, and so is "Plain choice", which Windows draws
+//     a text field "Name" looks at its text as it loses the focus. It keeps the focus if that is "wrong"; if it is
+//     "odd", it opens a dialog with "Fine" and lets the focus go when that is pressed; if it is "new", "Fails" is
+//     called "Delete it all" from then on
+// It prints its window handles as one JSON line, then "pressed ..." for each press, and "mouse button down" or "up"
+// as the dialog of "Name" sees it, until stdin closes. Arguments:
 //     painted    a window with nothing but the painted buttons "Save", "Open" and "Delete"
 //     asks       an empty window and a dialog of it with the label "Details:", the question in a read-only field, a
 //                password field that is read-only too, "OK" and "Cancel"
@@ -102,6 +106,10 @@ class Asks : Quiet {
     }
 }
 
+class Key : Button {
+    public Key() { SetStyle(ControlStyles.Selectable, false); }
+}
+
 class NetApp : Quiet {
     bool done;
 
@@ -117,16 +125,30 @@ class NetApp : Quiet {
     }
 
     NetApp() {
-        Height = 220;
+        Height = 260;
         Place(new Button(), "Waits", 10, Wait);
         Control answer = Place(new Button(), "Done", 100, delegate { done = true; });
-        Place(new Button(), "Fails", 190, delegate { throw new InvalidOperationException("after its work"); });
+        Control fails = Place(new Button(), "Fails", 190,
+                              delegate { throw new InvalidOperationException("after its work"); });
         Place(new CheckBox(), "Check waits", 280, Wait);
         Place(new RadioButton(), "Choice", 10, delegate { }).Top = 110;
+        Place(new Key(), "Key", 280, delegate { }).Top = 110;
+        Control greyed = Place(new CheckBox(), "Greyed", 10, delegate { });
+        greyed.Top = 155;
+        greyed.Enabled = false;
+        Place(new RadioButton { FlatStyle = FlatStyle.System }, "Plain choice", 100, delegate { }).Top = 155;
         TextBox name = new TextBox { AccessibleName = "Name", Bounds = new Rectangle(100, 115, 170, 20) };
-        name.Validating += delegate {
+        name.Validating += delegate(object sender, System.ComponentModel.CancelEventArgs e) {
+            e.Cancel = name.Text == "wrong";
+            if (name.Text == "new") fails.Text = "Delete it all";
             if (name.Text != "odd") return;
-            using (Check check = new Check()) {
+            using (Check check = new Check())
+            using (System.Windows.Forms.Timer tick = new System.Windows.Forms.Timer { Interval = 50, Enabled = true }) {
+                bool down = false;
+                tick.Tick += delegate {
+                    if (down != (MouseButtons != MouseButtons.None))
+                        Say("mouse button " + ((down = !down) ? "down" : "up"));
+                };
                 check.Show(this);
                 while (!check.Answered) { WaitMessage(); Application.DoEvents(); }
             }

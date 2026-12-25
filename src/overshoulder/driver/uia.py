@@ -7,6 +7,8 @@ refuse a target that moved or vanished.
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.wintypes as wt
 import functools
 import itertools
 import re
@@ -379,6 +381,7 @@ REFUSALS = frozenset({0x80040200, 0x80040204, 0x80131515, 0x80131509, 0x80070057
 # A .NET app answers some of them also when the button's own code ran and failed (measured on WinForms), so a press
 # may have done it: not supported, wrong state, bad argument, access denied, not implemented, bad cast.
 RAN_AND_FAILED = frozenset({0x80131515, 0x80131509, 0x80070057, 0x80070005, 0x80004001, 0x80004002})
+DISP_E_EXCEPTION = 0x80020009
 CALL_S = 3.0  # UI Automation may need 2 s by itself to reach an app (measured); a longer call is looked into
 _unread: dict[int, threading.Thread] = {}  # by process: lives as long as nothing can be read from it
 
@@ -430,14 +433,22 @@ def _call(el: Element, call: Callable[[], object]) -> None:
 
 
 def _once(el: Element, call: Callable[[], object], refusals: frozenset[int] = REFUSALS) -> None:
-    """Make the one call of a pattern that changes something. An error the control did not answer with itself (it
-    timed out, the connection broke, the control went away) leaves open whether it did it: NoAnswer."""
+    """Make the one call of a pattern that changes something."""
+    _answered(lambda: _call(el, call), refusals)
+
+
+def _answered(call: Callable[[], object], refusals: frozenset[int]) -> None:
+    """Make a call. An error the control did not answer with itself (it timed out, the connection broke, the control
+    went away) leaves open whether it did it: NoAnswer."""
     try:
-        _call(el, call)
+        call()
     except COMError as e:
-        if e.hresult & 0xFFFFFFFF in refusals:
+        error = e.hresult & 0xFFFFFFFF
+        if error in refusals:
             raise
-        raise NoAnswer(f"the control gave no proper answer (error {e.hresult & 0xFFFFFFFF:#x})") from e
+        if error == DISP_E_EXCEPTION:
+            raise NoAnswer(f"the control's own code failed (error {e.details[4] & 0xFFFFFFFF:#x})") from e
+        raise NoAnswer(f"the control gave no proper answer (error {error:#x})") from e
 
 
 def _read_after(read: Callable[[], object]):
@@ -452,6 +463,7 @@ def _press(el: Element, call: Callable[[], object]) -> None:
     _once(el, call, REFUSALS - RAN_AND_FAILED)
 
 
+OBJID_CLIENT, DODEFAULTACTION = 0xFFFFFFFC, -5018
 # What WinForms draws itself; its other classes are built on those of Windows.
 WINFORMS = ("WindowsForms10.Window.", "WindowsForms10.STATIC.")
 
@@ -465,6 +477,27 @@ def takes_a_click(el: Element) -> bool:
         return w.class_name(home).startswith(WINFORMS) and bg.in_client(window_of(el), *_rect(el.info).center())
     except Exception:
         return False
+
+
+def default_action(hwnd: int) -> None:
+    """Press a .NET push button by the default action of its accessible object. The button message does nothing to one
+    that never takes the focus, as on a keypad on screen. Invoke presses it, but then nothing can be read from the app
+    while a dialog that the button opened waits for its answer (measured)."""
+    import comtypes  # not before pywinauto, see COMError
+    from comtypes.automation import IDispatch
+
+    def press() -> None:
+        comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
+        try:
+            button = ctypes.POINTER(IDispatch)()
+            ctypes.oledll.oleacc.AccessibleObjectFromWindow(wt.HWND(hwnd), wt.DWORD(OBJID_CLIENT),
+                                                            ctypes.byref(IDispatch._iid_), ctypes.byref(button))
+            button.Invoke(DODEFAULTACTION, 0)
+            del button
+        finally:
+            comtypes.CoUninitialize()
+
+    _answered(lambda: bg.in_app(hwnd, press, 0.25), REFUSALS - RAN_AND_FAILED)
 
 
 def invoke(el: Element) -> None:

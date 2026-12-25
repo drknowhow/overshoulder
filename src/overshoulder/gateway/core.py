@@ -922,6 +922,9 @@ class Gateway:
                 (params, reason or "") if action in KEYBOARD_ACTIONS else None,
                 (lambda: self._judge_again(scope, action, target, to_target, reason or ""))
                 if action in MOUSE_ACTIONS and target is not None else None)
+            if target is not None and target.kind == "element":  # it may have moved, as when the app scrolls to it
+                params["judge"] = lambda: self._judge_again(scope, action, replace(target, rect=None), None,
+                                                            reason or "")
             params["to_target"] = to_target
             params["background_target"] = lambda hwnd, typing=False, menu_of=0: self._allow_background_target(
                 scope, hwnd, typing, menu_of)
@@ -1057,14 +1060,14 @@ class Gateway:
         return policy.dialog_reason(action, yes, text)
 
     def _judge_again(self, scope, action: str, target: Target, to_target: Target | None, asked: str) -> None:
-        """A press that waited for the person: the app may have put another control there meanwhile. asked: what the
-        person was asked about it."""
+        """A press that waited for the person, or for the app to move the focus: the app may have put another control
+        there meanwhile. asked: what the person was asked about it."""
         now = self._bind(scope, target, action)
         if to_target is not None:
             now = self._bind(scope, to_target, action)
         why = self._press_reason(scope, action, now)
         if why and why not in asked:
-            raise TargetChanged("the control there changed while the action waited for the person, so observe again")
+            raise TargetChanged("the control there changed since it was checked, so observe again")
 
     def _keys_reason(self, scope, action: str, params: dict, target: Target | None, focus: dict | None) -> str | None:
         """Why keys need approval for a button they press, in the window that gets them."""

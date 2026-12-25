@@ -110,6 +110,12 @@ class AppBusy(GatewayError):
         super().__init__(f"the app is busy: {why}, so nothing was sent to it. {then}")
 
 
+class Unavailable(GatewayError):
+    """A person could not use the control now either: it is disabled, a dialog has to be answered first, or another
+    control keeps the focus. So the action did nothing to it, and no other method may get past that."""
+    code = "unavailable"
+
+
 class NeedsRealInput(GatewayError):
     """No background method reaches this, and the input mode or the method forbids the person's mouse
     and keyboard."""

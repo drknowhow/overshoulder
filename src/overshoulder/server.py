@@ -65,10 +65,11 @@ INSTRUCTIONS = """Overshoulder lets you see and operate desktop apps on this Win
    input waits (up to ~20 s) for them to stop; person_active or paused after that means they are still
    busy, so retry later. If they start using the mouse or keyboard during such an action, it stops. A
    person can press the panic key at any time; after a panic only they can resume.
-   Two are about the app: no_answer means your action was sent once and may have worked, so look first
+   Three are about the app: no_answer means your action was sent once and may have worked, so look first
    (observe, screenshot, wait_for) and never just repeat it; the same goes for any result whose verify
    says changed: false. app_busy means the app is not answering and nothing was sent: wait, look again.
-   If it says that a dialog may be open, only the person can answer that one: ask them.
+   If it says that a dialog may be open, only the person can answer that one: ask them. unavailable
+   means that the person couldn't do it now either, and it was not done: deal with what it names first.
 6. You work beside the person: act() reaches the window through UI Automation and messages to the
    window itself, so their cursor and the app they are using stay theirs. They choose how much you may
    use their real mouse and keyboard (status() shows input_mode): "never", "borrow" (only after they

@@ -13,7 +13,13 @@ from overshoulder import actions as A  # noqa: E402
 from overshoulder.driver import background as bg  # noqa: E402
 from overshoulder.driver.windows import Rect  # noqa: E402
 from overshoulder.gateway.core import Target  # noqa: E402
-from overshoulder.gateway.errors import NoAnswer, PatternUnsupported, TargetChanged, TargetStale  # noqa: E402
+from overshoulder.gateway.errors import (  # noqa: E402
+    NoAnswer,
+    PatternUnsupported,
+    TargetChanged,
+    TargetStale,
+    Unavailable,
+)
 
 
 class FakeScope:
@@ -65,6 +71,7 @@ def env(monkeypatch):
          "background_target": calls.hook("background_target"), "scope_focus": {"hwnd": 0x20, "type": "Document"}}
     monkeypatch.setattr(A.w, "app_window_at", lambda main, x, y: main)
     monkeypatch.setattr(A.w, "is_shown", lambda h: True)
+    monkeypatch.setattr(A.w, "closed_to_input", lambda h: 0)
     monkeypatch.setattr(A.bg, "deepest_child_at", lambda top, x, y: 0x30)
     monkeypatch.setattr(A.bg, "thread_focus", lambda top: 0x20)
     monkeypatch.setattr(A.bg, "input_window", lambda top: 0x20)
@@ -656,6 +663,7 @@ class NativeEl:
 
 def test_win32_buttons_are_pressed_with_bm_click_before_ui_automation(env, monkeypatch):
     calls, p = env
+    monkeypatch.setattr(A.w, "class_name", lambda h: "Button")
     monkeypatch.setattr(A.bg, "is_button", lambda h: True)
     monkeypatch.setattr(A.bg, "click_button", calls.hook("bm_click"))
     monkeypatch.setattr(A.uia, "invoke", calls.hook("uia_invoke"))
@@ -691,16 +699,45 @@ def _revoked():
     raise Revoked("revoked")
 
 
-def test_a_press_is_checked_again_when_the_focus_moved_before_it(env, monkeypatch):
-    """The app may take its time to move it: a panic may have come by then, or the button may be another one."""
+@pytest.mark.parametrize("check", ["gate", "judge", "closed"])
+def test_a_press_is_checked_again_when_the_focus_moved_before_it(env, monkeypatch, check):
+    """The app may take its time to move it: a panic may have come by then, the button be called something else, or
+    its window be closed off by a dialog."""
     calls, p = env
+
+    def refuse():
+        raise TargetChanged("changed")
+
+    def give_focus(hwnd):
+        if check == "closed":
+            monkeypatch.setattr(A.w, "closed_to_input", lambda h: h)
+        else:
+            p[check] = refuse
+        return True
+
     monkeypatch.setattr(A.bg, "is_button", lambda h: True)
-    monkeypatch.setattr(A.bg, "give_focus", lambda h: p.update(gate=_revoked) or True)
+    monkeypatch.setattr(A.bg, "give_focus", give_focus)
     monkeypatch.setattr(A.bg, "click_button", calls.hook("bm_click"))
     monkeypatch.setattr(A.uia, "invoke", calls.hook("uia_invoke"))
-    with pytest.raises(Revoked):
+    with pytest.raises(Unavailable if check == "closed" else TargetChanged):
         A.Ladder(FakeScope(), p, "background").invoke(NativeEl(0x40))
     assert "bm_click" not in calls and "uia_invoke" not in calls
+
+
+@pytest.mark.parametrize("press", [
+    lambda L: L.invoke(NativeEl(0x40)),
+    lambda L: L.press(NativeEl(0x40), Target("element", rect=Rect(0, 0, 10, 10), control_type="Button")),
+    lambda L: L.press(None, POINT),
+])
+def test_what_keeps_a_person_out_keeps_every_method_out(env, monkeypatch, press):
+    """One further down, or the real mouse, might get past it."""
+    calls, p = _gated(env, monkeypatch)
+    p["gate"] = lambda: None
+    monkeypatch.setattr(A.bg, "is_button", lambda h: True)
+    monkeypatch.setattr(A.w, "closed_to_input", lambda h: h)
+    with pytest.raises(Unavailable, match="not done"):
+        press(A.Ladder(FakeScope(), p, "auto"))
+    assert not MUTATIONS & set(calls) and "borrow" not in calls
 
 
 def _gated(env, monkeypatch):

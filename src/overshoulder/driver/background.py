@@ -15,6 +15,7 @@ The caller (the gateway) decides whether a target may be touched; this module on
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import ctypes.wintypes as wt
 import logging
@@ -39,11 +40,11 @@ DLGC_WANTALLKEYS, DLGC_HASSETSEL, DLGC_WANTCHARS, DLGC_BUTTON = 0x0004, 0x0008, 
 WM_KEYDOWN, WM_KEYUP, WM_CHAR, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x0100, 0x0101, 0x0102, 0x0104, 0x0105
 WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK = 0x0200, 0x0201, 0x0202, 0x0203
 WM_RBUTTONDOWN, WM_RBUTTONUP = 0x0204, 0x0205
-EM_REPLACESEL, BM_CLICK = 0x00C2, 0x00F5
+EM_REPLACESEL, BM_CLICK, BM_SETDONTCLICK = 0x00C2, 0x00F5, 0x00F8
 MK_LBUTTON, MK_RBUTTON = 0x0001, 0x0002
 SMTO_NORMAL = 0x0000
 ERROR_ACCESS_DENIED, ERROR_TIMEOUT = 5, 1460
-CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT = 0x0001, 0x0004
+CWP_SKIPINVISIBLE, CWP_SKIPDISABLED, CWP_SKIPTRANSPARENT = 0x0001, 0x0002, 0x0004
 GA_ROOT = 2
 GWL_STYLE = -16
 ES_PASSWORD, ES_READONLY, ES_WANTRETURN = 0x0020, 0x0800, 0x1000
@@ -102,6 +103,11 @@ class NoAnswer(RuntimeError):
     code = "no_answer"
 
 
+class Unavailable(RuntimeError):
+    """A person could not do it there now either, so it was not done, and no other method may get past that."""
+    code = "unavailable"
+
+
 def _ask(hwnd: int, msg: int, wparam: int = 0, data=None, timeout_s: float | None = None) -> int:
     """Send a message and wait for the answer. Returns 0 or the Windows error."""
     timeout_s = ANSWER_S if timeout_s is None else timeout_s
@@ -112,12 +118,22 @@ def _ask(hwnd: int, msg: int, wparam: int = 0, data=None, timeout_s: float | Non
     return ctypes.get_last_error() or ERROR_TIMEOUT
 
 
-def dialog_code(hwnd: int) -> int:
-    """Which keys a control wants for itself, as it tells its dialog (DLGC_...); 0 if it doesn't say."""
+def dialog_code(hwnd: int, busy: int = 0) -> int:
+    """Which keys a control wants for itself, as it tells its dialog (DLGC_...); busy if it doesn't answer in time."""
     code = ctypes.c_size_t()
     if not _sending.SendMessageTimeoutW(hwnd, WM_GETDLGCODE, 0, None, SMTO_NORMAL, 500, ctypes.byref(code)):
-        return 0
+        return busy
     return code.value
+
+
+def require_open(hwnd: int) -> None:
+    """Unavailable if a person's mouse and keys don't get through to a window or control now."""
+    closed = w.closed_to_input(hwnd)
+    if closed and closed == root_of(closed):
+        raise Unavailable("its window takes no mouse and no keys now, as while a dialog of the app waits for an "
+                          "answer. Look for that and answer that first")
+    if closed:
+        raise Unavailable("it is disabled, which apps show greyed out")
 
 
 def text_in(hwnd: int, limit: int = 2000) -> str:
@@ -244,10 +260,10 @@ def is_button_class(hwnd: int) -> bool:
 
 def is_button(hwnd: int) -> bool:
     """A classic button, or one that a toolkit such as WinForms or Delphi has built its own on. With visual styles
-    Windows no longer tells what such a one is built on, but the button does."""
+    Windows no longer tells what such a one is built on, but the button does, unless its app is busy."""
     kind = ctypes.create_unicode_buffer(32)
     user32.RealGetWindowClassW(hwnd, kind, 32)
-    return kind.value == "Button" or is_button_class(hwnd) and bool(dialog_code(hwnd) & DLGC_BUTTON)
+    return kind.value == "Button" or is_button_class(hwnd) and bool(dialog_code(hwnd, DLGC_BUTTON) & DLGC_BUTTON)
 
 
 def is_password_edit(hwnd: int) -> bool:
@@ -255,12 +271,13 @@ def is_password_edit(hwnd: int) -> bool:
 
 
 def deepest_child_at(top: int, x: int, y: int) -> int:
-    """The innermost visible child of `top` under a screen point, even when `top` is covered."""
+    """The innermost child of `top` that gets a mouse click at a screen point, even when `top` is covered. That is
+    none that is disabled: the click goes to the window behind it."""
     h = top
     for _ in range(32):
         pt = wt.POINT(x, y)
         user32.ScreenToClient(h, ctypes.byref(pt))
-        c = user32.ChildWindowFromPointEx(h, pt, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT)
+        c = user32.ChildWindowFromPointEx(h, pt, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT)
         if not c or c == h:
             return h
         h = c
@@ -382,6 +399,8 @@ def post_text(hwnd: int, text: str, abort: Callable[[], object] | None = None, d
 
 
 def _send_text(hwnd: int, msg: int, wparam: int, text: str) -> None:
+    if user32.GetWindowLongW(hwnd, GWL_STYLE) & ES_READONLY:
+        raise Unavailable("the field can only be read")
     err = _ask(hwnd, msg, wparam, ctypes.cast(ctypes.create_unicode_buffer(text), ctypes.c_void_p))
     if err == ERROR_TIMEOUT:
         raise NoAnswer(f"the app has not answered for {ANSWER_S:g} s")  # it may still take the text
@@ -402,31 +421,68 @@ def set_text(hwnd: int, text: str) -> None:
     _send_text(hwnd, WM_SETTEXT, 0, text)
 
 
+def in_app(hwnd: int, call: Callable[[], object], wait_s: float) -> bool:
+    """Make a call that comes back when the app has done all that follows from it. False if the app takes messages again
+    and the call has not come back within wait_s: it waits for something then, such as the answer to a dialog.
+    NoAnswer if the app is busy for longer than ANSWER_S."""
+    failed: list[Exception] = []
+
+    def run() -> None:
+        try:
+            call()
+        except Exception as e:
+            failed.append(e)
+
+    caller, deadline = threading.Thread(target=run, name="in-app", daemon=True), clock() + ANSWER_S
+    caller.start()
+    caller.join(wait_s)
+    while caller.is_alive():
+        waits = answers(hwnd, 0.25)
+        caller.join(0.25)
+        if caller.is_alive() and waits:
+            return False
+        if caller.is_alive() and clock() > deadline:
+            raise NoAnswer(f"the app has not answered for {ANSWER_S:g} s")
+    if failed:
+        raise failed[0]
+    return True
+
+
 def give_focus(hwnd: int) -> bool:
-    """Give a control the focus inside its app, as a click on it does; the app stays where it is. False if it has the
-    focus, or if the person is in another window of the app, which would lose it. What had the focus may check its
-    text as it goes and open a dialog about it: NoAnswer, because that comes first."""
+    """Give a control the focus inside its app, as a click on it does. The app stays where it is. False if that can't
+    be: the window is minimized, or the person is in another one of the app, which would lose the focus. What has it may
+    check its text as it goes, so it may keep the focus, or open a dialog that has to be answered first: Unavailable.
+    A radio button presses itself when it gets the focus, but not from a click: one that Windows draws can be told so,
+    and one of .NET looks whether the mouse button is down."""
     them, front = thread_of(hwnd), user32.GetForegroundWindow() or 0
-    if thread_focus(hwnd) == hwnd or (front and thread_of(front) == them and root_of(front) != root_of(hwnd)):
+    if user32.IsIconic(root_of(hwnd)) or front and thread_of(front) == them and root_of(front) != root_of(hwnd):
         return False
+    if thread_focus(hwnd) == hwnd:
+        return True
+    has_it = False
 
     def move() -> None:
-        _ensure_queue()
-        me = kernel32.GetCurrentThreadId()
-        if user32.AttachThreadInput(me, them, True):
-            try:
+        nonlocal has_it
+        _sending.SendNotifyMessageW(hwnd, BM_SETDONTCLICK, 1, 0)
+        try:
+            with _keys_down(them, [VK_LBUTTON]):
                 user32.SetFocus(hwnd)  # comes back when the app has done all it does then
-            finally:
-                user32.AttachThreadInput(me, them, False)
+                has_it = thread_focus(hwnd) == hwnd
+        finally:
+            _sending.SendNotifyMessageW(hwnd, BM_SETDONTCLICK, 0, 0)
 
-    mover, deadline = threading.Thread(target=move, name="focus", daemon=True), clock() + ANSWER_S
-    mover.start()
-    mover.join(1)
-    while mover.is_alive():
-        waits = answers(hwnd, 0.25)  # it takes messages and has not done: a dialog is open
-        mover.join(0.25)
-        if mover.is_alive() and (waits or clock() > deadline):
-            raise NoAnswer("the control with the focus does not let go of it, as when the app asks about its text")
+    try:
+        moved = in_app(hwnd, move, 1)
+    except NoAnswer:
+        moved = False
+    if not moved:
+        with contextlib.suppress(BackgroundUnsupported), _keys_down(them, []):
+            pass  # joining the thread resets the key state, now that the person may use the dialog
+        raise Unavailable("the control that has the focus does not let go of it, as when the app opens a dialog about "
+                          "its text. Look for that first")
+    if not has_it:
+        raise Unavailable("the control that has the focus keeps it, as when its text is not accepted. Look at that "
+                          "first; a click by x/y leaves the rest to the app")
     return True
 
 
@@ -440,6 +496,34 @@ def click_button(hwnd: int) -> None:
 
 
 _MOD_VKS = {VK_SHIFT, VK_CONTROL, VK_MENU, 0x5B, 0x5C}
+
+
+def _set_keys(keys: dict[int, int]) -> dict[int, int]:
+    """Change keys in the key state of this thread and the one that it has joined. Returns what they were."""
+    state = (ctypes.c_ubyte * 256)()
+    user32.GetKeyboardState(state)
+    before = {k: state[k] for k in keys}
+    for k, value in keys.items():
+        state[k] = value
+    user32.SetKeyboardState(state)
+    return before
+
+
+@contextlib.contextmanager
+def _keys_down(them: int, keys: list[int]):
+    """Join an app's thread and have these keys down in the key state that it sees, until the end."""
+    me = kernel32.GetCurrentThreadId()
+    _ensure_queue()
+    if not user32.AttachThreadInput(me, them, True):
+        raise BackgroundUnsupported("could not share the target thread's key state")
+    try:
+        before = _set_keys(dict.fromkeys(keys, 0x80))
+        try:
+            yield
+        finally:
+            _set_keys(before)
+    finally:
+        user32.AttachThreadInput(me, them, False)
 
 
 def post_hotkey(hwnd: int, combo: str) -> None:
@@ -456,26 +540,11 @@ def post_hotkey(hwnd: int, combo: str) -> None:
     if not keys:
         raise ValueError(f"hotkey {combo!r} has no key besides modifiers")
     alt = VK_MENU in mods
-    me, them = kernel32.GetCurrentThreadId(), thread_of(hwnd)
-    _ensure_queue()
-    if not user32.AttachThreadInput(me, them, True):
-        raise BackgroundUnsupported("could not share the target thread's key state")
-    try:
-        state = (ctypes.c_ubyte * 256)()
-        user32.GetKeyboardState(state)
-        saved = bytes(state)
-        for m in mods:
-            state[m] = 0x80
-        user32.SetKeyboardState(state)
-        try:
-            for i, k in enumerate(keys):
-                _post(hwnd, WM_SYSKEYDOWN if alt else WM_KEYDOWN, k, 1 | (0x20000000 if alt else 0), begun=i > 0)
-                _post(hwnd, WM_SYSKEYUP if alt else WM_KEYUP, k, 0xC0000001 | (0x20000000 if alt else 0), begun=True)
-            time.sleep(0.25)  # let the target read the state while it is set
-        finally:
-            user32.SetKeyboardState((ctypes.c_ubyte * 256)(*saved))
-    finally:
-        user32.AttachThreadInput(me, them, False)
+    with _keys_down(thread_of(hwnd), mods):
+        for i, k in enumerate(keys):
+            _post(hwnd, WM_SYSKEYDOWN if alt else WM_KEYDOWN, k, 1 | (0x20000000 if alt else 0), begun=i > 0)
+            _post(hwnd, WM_SYSKEYUP if alt else WM_KEYUP, k, 0xC0000001 | (0x20000000 if alt else 0), begun=True)
+        time.sleep(0.25)  # let the target read the state while it is set
 
 
 # -- keeping the person's foreground --------------------------------------------------------------

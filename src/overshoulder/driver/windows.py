@@ -13,7 +13,7 @@ dwmapi = ctypes.windll.dwmapi
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 DWMWA_EXTENDED_FRAME_BOUNDS = 9
 DWMWA_CLOAKED = 14
-GA_ROOTOWNER = 3
+GA_PARENT, GA_ROOTOWNER = 1, 3
 GW_OWNER = 4
 GWL_STYLE, GWL_EXSTYLE = -16, -20
 WS_POPUP, WS_CAPTION, WS_EX_TOPMOST = 0x80000000, 0x00C00000, 0x8
@@ -28,6 +28,7 @@ user32.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
 user32.IsWindow.argtypes = [wt.HWND]
 user32.IsChild.argtypes = [wt.HWND, wt.HWND]
 user32.IsWindowVisible.argtypes = [wt.HWND]
+user32.IsWindowEnabled.argtypes = [wt.HWND]
 user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
 user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
 user32.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
@@ -88,6 +89,17 @@ def app_pid(hwnd: int) -> int:
 def is_shown(hwnd: int) -> bool:
     """The window exists and is shown (it may still be covered, minimized or off screen)."""
     return bool(user32.IsWindow(hwnd) and user32.IsWindowVisible(hwnd))
+
+
+def closed_to_input(hwnd: int) -> int:
+    """The disabled window that keeps a person's mouse and keys away from a control: the control itself, which apps show
+    greyed out, or one that it is in, as the window of an app is while a dialog waits for an answer. 0 if there is
+    none. Messages from another program get through all the same."""
+    while hwnd and is_window(hwnd):
+        if not user32.IsWindowEnabled(hwnd):
+            return hwnd
+        hwnd = user32.GetAncestor(hwnd, GA_PARENT) or 0
+    return 0
 
 
 def pid_of(hwnd: int) -> int:

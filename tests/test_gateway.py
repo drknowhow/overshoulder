@@ -848,7 +848,7 @@ def test_a_press_that_waited_for_the_person_is_judged_again(tmp_path, action):
             return "clicked"
         return perform
 
-    with pytest.raises(E.TargetChanged, match="changed while the action waited for the person"):
+    with pytest.raises(E.TargetChanged, match="changed since it was checked"):
         g.run(token, lease_id, action, change(pressed=["Bold", "Delete all"]), **ends)
     assert asked == [] and seen["forward"] == []
     g, token, lease_id, _ = _borrow_gateway(tmp_path / "2", [1.0, 1.0, 6.0])
@@ -866,7 +866,7 @@ def test_the_drop_point_of_a_drag_that_waited_is_judged_again_too(tmp_path):
         there[:] = ["Delete all"]
         real(p)
 
-    with pytest.raises(E.TargetChanged, match="changed while the action waited for the person"):
+    with pytest.raises(E.TargetChanged, match="changed since it was checked"):
         g.run(token, lease_id, "drag", perform, target=Target("point", x=5, y=5),
               to_target=Target("point", x=80, y=5))
     assert seen["forward"] == []

@@ -28,7 +28,8 @@ Nothing is done twice. The next rung is tried only when the one before it reache
 no such pattern, or the window takes no such message. Once something was sent, a missing answer or an effect
 that does not show is told to the agent, which looks and decides (_send). Text that does not show may have
 arrived all the same: a message field empties itself when it sends. An app that is not answering is sent
-nothing: it would take it when it wakes, on whatever is there by then.
+nothing: it would take it when it wakes, on whatever is there by then. Nor is anything sent to a control or
+window that is disabled. Windows keeps a person's mouse and keys away from it, but lets messages through.
 
 An app's profile may change the order of the background rungs (order=, from hints.order): a method that
 keeps failing in that app is tried after the others. It never adds, removes or skips a rung, and real
@@ -60,6 +61,7 @@ from overshoulder.gateway.errors import (
     TargetChanged,
     TargetStale,
     TypingMismatch,
+    Unavailable,
 )
 
 METHODS = ("auto", "background", "input")
@@ -130,16 +132,21 @@ class Ladder:
         with guard:
             return fn()
 
-    def _send(self, name: str, hwnd: int, fn):
-        """Run one background method on a window, once, after the gateway's checks. _NotSent means that it
-        reached nothing. If something went out and nothing says what became of it, NoAnswer ends the action."""
+    def _send(self, name: str, hwnd: int, fn, control: int = 0):
+        """Run one background method on a window, or on a control in it that is a window too, once, after the
+        gateway's checks. _NotSent means that it reached nothing. If something went out and nothing says what became
+        of it, NoAnswer ends the action, and so does Unavailable, where a person's mouse and keys get no further."""
         if not self._answers(hwnd, bg.ANSWER_S):
             raise AppBusy(f"it has not answered for {bg.ANSWER_S:g} s")
         self._gate()
         try:
+            bg.require_open(control or hwnd)
             result = self._guarded(hwnd, fn)
         except (GatewayError, ValueError):  # stopped on the way, or a value the control can't take
             raise
+        except bg.Unavailable as e:
+            self._attempt(name, False, "unavailable")
+            raise Unavailable(f"{name}: not done: {e}") from e
         except bg.NoAnswer as e:
             if not w.is_window(hwnd):
                 return None  # it closed its window, which is an answer
@@ -269,20 +276,20 @@ class Ladder:
 
     def _rungs(self, el, rungs: list[str]) -> Outcome | None:
         """Try a Win32 button message and UIA patterns in turn; None if the control took none of them."""
+        native = self._native(el)
         for name in self._ordered(rungs):
             if name == "button_message":  # a background press that leaves the foreground alone
-                native = self._native(el)
                 if self.method == "input" or not native or not bg.is_button(native):
                     continue
                 self.p["background_target"](native)
-                hwnd, fn = bg.root_of(native) or native, lambda n=native: self._press_button(el, n)
+                hwnd, fn = bg.root_of(native) or native, lambda: self._press_button(el, native)
             elif name == "uia_invoke" and uia.takes_a_click(el):
                 continue
             else:
                 pattern = getattr(uia, PATTERNS[name])  # looked up per call, so a patched uia function is used
                 hwnd, fn = self._window(el), lambda f=pattern: f(el)
             try:
-                self._send(name, hwnd, fn)
+                self._send(name, hwnd, fn, native)
             except _NotSent:
                 continue
             self._attempt(name, True)
@@ -291,11 +298,16 @@ class Ladder:
 
     def _press_button(self, el, hwnd: int) -> None:
         """Windows' own buttons take the focus when they get the message, as from a click. Those of a toolkit such as
-        WinForms leave that out, so they get it first; except a radio button, which presses itself with it."""
-        kind = getattr(getattr(el, "info", None), "control_type", None) or ""
-        if w.class_name(hwnd).lower() != "button" and kind.lower() != "radiobutton" and bg.give_focus(hwnd):
-            self._gate()  # the app had time to change something
-        bg.click_button(hwnd)
+        WinForms leave that out, so they get it first."""
+        cls, press = w.class_name(hwnd).lower(), bg.click_button
+        if cls != "button" and bg.give_focus(hwnd):
+            self._gate()  # the app has checked and stored what was typed, and may have changed the button with that
+            if judge := self.p.get("judge"):
+                judge()
+            bg.require_open(hwnd)
+            if cls.startswith("windowsforms10.button.") and getattr(el.info, "control_type", None) == "Button":
+                press = uia.default_action
+        press(hwnd)
 
     def invoke(self, el, target=None) -> Outcome:
         done = self._rungs(el, ["button_message", "uia_invoke", "uia_toggle", "uia_select"])
@@ -333,7 +345,7 @@ class Ladder:
             region = Rect(x - REGION, y - REGION, x + REGION, y + REGION)
             before = capture.window_image(top, region)
             try:
-                self._send("posted_click", top, lambda: bg.post_click(top, x, y, button, count))
+                self._send("posted_click", top, lambda: bg.post_click(top, x, y, button, count), self._native(el))
                 return self._posted("posted_click", top, region, before)
             except _NotSent as e:
                 self._no_background_left(str(e))
@@ -449,7 +461,7 @@ class Ladder:
         for name in self._ordered(["replace_selection", "posted_chars"] if one_message else ["posted_chars"]):
             root = bg.root_of(hwnd) or hwnd
             try:
-                self._send(name, root, lambda n=name: send(n))
+                self._send(name, root, lambda n=name: send(n), hwnd)
             except _NotSent as e:
                 why = str(e)
                 continue
@@ -529,7 +541,7 @@ class Ladder:
                         continue
                 hwnd, fn = self._window(el), lambda f=setter, a=arg: f(el, a)
             try:
-                self._send(name, hwnd, fn)
+                self._send(name, hwnd, fn, native)
             except _NotSent:
                 continue
             self._attempt(name, True)
@@ -549,7 +561,7 @@ class Ladder:
                 bg.post_hotkey(hwnd, combo)
 
             try:
-                self._send("posted_keys", bg.root_of(hwnd) or hwnd, send)
+                self._send("posted_keys", bg.root_of(hwnd) or hwnd, send, hwnd)
                 self._attempt("posted_keys", True)
                 self.out.note = f"posted to the app's own thread; nothing says whether it did anything. {LOOK_FIRST}"
                 return self._done("posted_keys")
