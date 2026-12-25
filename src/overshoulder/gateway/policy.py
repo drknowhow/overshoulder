@@ -261,6 +261,11 @@ def is_affirmative(name: str) -> bool:
     return bool(name) and bool(_AFFIRMATIVE.search(name.replace("&", "")))
 
 
+def decides(name: str) -> bool:
+    """Whether a button of this name does something that can't be taken back, or says yes to what is asked."""
+    return is_affirmative(name) or bool(_FINAL.search(name.replace("&", "")))
+
+
 def dialog_reason(action: str, button: str, dialog_text: str | None) -> str | None:
     """Why pressing a dialog's OK or Yes needs approval: the dialog's own text names something
     consequential ("Delete 3 files?", "Replace the existing file?"). dialog_text None means the window

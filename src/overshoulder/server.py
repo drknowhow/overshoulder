@@ -101,7 +101,8 @@ INSTRUCTIONS = """Overshoulder lets you see and operate desktop apps on this Win
    may also have set such limits for you (take_scope shows them). A narrowed refusal names
    the limit and who set it.
 8. If you need the person to do something (sign in, approve, finish a form), don't ask them to tell you
-   when they're done: wait_for() the window/control/file change that shows it is done.
+   when they're done: wait_for() the window/control/file change that shows it is done. mark(session, kind,
+   ref) shows them where: a box, arrow, note, number or spotlight on their live screen.
 9. Tutorials: record_start, do the task, record_stop (renders it). While recording, redact(session, ref) hides a
    secret in every frame. Afterwards annotate(recording) to add arrows, boxes, labels, redactions,
    captions or narration text, then render(recording) again; both work after release_scope too.
@@ -422,6 +423,24 @@ class Daemon:
             return await scoped(ctx, session, lambda token, lease: d.svc.act(
                 token, lease, action, ref=ref, x=x, y=y, text=text, combo=combo, value=value,
                 expect=expect, method=method, to_ref=to_ref, to_x=to_x, to_y=to_y))
+
+        @mcp.tool()
+        async def mark(ctx: Context, session: str, kind: str, ref: str | None = None, x: int | None = None,
+                       y: int | None = None, to_x: int | None = None, to_y: int | None = None,
+                       text: str | None = None, number: int | None = None, id: str | None = None) -> dict:
+            """Show the person something in your window, live on their screen. kind: "box", "arrow", "text", "number"
+            (number=1, 2... for steps) or "spotlight" (dims the rest of the window). Put it on a control (ref: it
+            follows that) or at x/y screen pixels; a box or spotlight at a place goes from x/y to to_x/to_y. text: a
+            note beside it, up to 80 characters; it carries your name. Clicks go through marks, and your screenshots
+            and recordings don't show them; a recording keeps them as items of its layer.
+            You may have 5. Each lasts two minutes, or until its control is gone. kind "clear" takes one away (id), or
+            all. The person is asked once before your first one, also if you only watch or look. None goes near a
+            button that decides something, such as Pay, Send or Yes (mark_refused). shown tells whether they can see
+            it now, and why not. A mark presses nothing: to know that they did what you showed them, wait_for() it."""
+            if kind == "clear":
+                return await scoped(ctx, session, lambda token, lease: d.svc.unmark(token, lease, id))
+            return await scoped(ctx, session, lambda token, lease: d.svc.mark(
+                token, lease, kind, ref=ref, x=x, y=y, to_x=to_x, to_y=to_y, text=text or "", number=number))
 
         @mcp.tool()
         async def record_start(ctx: Context, session: str, fps: int = 10, name: str = "") -> dict:

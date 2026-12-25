@@ -66,6 +66,11 @@ class NotYourTurn(GatewayError):
         super().__init__(message)
 
 
+class MarkRefused(GatewayError):
+    """A mark can't be shown there: no room for it, too close to a button that decides something, or too many."""
+    code = "mark_refused"
+
+
 class Denied(GatewayError):
     """A hard deny: secure desktop, elevated window, password field. No grant unlocks these."""
     code = "denied"

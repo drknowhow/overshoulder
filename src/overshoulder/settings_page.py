@@ -154,6 +154,9 @@ PAGE = """<!doctype html>
   <label class="row"><input type="checkbox" name="show_badge" {show_badge}>
     <span>Show a badge on each agent's window. It says what the agent does, and with "Take over" I have the window for
     myself until I hand it back</span></label>
+  <label class="row"><input type="checkbox" name="marks" {marks}>
+    <span>An agent may ask to show me things in its window with marks: boxes, arrows and short notes on my screen, which
+    clicks go through</span></label>
 </section>
 <section>
   <h2>Finding controls</h2>
@@ -457,6 +460,7 @@ def render_page(s: st.Settings, form_token: str, clients: list[str], logs: str, 
         min_idle_s=st.MIN_BORROW_IDLE_S,
         ocr_enabled="checked" if s.ocr_enabled else "",
         yield_window="checked" if s.yield_window else "", show_badge="checked" if s.show_badge else "",
+        marks="checked" if s.marks else "",
         max_agents=s.max_agents, most_agents=st.MAX_AGENTS,
         vision_modes=vision_modes,
         vision_local_model=html.escape(s.vision_local_model),
@@ -511,6 +515,7 @@ def settings_from_form(form, current: st.Settings | None = None) -> st.Settings:
         borrow_idle_s=num("borrow_idle_s", st.MIN_BORROW_IDLE_S),
         ocr_enabled=form.get("ocr_enabled") == "on",
         yield_window=form.get("yield_window") == "on", show_badge=form.get("show_badge") == "on",
+        marks=form.get("marks") == "on",
         max_agents=num("max_agents", current.max_agents),
         vision_mode=str(form.get("vision_mode", current.vision_mode)),
         vision_local_url=str(form.get("vision_local_url", current.vision_local_url)),
