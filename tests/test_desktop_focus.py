@@ -259,9 +259,16 @@ def test_three_agents_type_at_once_while_they_type(desk, tmp_path):
     desk.lease = svc.acquire(desk.token, f"window:{desk.app.hwnd['main']}")["lease_id"]
 
 
+@contextlib.contextmanager
+def canvas_app():
+    with Win32App("canvas") as app:
+        time.sleep(1.5)  # a window that has just opened can miss a stroke
+        yield app
+
+
 def strokes_in(app, count):
     """What the pen did in the canvas app, each kind once: ["down", "move", "up"] is a whole stroke. count: how many
-    strokes it waits for, as an app can take its first one late."""
+    strokes it waits for."""
     time.sleep(0.2)
     end = time.time() + 5
     while True:
@@ -273,7 +280,7 @@ def strokes_in(app, count):
 
 def test_an_agent_draws_with_its_own_pen_while_they_type(desk):
     """A canvas such as Paint's takes no mouse messages. A pen press brings its window in front, as a click does."""
-    with Win32App("canvas") as app:
+    with canvas_app() as app:
         desk.work_in(app)
         desk.back()
         r, at = w.window_rect(app.hwnd["canvas"]), cursor()
@@ -292,7 +299,7 @@ def test_an_agent_draws_with_its_own_pen_while_they_type(desk):
 
 
 def test_the_pen_does_not_draw_in_a_window_that_covers_the_canvas(desk):
-    with Win32App("canvas") as app:
+    with canvas_app() as app:
         desk.work_in(app)
         r = w.window_rect(app.hwnd["canvas"])
         desk.back()
@@ -310,7 +317,7 @@ def test_a_stroke_that_is_stopped_is_canceled_in_the_app(desk):
         if len(asked) > 5:
             raise GatewayError("stopped")
 
-    with Win32App("canvas") as app:
+    with canvas_app() as app:
         r = w.window_rect(app.hwnd["canvas"])
         with pytest.raises(GatewayError, match="stopped"):
             pen.drag(app.hwnd["main"], r.left + 30, r.top + 30, r.left + 130, r.top + 90, abort=stop)
@@ -318,7 +325,7 @@ def test_a_stroke_that_is_stopped_is_canceled_in_the_app(desk):
 
 
 def test_the_agents_pen_is_not_taken_for_the_person(desk):
-    with Win32App("canvas") as app:
+    with canvas_app() as app:
         r = w.window_rect(app.hwnd["canvas"])
         time.sleep(1.0)
         idle = inp.person_idle_s()

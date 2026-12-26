@@ -37,7 +37,7 @@ win32app.py jumper
                          everything"; a text field
 
 win32app.py canvas
-    main window          a canvas that only a pen draws on, in a window of the class that WinUI 3 apps such as Paint
+    main window          a canvas that only a pen marks, in a window of the class that WinUI 3 apps such as Paint
                          have. It says "pen down X Y", "pen move X Y", "pen up X Y" or "pen canceled X Y", and "mouse"
                          for a mouse button
 
@@ -66,9 +66,6 @@ WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.L
 user32.CallWindowProcW.restype = ctypes.c_ssize_t
 user32.CallWindowProcW.argtypes = [ctypes.c_void_p, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
 user32.DestroyWindow.argtypes = [wt.HWND]
-user32.GetDC.argtypes, user32.GetDC.restype = [wt.HWND], wt.HDC
-user32.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
-user32.FillRect.argtypes = [wt.HDC, wt.LPVOID, wt.HANDLE]
 user32.ScreenToClient.argtypes = [wt.HWND, wt.LPVOID]
 user32.SetWindowLongPtrW.restype = ctypes.c_void_p
 user32.SetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int, WNDPROC]
@@ -397,10 +394,9 @@ def canvas() -> dict:
             return user32.DefWindowProcW(hwnd, msg, wp, lp)
         at = wt.POINT(ctypes.c_short(lp & 0xFFFF).value, ctypes.c_short(lp >> 16 & 0xFFFF).value)
         say(f"pen {'canceled' if wp >> 16 & 0x8000 else names[msg]} {at.x} {at.y}")
-        user32.ScreenToClient(hwnd, ctypes.byref(at))
-        dc = user32.GetDC(hwnd)
-        user32.FillRect(dc, ctypes.byref(wt.RECT(at.x - 9, at.y - 9, at.x + 9, at.y + 9)), 9)  # COLOR_WINDOWTEXT + 1
-        user32.ReleaseDC(hwnd, dc)
+        if msg == 0x0247:  # a black square where it ends, as a control, which is in every picture of the window
+            user32.ScreenToClient(hwnd, ctypes.byref(at))
+            child(hwnd, "Static", "", at.x - 15, at.y - 15, 30, 30, style=4)  # SS_BLACKRECT
         return 0
 
     cls = "Microsoft.UI.Content.DesktopChildSiteBridge"

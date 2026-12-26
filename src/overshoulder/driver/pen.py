@@ -9,7 +9,8 @@ window: a pen press brings its window in front, as a click does, and up to 201 o
 WS_EX_NOACTIVATE on the window during the stroke it stayed behind, and none did.
 
 The pen lands on whatever is on top at a point, so the window must not be covered there. A pen cannot reach a window
-on another desktop either.
+on another desktop either. A window that has just opened can miss a stroke: 9 of 12 right after it showed, none of 12
+when it had been open 1.5 s longer.
 """
 
 from __future__ import annotations
