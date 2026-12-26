@@ -8,28 +8,38 @@
 <p align="center"><b>Your agent works in its window. Your desk stays yours.</b></p>
 
 <p align="center">
+  <a href="https://pypi.org/project/overshoulder/"><img alt="Version on PyPI" src="https://img.shields.io/pypi/v/overshoulder?color=2563eb"></a>
   <img alt="Platform: Windows 10/11" src="https://img.shields.io/badge/platform-Windows%2010%2F11-2563eb">
   <img alt="Protocol: MCP" src="https://img.shields.io/badge/protocol-MCP-111827">
-  <img alt="Status: phase 6" src="https://img.shields.io/badge/status-phase%206-f5a623">
   <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-22c55e">
 </p>
 
-A desktop hand for AI agents on Windows. An agent leases one window (or a whole screen), sees its
-controls, clicks and types inside it, and can record what it did as a tutorial with numbered steps.
-Any agent that speaks MCP can use it: Claude Code, Codex, Gemini CLI, or a plain script.
+Overshoulder is an MCP server that lets AI agents work in your Windows apps while you go on using the PC. An agent
+takes one window (or a whole screen), sees its controls, and clicks and types inside it in the background. Your
+cursor and your keyboard stay yours. Any agent that speaks MCP can use it: Claude Code, Codex, Gemini CLI, or a
+plain script.
 
-![Calculator tutorial made by an agent](https://raw.githubusercontent.com/drknowhow/overshoulder/main/docs/demo/calculator-tip/contact-sheet.png)
+![A person types a letter while two agents fill in forms in their own windows; one agent marks three controls on the screen, and the person takes a window over and hands it back](https://raw.githubusercontent.com/drknowhow/overshoulder/main/docs/demo/side-by-side/demo.gif)
 
-*An agent recorded this on its own, through MCP: "How to work out a 15% tip on a $48.50 bill in
-Windows Calculator". Video, step images and `steps.md` are in [docs/demo/calculator-tip](https://github.com/drknowhow/overshoulder/tree/main/docs/demo/calculator-tip).*
+*Recorded in one take on a Windows desktop. The letter, the mouse and the agents' steps are scripted, and everything
+the agents do goes through Overshoulder. The [video](https://github.com/drknowhow/overshoulder/blob/main/docs/demo/side-by-side/demo.mp4)
+is sharper, and [docs/demo/side-by-side](https://github.com/drknowhow/overshoulder/tree/main/docs/demo/side-by-side)
+tells how it was made.*
 
-Agents work on their window in the background, so the person at the desk keeps their own cursor and
-keyboard. See [Working beside you](#working-beside-you).
+- **Beside you.** Agents work behind your window. Your mouse and keyboard are the last resort, and you choose whether an
+  agent may borrow them at all ([Working beside you](#working-beside-you)).
+- **Several at once.** Up to four agents work side by side, each in a window of its own, or share one: one acts, the
+  others watch.
+- **Yours at a click.** Each agent's window has a badge. *Take over* stops the agent and gives you the window, and *Hand
+  back* lets it go on. Ctrl+Alt+P stops all of them.
+- **Marks on your screen.** An agent can point things out with boxes, arrows, numbers and notes, once you have said yes.
+- **A live view.** After a step, an agent hears what changed in its window, and can wait for the next change.
+- **Tutorials.** An agent can record its work as a video with numbered steps and captions ([Tutorials](#tutorials)).
+- **What agents learn stays.** It goes into a profile of the app, for the next agent. People share profiles at
+  [overshoulder.yepgent.com](https://overshoulder.yepgent.com) ([Sharing a profile](#sharing-a-profile)).
 
-What agents learn about an app goes into its profile, and people share profiles at
-[overshoulder.yepgent.com](https://overshoulder.yepgent.com). See [Sharing a profile](#sharing-a-profile).
-
-Status: phase 6. Windows 10/11 only.
+Windows 10 and 11 only. [What changed in each version](https://github.com/drknowhow/overshoulder/blob/main/CHANGELOG.md)
+· [What it does not protect against](#what-this-does-not-protect-against) · [Limits](#limits)
 
 ## Install
 
@@ -574,7 +584,7 @@ a notification titled with the action, such as "Allow click on 'Send'?", with Al
 Allow then asks again: a second notification, "Confirm click on 'Send'?", has Cancel where Allow was
 and a button that names the control, "Confirm Send", beside it. Only that button approves. In
 testing, phone taps sometimes landed on the other button, so one stray tap can refuse an action but
-cannot approve one (see [Limits](#limits-phase-6)). A button
+cannot approve one (see [Limits](#limits)). A button
 posts the answer to a second, secret topic. The answer names that question's one-time id and carries
 an HMAC under a key that never leaves your PC, so a forged answer, or a copy of an answer to an
 earlier question, is ignored. When a question is answered anywhere or expires, its notification is
@@ -603,7 +613,12 @@ Overshoulder POSTs `{"type": "overshoulder.approval.closed", "id": "<id>", "outc
 
 ## Tutorials
 
-![Frames of a Notepad tutorial an agent recorded and annotated](https://raw.githubusercontent.com/drknowhow/overshoulder/main/docs/evidence/tutorial-annotate/contact-sheet.png)
+![Calculator tutorial made by an agent](https://raw.githubusercontent.com/drknowhow/overshoulder/main/docs/demo/calculator-tip/contact-sheet.png)
+
+*An agent recorded this on its own, through MCP: "How to work out a 15% tip on a $48.50 bill in Windows Calculator".
+Video, step images and `steps.md` are in [docs/demo/calculator-tip](https://github.com/drknowhow/overshoulder/tree/main/docs/demo/calculator-tip).
+In [docs/evidence/tutorial-annotate](https://github.com/drknowhow/overshoulder/tree/main/docs/evidence/tutorial-annotate), an agent
+adds notes to a Notepad tutorial afterwards.*
 
 `record_start` captures a clean video of the scope. `record_stop` renders it into `tutorial/` inside
 the recording's folder (`%LOCALAPPDATA%\Overshoulder\recordings\<stamp>-<name>`):
@@ -697,7 +712,7 @@ project matches `tutorial.mp4` frame for frame (on the Notepad example above, ev
 0.99 SSIM and 33 dB PSNR). If you save the project in Shotcut, the next render leaves it alone and
 writes `tutorial-2.mlt` with its media in `edit-2/`.
 
-## Limits (phase 6)
+## Limits
 
 - Windows only. Multi-monitor and mixed-DPI setups are untested; development used one 125% monitor.
 - Typing in the background was measured in Edge, Chrome, VS Code, a WebView2 window and a WPF window, not in Firefox or

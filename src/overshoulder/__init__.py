@@ -2,7 +2,7 @@
 
 import sys
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 if sys.platform == "win32":
     # pywinauto sets per-monitor v1 awareness when imported; claim v2 first so UIA rects, capture and
