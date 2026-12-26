@@ -403,16 +403,6 @@ def minimize(desk, app):
     desk.back()
 
 
-def in_the_taskbar(title):
-    """The middle of a window's button there."""
-    found = uia.walk(uia.ElementCache(), ctypes.windll.user32.FindWindowW("Shell_TrayWnd", None), max_nodes=600)
-    said = [uia.describe(e) for e in (found[0] if isinstance(found, tuple) else found)]
-    hits = [d["rect"] for d in said if title in d.get("name", "")]
-    assert hits, [(d.get("type"), d.get("name")) for d in said]
-    r = hits[0]
-    return [(r[0] + r[2]) // 2, (r[1] + r[3]) // 2]
-
-
 def until(what, timeout=5.0):
     end = time.time() + timeout
     while not what() and time.time() < end:
@@ -425,12 +415,13 @@ def test_an_agent_works_in_a_window_that_they_have_minimized(desk, maximized):
     with canvas_app() as app:
         top = app.hwnd["main"]
         desk.work_in(app)
+        beside_the_letter = w.window_rect(app.hwnd["canvas"])
         if maximized:
             bg.user32.ShowWindow(top, 3)
             time.sleep(0.5)
         r, style = w.window_rect(app.hwnd["canvas"]), w.user32.GetWindowLongW(top, w.GWL_EXSTYLE)
         minimize(desk, app)
-        with Seen(r) as seen:
+        with Seen(beside_the_letter) as seen:
             time.sleep(0.3)
             desk.hands.start(type=LETTER, gap=0.015)
             time.sleep(0.4)
@@ -463,7 +454,9 @@ def test_it_shows_as_soon_as_they_open_it(desk):
         minimize(desk, app)
         desk.svc.observe(desk.token, desk.lease)
         assert w.unseen(top) == w.OPEN
-        desk.hands.do(click=in_the_taskbar("Overshoulder canvas test"))
+        at = w.window_rect(desk.letter.hwnd["edit"])
+        desk.hands.do(click=[at.left + 100, at.top + 60])
+        desk.letter.order(f"open {top}")
         until(lambda: as_it_was(app, style))
         assert desk.front() == top
         assert w.window_at(r.left + 30, r.top + 30) == top

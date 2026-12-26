@@ -165,6 +165,9 @@ def main_proc(hwnd, msg, wp, lp):
     if msg == WM_APP + 2:
         user32.SetFocus(links[0])
         return 0
+    if msg == WM_APP + 3:  # as the taskbar does it: from the app in front, right after the person clicked there
+        user32.SetForegroundWindow(lp)
+        return 0
     if msg == 0x4E and ctypes.c_int.from_address(lp + 16).value in (-2, -4):  # WM_NOTIFY: NM_CLICK, NM_RETURN
         say("pressed the link")
     if msg == WM_SETFOCUS and hwnd in fields:
@@ -399,8 +402,6 @@ def canvas() -> dict:
             child(hwnd, "Static", "", at.x - 15, at.y - 15, 30, 30, style=4)  # SS_BLACKRECT
         return 0
 
-    # Else the taskbar has one button for all windows of Python.
-    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Overshoulder.CanvasTest")
     cls = "Microsoft.UI.Content.DesktopChildSiteBridge"
     register(cls, proc)
     main = user32.CreateWindowExW(0, "OvershoulderWin32Test", "Overshoulder canvas test", 0x00CF0000, 520, 400, 420,
@@ -439,6 +440,8 @@ def orders(main: int, thread: int) -> None:
             user32.PostMessageW(main, WM_APP + 1, 0, 0)
         elif line.startswith("focus link"):
             user32.PostMessageW(main, WM_APP + 2, 0, 0)
+        elif line.startswith("open "):
+            user32.PostMessageW(main, WM_APP + 3, 0, int(line.split()[1]))
     user32.PostThreadMessageW(thread, WM_QUIT, 0, 0)
 
 
