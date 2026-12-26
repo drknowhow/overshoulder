@@ -91,6 +91,13 @@ def test_a_double_click_is_two_taps(windows):
     assert fake.sent == [(5, 6, pen.DOWN), (5, 6, pen.UP)] * 2
 
 
+def test_a_window_that_comes_over_it_between_two_taps_gets_none(windows):
+    fake = windows(at=lambda x, y: TOP if len(fake.sent) < 2 else 0x99)
+    with pytest.raises(bg.NoAnswer, match="another window covers"):
+        pen.tap(TOP, 5, 6, count=2)
+    assert len(fake.sent) == 2 and (fake.style, fake.devices) == (ORDINARY, 0)
+
+
 def test_a_window_that_never_comes_in_front_keeps_that(windows):
     fake = windows(style=bg.WS_EX_NOACTIVATE)
     pen.tap(TOP, 5, 6)

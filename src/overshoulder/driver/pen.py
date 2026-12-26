@@ -43,6 +43,8 @@ WS_EX_APPWINDOW = 0x00040000
 STEPS, STEP_S = 20, 0.01
 SETTLE_S = 0.3  # how long after a stroke the app may still bring its window in front for it
 BUSY_S = 2.0  # how long a busy app is waited for before that
+COVERED = ("another window covers this one there, and the pen reaches only what can be seen; the person can move that "
+           "window away")
 
 
 class POINTER_INFO(ctypes.Structure):
@@ -132,6 +134,8 @@ def _pen(top: int, points: list[tuple[int, int]]) -> Iterator[Callable[[int, int
 
     def send(x: int, y: int, flags: int) -> None:
         nonlocal sent
+        if flags == DOWN and w.window_at(x, y) != top:  # the person may have moved one there since
+            raise NoAnswer(COVERED) if sent else BackgroundUnsupported(COVERED)
         info = POINTER_TYPE_INFO(type=PT_PEN)
         info.penInfo.pointerInfo.pointerType = PT_PEN
         info.penInfo.pointerInfo.pointerFlags = flags
@@ -147,8 +151,7 @@ def _pen(top: int, points: list[tuple[int, int]]) -> Iterator[Callable[[int, int
     try:
         with _stays_behind(top):
             if any(w.window_at(x, y) != top for x, y in points):
-                raise BackgroundUnsupported("another window covers this one there, and the pen reaches only what can "
-                                            "be seen; the person can move that window away")
+                raise BackgroundUnsupported(COVERED)
             try:
                 yield send
             except BaseException:
