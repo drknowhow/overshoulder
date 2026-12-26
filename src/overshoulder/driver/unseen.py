@@ -48,19 +48,14 @@ LAYERED, THROUGH, WS_EX_APPWINDOW = 0x80000, 0x20, 0x40000
 ALPHA, LWA_ALPHA = 1, 2
 HITTABLE_S, FRAMES = 0.1, 3  # both, at least: how long a window is on top before the press
 HELD_BUTTON_S = 3.0  # how long a mouse button that the person holds down is waited for
-OPENS_S, DRAWS_S = 2.0, 0.5  # how long a window may take to open, and then to draw
+OPENS_S, AGAIN_S = 4.0, 0.5  # how long a window may take to open, and when it is asked again
+DRAWS_S, READY_S = 0.5, 1.5  # how long after that it is looked at, and a pen used in it (pen.py)
 LOOK_S = 0.05
 GW_HWNDPREV, GW_OWNER = 3, 4
 HWND_TOPMOST, HWND_NOTOPMOST, HWND_BOTTOM = -1, -2, 1
 KEEP = 0x1 | 0x2 | 0x10  # no size, no move, not activated
-SW_SHOWNOACTIVATE, SW_MAXIMIZE, SW_SHOWMINNOACTIVE = 4, 3, 7
-WPF_RESTORETOMAXIMIZED = 0x2
+SW_SHOWNOACTIVATE, SW_SHOWMINNOACTIVE = 4, 7
 COVERED = "another window covers this one there, and "
-
-
-class WINDOWPLACEMENT(ctypes.Structure):
-    _fields_ = [("length", wt.UINT), ("flags", wt.UINT), ("showCmd", wt.UINT), ("min", wt.POINT), ("max", wt.POINT),
-                ("normal", wt.RECT)]
 
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -76,7 +71,6 @@ user32.SetLayeredWindowAttributes.argtypes = [wt.HWND, wt.DWORD, ctypes.c_ubyte,
 user32.ShowWindowAsync.argtypes = [wt.HWND, ctypes.c_int]
 user32.SetPropW.argtypes = [wt.HWND, wt.LPCWSTR, wt.HANDLE]
 user32.RemovePropW.argtypes = [wt.HWND, wt.LPCWSTR]
-user32.GetWindowPlacement.argtypes = user32.SetWindowPlacement.argtypes = [wt.HWND, ctypes.POINTER(WINDOWPLACEMENT)]
 
 
 def _style(hwnd: int, on: int = 0, off: int = 0) -> int:
@@ -138,8 +132,7 @@ def press(top: int, x: int, y: int, down: Callable[[], None]) -> None:
                                     "open, and is none itself")
     if w.is_cloaked(top):
         raise BackgroundUnsupported("the pen doesn't reach a window on another desktop")
-    kept = w.unseen(top) == w.OPEN
-    if user32.GetWindowLongPtrW(top, GWL_EXSTYLE) & LAYERED and not kept:
+    if user32.GetWindowLongPtrW(top, GWL_EXSTYLE) & LAYERED and not w.unseen(top):
         raise BackgroundUnsupported(COVERED + "its app draws it in a way that the pen can't be let through to")
     if not w.window_rect(top).contains(x, y):
         raise BackgroundUnsupported("this point is not in the window any more")
@@ -148,10 +141,11 @@ def press(top: int, x: int, y: int, down: Callable[[], None]) -> None:
         if time.monotonic() > end:
             raise BackgroundUnsupported("the person holds a mouse button down")
         time.sleep(0.005)
-    with HeldClicks() as clicks:
+    WINDOWS.wait_ready(top)
+    with WINDOWS.lock, HeldClicks() as clicks:  # the lock: it is not to show in the middle of this
         if not clicks.ok:
             raise BackgroundUnsupported(COVERED + "Windows doesn't let us keep the person's clicks out of it")
-        under, front = _above(top), w.foreground()
+        kept, under, front = w.unseen(top) == w.OPEN, _above(top), w.foreground()
         WINDOWS.note(top, lifted=True)
         try:
             if not kept:
@@ -216,14 +210,14 @@ class Windows:
 
     def __init__(self, path: Path | None = None):
         self.path = path
-        self._lock = threading.RLock()
-        self._open: dict[int, bool] = {}  # and whether the person will find it maximized
+        self.lock = threading.RLock()
+        self._open: dict[int, float] = {}  # and since when, on time.monotonic()'s clock
         self._lifted: set[int] = set()
         self._watch: threading.Thread | None = None
 
     def open(self, hwnd: int) -> bool:
         """Open a window that is minimized, for agents only. Returns whether it is open like that now."""
-        with self._lock:
+        with self.lock:
             if not user32.IsIconic(hwnd):
                 return hwnd in self._open
             if _is_busy(hwnd):
@@ -231,13 +225,15 @@ class Windows:
             if hwnd not in self._open:
                 if user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & LAYERED:
                     return False  # its app does that itself, and then it can't be made transparent
-                self._open[hwnd] = bool(_placement(hwnd).flags & WPF_RESTORETOMAXIMIZED)
+                self._open[hwnd] = 0.0
                 self.note(hwnd, lifted=False)
             try:
                 self._show_to_agents(hwnd)
             except BackgroundUnsupported:
-                self._give_up(hwnd)
+                self.close(hwnd)
                 return False
+            self._open[hwnd] = time.monotonic()
+            time.sleep(DRAWS_S)
             if self._watch is None or not self._watch.is_alive():
                 self._watch = threading.Thread(target=self._look, name="overshoulder-unseen", daemon=True)
                 self._watch.start()
@@ -250,36 +246,33 @@ class Windows:
             raise BackgroundUnsupported("its window can't be made transparent")
         with bg.ForegroundGuard(hwnd, None), stays_behind(hwnd):
             bg._take_turn()  # now the app did not get the last input, and may not come in front
-            user32.ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE)
-            end = time.monotonic() + OPENS_S
-            while user32.IsIconic(hwnd):
-                if time.monotonic() > end:
-                    raise BackgroundUnsupported("its window doesn't open")
-                time.sleep(0.01)
+            if not _until_iconic(hwnd, False, SW_SHOWNOACTIVATE):  # as large as the screen if it was
+                raise BackgroundUnsupported("its window doesn't open")
             _place(hwnd, HWND_BOTTOM)
-            time.sleep(DRAWS_S)
+
+    def wait_ready(self, hwnd: int) -> None:
+        """An app can miss what a pen does right after its window has opened."""
+        since = self._open.get(hwnd)
+        if since is not None:
+            time.sleep(max(0.0, since + READY_S - time.monotonic()))
 
     def show(self, hwnd: int) -> None:
         """The person opened it, or their mouse is needed there: from now on it is a window like any other."""
-        with self._lock:
+        with self.lock:
             if hwnd not in self._open:
                 return
-            maximized = self._open.pop(hwnd)
+            del self._open[hwnd]
             if w.is_window(hwnd):
                 _opaque(hwnd)
-                if maximized and not user32.IsIconic(hwnd):
-                    user32.ShowWindowAsync(hwnd, SW_MAXIMIZE)
             self.note(hwnd, lifted=False)
 
     def close(self, hwnd: int) -> None:
         """The agents are done with it: it is minimized again, as the person left it."""
-        with self._lock:
+        with self.lock:
             if hwnd in self._open:
-                self._give_up(hwnd)
-
-    def _give_up(self, hwnd: int) -> None:
-        _minimize(hwnd, self._open.pop(hwnd))
-        self.note(hwnd, lifted=False)
+                del self._open[hwnd]
+                _minimize(hwnd)
+                self.note(hwnd, lifted=False)
 
     def _look(self) -> None:
         """Whether the person has opened one of them, from the taskbar for example: then it comes in front. An app that
@@ -287,7 +280,7 @@ class Windows:
         last = 0
         while True:
             time.sleep(LOOK_S)
-            with self._lock:
+            with self.lock:
                 if not self._open:
                     self._watch = None
                     return
@@ -304,11 +297,11 @@ class Windows:
                 last = top
 
     def note(self, hwnd: int, lifted: bool) -> None:
-        with self._lock:
+        with self.lock:
             (self._lifted.add if lifted else self._lifted.discard)(hwnd)
             if self.path is None:
                 return
-            changed = [{"hwnd": h, "pid": w.pid_of(h), "open": h in self._open, "maximized": self._open.get(h, False)}
+            changed = [{"hwnd": h, "pid": w.pid_of(h), "open": h in self._open}
                        for h in {*self._open, *self._lifted}]
             with contextlib.suppress(OSError):  # it is needed only if this process ends right now
                 if changed:
@@ -320,19 +313,24 @@ class Windows:
 WINDOWS = Windows()
 
 
-def _placement(hwnd: int) -> WINDOWPLACEMENT:
-    place = WINDOWPLACEMENT(ctypes.sizeof(WINDOWPLACEMENT))
-    user32.GetWindowPlacement(hwnd, ctypes.byref(place))
-    return place
+def _until_iconic(hwnd: int, iconic: bool, how: int) -> bool:
+    """Ask an app to show its window like this until it is minimized, or no longer. Whether it is in time."""
+    end, again = time.monotonic() + OPENS_S, 0.0
+    while bool(user32.IsIconic(hwnd)) != iconic:
+        now = time.monotonic()
+        if now > end:
+            return False
+        if now >= again:
+            user32.ShowWindowAsync(hwnd, how)
+            again = now + AGAIN_S
+        time.sleep(0.01)
+    return True
 
 
-def _minimize(hwnd: int, maximized: bool) -> None:
+def _minimize(hwnd: int) -> None:
     if not w.is_window(hwnd):
         return
-    if not user32.IsIconic(hwnd) and not _is_busy(hwnd):
-        place = _placement(hwnd)
-        place.showCmd, place.flags = SW_SHOWMINNOACTIVE, WPF_RESTORETOMAXIMIZED * maximized
-        user32.SetWindowPlacement(hwnd, ctypes.byref(place))
+    if not user32.IsIconic(hwnd) and _until_iconic(hwnd, True, SW_SHOWMINNOACTIVE):
         time.sleep(0.3)  # Windows shows how it shrinks
     _opaque(hwnd)
 
@@ -341,8 +339,7 @@ def put_back(path: Path) -> int:
     """For the watchdog: undo what a gateway that has ended left changed. Returns in how many windows."""
     try:
         note = json.loads(path.read_text(encoding="utf-8"))
-        gateway, changed = int(note["gateway"]), [(int(x["hwnd"]), int(x["pid"]), x["open"], x["maximized"])
-                                                  for x in note["windows"]]
+        gateway, changed = int(note["gateway"]), [(int(x["hwnd"]), int(x["pid"]), x["open"]) for x in note["windows"]]
     except (OSError, ValueError, KeyError, TypeError):  # there is none, or the gateway ended while it wrote it
         return 0
     if w.is_running(gateway):
@@ -350,13 +347,13 @@ def put_back(path: Path) -> int:
     with contextlib.suppress(OSError):
         path.unlink()
     done = 0
-    for hwnd, pid, was_open, maximized in changed:
+    for hwnd, pid, was_open in changed:
         if not w.is_window(hwnd) or w.pid_of(hwnd) != pid:
             continue
         done += 1
         if was_open:
             _place(hwnd, HWND_NOTOPMOST)
-            _minimize(hwnd, maximized)
+            _minimize(hwnd)
         else:
             _put_under(hwnd, 0, 0)
             _opaque(hwnd, WS_EX_NOACTIVATE)

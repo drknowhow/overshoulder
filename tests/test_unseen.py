@@ -11,8 +11,8 @@ import pytest
 if sys.platform != "win32":
     pytest.skip("Windows-only driver", allow_module_level=True)
 
+from overshoulder.driver import acts, overlay, person, unseen  # noqa: E402
 from overshoulder.driver import background as bg  # noqa: E402
-from overshoulder.driver import overlay, person, unseen  # noqa: E402
 from overshoulder.driver import windows as w  # noqa: E402
 
 APP, OTHER, THEIRS, PINNED = 0x10, 0x20, 0x30, 0x40
@@ -28,7 +28,7 @@ class Desk:
         self.order = [PINNED, THEIRS, OTHER, APP]
         self.style = {PINNED: ORDINARY | TOPMOST, THEIRS: ORDINARY, OTHER: ORDINARY, APP: ORDINARY}
         self.alpha, self.props, self.iconic, self.placed = {}, {}, set(), []
-        self.front, self.pid, self.maximized, self.buttons, self.opens = THEIRS, 700, False, 0, True
+        self.front, self.pid, self.buttons, self.opens = THEIRS, 700, 0, 1  # opens: when asked that many times
         self.happens = lambda: None  # what happens while the window is lifted
         self.seen = []
 
@@ -71,22 +71,17 @@ class Desk:
         return 1
 
     def ShowWindowAsync(self, h, how):
-        if self.opens:
-            self.iconic.discard(h)
         self.placed.append(how)
+        if how == unseen.SW_SHOWMINNOACTIVE:
+            self.iconic.add(h)
+        elif len(self.placed) >= self.opens:
+            self.iconic.discard(h)
 
     def SetPropW(self, h, name, value):
         self.props[h] = value
 
     def RemovePropW(self, h, name):
         self.props.pop(h, None)
-
-    def GetWindowPlacement(self, h, place):
-        place._obj.flags = unseen.WPF_RESTORETOMAXIMIZED * self.maximized
-
-    def SetWindowPlacement(self, h, place):
-        self.placed.append((place._obj.showCmd, place._obj.flags))
-        self.iconic.add(h)
 
     def GetAsyncKeyState(self, _):
         self.buttons -= self.buttons > 0
@@ -129,7 +124,7 @@ def desk(monkeypatch, tmp_path):
     monkeypatch.setattr(unseen, "_frames", d.drawn)
     monkeypatch.setattr(unseen, "_is_busy", lambda h: False)
     monkeypatch.setattr(unseen, "WINDOWS", unseen.Windows(tmp_path / unseen.UNSEEN_FILE))
-    for name in ("HITTABLE_S", "DRAWS_S"):
+    for name in ("HITTABLE_S", "DRAWS_S", "READY_S", "AGAIN_S"):
         monkeypatch.setattr(unseen, name, 0.0)
     monkeypatch.setattr(unseen, "OPENS_S", 0.05)
     monkeypatch.setattr(unseen, "HELD_BUTTON_S", 0.05)
@@ -241,15 +236,14 @@ def small(desk, monkeypatch):
 
 
 def test_a_minimized_window_opens_for_agents_only_and_is_minimized_again(small):
-    small.maximized = True
     assert unseen.WINDOWS.open(APP)
     assert APP not in small.iconic and small.order[-1] == APP and small.placed == [unseen.SW_SHOWNOACTIVATE]
     assert (small.alpha[APP], small.props[APP]) == (1, w.OPEN)
     assert small.style[APP] == ORDINARY | unseen.LAYERED | unseen.THROUGH
-    assert noted()["windows"] == [{"hwnd": APP, "pid": 700, "open": True, "maximized": True}]
+    assert noted()["windows"] == [{"hwnd": APP, "pid": 700, "open": True}]
     assert unseen.WINDOWS.open(APP) and len(small.placed) == 1  # it is open
     unseen.WINDOWS.close(APP)
-    assert small.placed[1:] == [(unseen.SW_SHOWMINNOACTIVE, unseen.WPF_RESTORETOMAXIMIZED)]
+    assert small.placed[1:] == [unseen.SW_SHOWMINNOACTIVE]
     assert APP in small.iconic and small.quiet() and noted() is None
     unseen.WINDOWS.close(APP)
     assert len(small.placed) == 2
@@ -269,8 +263,23 @@ def test_a_press_in_one_leaves_it_out_of_sight(small):
     assert noted()["windows"][0]["open"]
 
 
+def test_an_app_that_misses_the_first_call_is_asked_again(small):
+    small.opens = 3
+    assert unseen.WINDOWS.open(APP) and small.placed == [unseen.SW_SHOWNOACTIVATE] * 3
+
+
+def test_a_pen_waits_until_a_window_that_has_just_opened_is_ready(small, monkeypatch):
+    monkeypatch.setattr(unseen, "READY_S", 0.3)
+    unseen.WINDOWS.open(APP)
+    pressed = []
+    begun = unseen.time.monotonic()
+    unseen.press(APP, *AT, lambda: pressed.append(unseen.time.monotonic() - begun))
+    unseen.press(APP, *AT, lambda: pressed.append(unseen.time.monotonic() - begun))
+    assert 0.25 < pressed[0] < 0.6 and pressed[1] - pressed[0] < 0.2
+
+
 def test_one_that_does_not_open_stays_minimized(small):
-    small.opens = False
+    small.opens = 10**9
     assert not unseen.WINDOWS.open(APP)
     assert APP in small.iconic and small.quiet() and noted() is None
 
@@ -283,7 +292,6 @@ def test_one_whose_app_draws_it_transparent_is_left_alone(small):
 @pytest.mark.parametrize("front, idle, shows", [(APP, 0.1, True), (APP, 30.0, False), (THEIRS, 0.1, False)])
 def test_it_shows_when_the_person_opens_it(small, monkeypatch, front, idle, shows):
     """An app may also come in front by itself, while they do nothing. ForegroundGuard looks after that."""
-    small.maximized = True
     unseen.WINDOWS.open(APP)
     small.front, turns = front, []
     monkeypatch.setattr(unseen.inp, "person_idle_s", lambda: idle)
@@ -295,7 +303,7 @@ def test_it_shows_when_the_person_opens_it(small, monkeypatch, front, idle, show
 
     monkeypatch.setattr(unseen.time, "sleep", tick)
     unseen.WINDOWS._look()
-    assert small.quiet() == shows and (unseen.SW_MAXIMIZE in small.placed) == shows
+    assert small.quiet() == shows and len(small.placed) == 1
 
 
 def test_the_watchdog_puts_back_what_a_gateway_left(small, monkeypatch):
@@ -361,14 +369,27 @@ def test_clicks_wait_in_their_order_and_pass_afterwards(monkeypatch):
     assert len(sent) == 2
 
 
-def test_what_is_handed_on_is_what_they_did_and_the_pointer_stays_where_it_is_now(monkeypatch):
+def test_a_click_that_waits_is_no_step_into_the_agents_window(monkeypatch):
+    """Windows shows it to acts.py all the same, and again when it is handed on."""
+    raw = acts.RAWINPUT()
+    raw.body.mouse.buttons = 1
+    monkeypatch.setattr(acts, "user32", SimpleNamespace(GetCursorPos=lambda at: 1))
+    monkeypatch.setattr(acts.w, "window_at", lambda x, y: APP)
+    for state in (0, w.LIFTED, w.OPEN):
+        monkeypatch.setattr(acts.w, "unseen", lambda h, state=state: state)
+        assert acts.window_of(raw) == (0 if state else APP)
+
+
+@pytest.mark.parametrize("left_handed", [False, True])
+def test_what_is_handed_on_is_what_they_did_and_the_pointer_stays_where_it_is_now(monkeypatch, left_handed):
     sent = []
     monkeypatch.setattr(person, "user32", SimpleNamespace(
+        GetSystemMetrics=lambda which: which == person.SM_SWAPBUTTON and left_handed,
         SendInput=lambda n, arr, size: sent.extend((e.mi.dx, e.mi.dy, e.mi.mouseData, e.mi.dwFlags & 0x1FFE,
                                                     e.mi.dwExtraInfo) for e in arr)))
     monkeypatch.setattr(person.inp, "_virtual_screen", lambda: (0, 0, 65536, 65536))
     person.hand_on([(DOWN, 5, 6, 0), (WHEEL, 5, 6, 0xFF88 << 16), (SIDE, -3, 70000, 2 << 16)], (9, 9))
     ours = person.HANDED_ON
-    assert sent == [(5, 6, 0, 0x2, ours), (5, 6, 0xFFFFFF88, 0x800, ours), (0, 65535, 2, 0x80, ours),
-                    (9, 9, 0, 0, ours)]
+    assert sent == [(5, 6, 0, 0x8 if left_handed else 0x2, ours), (5, 6, 0xFFFFFF88, 0x800, ours),
+                    (0, 65535, 2, 0x80, ours), (9, 9, 0, 0, ours)]
     assert not person.is_ours(ours)

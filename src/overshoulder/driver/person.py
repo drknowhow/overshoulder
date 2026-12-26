@@ -39,6 +39,8 @@ BUTTONS = (0x01, 0x02, 0x04, 0x05, 0x06)  # their virtual keys
 # What SendInput calls each event of the mouse but a move: the buttons down and up, and the wheels.
 MOUSE_FLAGS = {0x0201: 0x2, 0x0202: 0x4, 0x0204: 0x8, 0x0205: 0x10, 0x0207: 0x20, 0x0208: 0x40, 0x020B: 0x80,
                0x020C: 0x100, 0x020A: 0x800, 0x020E: 0x1000}
+SWAPPED = {0x0201: 0x0204, 0x0202: 0x0205, 0x0204: 0x0201, 0x0205: 0x0202}  # left and right, for SM_SWAPBUTTON
+SM_SWAPBUTTON = 23
 WITH_DATA = (0x020A, 0x020B, 0x020C, 0x020E)  # how far a wheel turned, or which of the side buttons it is
 HANDED_ON = 0x4F564854  # what we write on a click of theirs that we send again
 WM_MOUSEMOVE = 0x0200
@@ -172,6 +174,8 @@ class HeldClicks:
 def hand_on(events: list[tuple[int, int, int, int]], now: tuple[int, int]) -> None:
     """Send events of the person's mouse again, each (message, x, y, data), and leave the pointer where it is now."""
     base, area = inp.MOUSEEVENTF_ABSOLUTE | inp.MOUSEEVENTF_VIRTUALDESK | inp.MOUSEEVENTF_MOVE, inp._virtual_screen()
+    # With a mouse for the left hand a hook sees what a button does, and SendInput takes which one it is.
+    swapped = SWAPPED if user32.GetSystemMetrics(SM_SWAPBUTTON) else {}
 
     def at(x: int, y: int, message: int = 0, data: int = 0) -> inp.INPUT:
         x = min(max(x, area[0]), area[0] + area[2] - 1)  # a hook also sees points just past the edge
@@ -181,7 +185,7 @@ def hand_on(events: list[tuple[int, int, int, int]], now: tuple[int, int]) -> No
         return inp.INPUT(type=inp.INPUT_MOUSE, mi=inp.MOUSEINPUT(nx, ny, more, base | MOUSE_FLAGS.get(message, 0), 0,
                                                                  HANDED_ON))
 
-    out = [at(x, y, message, data) for message, x, y, data in events]
+    out = [at(x, y, swapped.get(message, message), data) for message, x, y, data in events]
     if now != events[-1][1:3]:
         out.append(at(*now))
     user32.SendInput(len(out), (inp.INPUT * len(out))(*out), ctypes.sizeof(inp.INPUT))

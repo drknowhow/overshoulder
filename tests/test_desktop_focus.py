@@ -306,7 +306,7 @@ def covered(desk, app):
     letter, at = desk.letter.hwnd["main"], w.window_rect(desk.letter.hwnd["main"])
     r = w.window_rect(app.hwnd["main"])
     desk.back()
-    bg.user32.SetWindowPos(letter, None, r.left - 20, r.top - 20, r.width + 40, r.height + 40, 0x14)
+    bg.user32.SetWindowPos(letter, None, r.left - 20, r.top - 20, r.width + 40, r.height + 40, 0x10)  # and on top
     bg.user32.SetWindowPos(desk.letter.hwnd["edit"], None, 0, 0, r.width + 20, r.height, 0x14)
     try:
         yield w.window_rect(app.hwnd["canvas"])
@@ -403,6 +403,14 @@ def minimize(desk, app):
     desk.back()
 
 
+def in_the_taskbar(title):
+    """The middle of a window's button there."""
+    found = uia.walk(uia.ElementCache(), ctypes.windll.user32.FindWindowW("Shell_TrayWnd", None), max_nodes=600)
+    said = [uia.describe(e) for e in (found[0] if isinstance(found, tuple) else found)]
+    [r] = [d["rect"] for d in said if d.get("type") == "Button" and title in d.get("name", "")] or [said]
+    return [(r[0] + r[2]) // 2, (r[1] + r[3]) // 2]
+
+
 def until(what, timeout=5.0):
     end = time.time() + timeout
     while not what() and time.time() < end:
@@ -415,11 +423,10 @@ def test_an_agent_works_in_a_window_that_they_have_minimized(desk, maximized):
     with canvas_app() as app:
         top = app.hwnd["main"]
         desk.work_in(app)
-        r = w.window_rect(app.hwnd["canvas"])
-        style = w.user32.GetWindowLongW(top, w.GWL_EXSTYLE)
         if maximized:
             bg.user32.ShowWindow(top, 3)
             time.sleep(0.5)
+        r, style = w.window_rect(app.hwnd["canvas"]), w.user32.GetWindowLongW(top, w.GWL_EXSTYLE)
         minimize(desk, app)
         with Seen(r) as seen:
             time.sleep(0.3)
@@ -430,7 +437,7 @@ def test_an_agent_works_in_a_window_that_they_have_minimized(desk, maximized):
             for n in range(3):
                 y = r.top + 30 + 40 * n
                 line = desk.act("drag", x=r.left + 30, y=y, to_x=r.left + 130, to_y=y + 30, method="background")
-                assert line["verify"]["changed"]
+                assert line["verify"]["changed"], (n, app.said, line)
             assert w.window_at(r.left + 200, r.top + 160) != top  # their mouse goes through it
             desk.hands.done()
             desk.svc.release(desk.token, desk.lease)
@@ -454,9 +461,9 @@ def test_it_shows_as_soon_as_they_open_it(desk):
         minimize(desk, app)
         desk.svc.observe(desk.token, desk.lease)
         assert w.unseen(top) == w.OPEN
-        app.order("front")
-        desk.hands.do(keys=["shift"], hold=0.05)
+        desk.hands.do(click=in_the_taskbar("Overshoulder canvas test"))
         until(lambda: as_it_was(app, style))
+        assert desk.front() == top
         assert w.window_at(r.left + 30, r.top + 30) == top
         desk.svc.release(desk.token, desk.lease)
         time.sleep(0.5)

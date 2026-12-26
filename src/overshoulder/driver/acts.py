@@ -78,7 +78,8 @@ def window_of(raw: RAWINPUT, held: Callable[[int], bool] = _held) -> int:
             return 0
         at = wt.POINT()
         user32.GetCursorPos(ctypes.byref(at))
-        return w.window_at(at.x, at.y)
+        hwnd = w.window_at(at.x, at.y)
+        return 0 if w.unseen(hwnd) else hwnd  # that one is on top for a pen, and the click comes again (unseen.py)
     key = raw.body.keyboard
     if raw.header.type != 1 or key.flags & KEY_UP or is_ours(key.extra) or key.vk in MODIFIER_KEYS \
             or switches_window(key.vk, held(VK_MENU), held(VK_CONTROL)):
