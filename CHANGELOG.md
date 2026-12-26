@@ -3,7 +3,7 @@
 To update, run `pip install -U overshoulder` with the `pip` you installed it with. Then restart the gateway and the
 watchdog together, for example with `overshoulder autostart install`.
 
-## 0.2.3
+## 0.2.3 (2026-12-26)
 
 - An agent's window can be covered or minimized while it works, also where it draws with its pen. A minimized window
   opens for the agent only, out of your sight, and is minimized again when the agent is done. Open it yourself and it

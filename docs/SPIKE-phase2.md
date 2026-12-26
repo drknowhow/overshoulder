@@ -190,6 +190,11 @@ Edge in front for about 10 ms. Lying on top unseen for as long as the agent work
 18 and never came in front. Whether the windows over it leave a part free is looked at every 50 ms, which takes 0.6 ms
 with 24 windows shown; then it goes back to its place under them.
 
+That Edge stayed unseen through a change to another virtual desktop and back, and through Win+D pressed twice, 2 of 2
+each. When the agent was done while the other desktop was in view, it was in its old place afterwards. When the window
+over it was minimized it showed within 0.05 s, and when something brought it in front, within 0.1 s. A window that is
+itself layered or has a shape of its own doesn't count as covering it, as things may show through.
+
 What else was measured for this:
 
 - When the person minimizes or closes the window that they work in, Windows brings the next one in front that is not
