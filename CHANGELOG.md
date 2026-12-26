@@ -5,6 +5,9 @@ watchdog together, for example with `overshoulder autostart install`.
 
 ## 0.2.2 (2026-12-26)
 
+- An agent draws and taps with a pen of its own in apps such as the new Paint, whose canvas takes no mouse messages.
+  Before, that needed your mouse. Your pointer stays where it is and your window stays in front. The app's window must
+  not be covered where the agent draws. While it does, Windows may hide your pointer until you move the mouse.
 - An update could leave Overshoulder off: the new gateway found its port still taken by the one that was ending, and
   gave up. It now tries for 15 seconds.
 - `overshoulder autostart install` waits until the new gateway answers, and says so. If it doesn't, or a login task

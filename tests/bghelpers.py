@@ -186,7 +186,7 @@ class Win32App:
     """One of the test apps in win32app.py, its window handles and what it said happened to it."""
 
     def __init__(self, *args):
-        self.on_desk = args[0] in ("letter", "jumper")
+        self.on_desk = args[0] in ("letter", "jumper", "canvas")
         self._start([sys.executable, str(Path(__file__).with_name("win32app.py")), *map(str, args)])
 
     def _start(self, command: list[str]) -> None:

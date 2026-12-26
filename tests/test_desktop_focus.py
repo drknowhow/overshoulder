@@ -25,7 +25,7 @@ from overshoulder import approvals, phone  # noqa: E402
 from overshoulder import settings as st  # noqa: E402
 from overshoulder.driver import background as bg  # noqa: E402
 from overshoulder.driver import input as inp  # noqa: E402
-from overshoulder.driver import uia  # noqa: E402
+from overshoulder.driver import pen, uia  # noqa: E402
 from overshoulder.driver import windows as w  # noqa: E402
 from overshoulder.gateway import core, policy  # noqa: E402
 from overshoulder.gateway.errors import GatewayError  # noqa: E402
@@ -257,6 +257,68 @@ def test_three_agents_type_at_once_while_they_type(desk, tmp_path):
         for lease, _ in agents:
             svc.release(desk.token, lease)
     desk.lease = svc.acquire(desk.token, f"window:{desk.app.hwnd['main']}")["lease_id"]
+
+
+def strokes_in(app):
+    """What the pen did in the canvas app, each kind once: ["down", "move", "up"] is a whole stroke."""
+    time.sleep(0.2)
+    kinds = [x.split()[1] for x in app.said if x.startswith("pen ")]
+    return [k for i, k in enumerate(kinds) if kinds[i - 1:i] != [k]]
+
+
+def test_an_agent_draws_with_its_own_pen_while_they_type(desk):
+    """A canvas such as Paint's takes no mouse messages. A pen press brings its window in front, as a click does."""
+    with Win32App("canvas") as app:
+        desk.work_in(app)
+        desk.back()
+        r, at = w.window_rect(app.hwnd["canvas"]), cursor()
+        desk.hands.start(type=LETTER, gap=0.015)
+        time.sleep(0.4)
+        line = desk.act("drag", x=r.left + 30, y=r.top + 30, to_x=r.left + 130, to_y=r.top + 90, method="background")
+        dot = desk.act("click", x=r.left + 200, y=r.top + 60)
+        desk.hands.done()
+        assert [x["result"]["method"] for x in (line, dot)] == ["pen_drag", "pen_tap"]
+        assert line["result"]["background"] and line["verify"]["changed"] and dot["verify"]["changed"]
+        assert strokes_in(app) == ["down", "move", "up", "down", "up"] and "mouse" not in app.said
+        assert f"pen down {r.left + 30} {r.top + 30}" in app.said and f"pen up {r.left + 130} {r.top + 90}" in app.said
+        assert cursor() == at
+        desk.assert_all_arrived()
+        assert not bg.user32.GetWindowLongW(app.hwnd["main"], bg.GWL_EXSTYLE) & bg.WS_EX_NOACTIVATE
+
+
+def test_the_pen_does_not_draw_in_a_window_that_covers_the_canvas(desk):
+    with Win32App("canvas") as app:
+        desk.work_in(app)
+        r = w.window_rect(app.hwnd["canvas"])
+        bg.user32.SetWindowPos(desk.letter.hwnd["main"], None, r.left + 60, r.top - 60, 0, 0, 0x15)
+        desk.back()
+        with pytest.raises(GatewayError, match="another window covers this one"):
+            desk.act("drag", x=r.left + 30, y=r.top + 30, to_x=r.left + 130, to_y=r.top + 90, method="background")
+        assert strokes_in(app) == [] and desk.front() == desk.letter.hwnd["main"]
+
+
+def test_a_stroke_that_is_stopped_is_canceled_in_the_app(desk):
+    asked = []
+
+    def stop():
+        asked.append(1)
+        if len(asked) > 5:
+            raise GatewayError("stopped")
+
+    with Win32App("canvas") as app:
+        r = w.window_rect(app.hwnd["canvas"])
+        with pytest.raises(GatewayError, match="stopped"):
+            pen.drag(app.hwnd["main"], r.left + 30, r.top + 30, r.left + 130, r.top + 90, abort=stop)
+        assert strokes_in(app) == ["down", "move", "canceled"]
+
+
+def test_the_agents_pen_is_not_taken_for_the_person(desk):
+    with Win32App("canvas") as app:
+        r = w.window_rect(app.hwnd["canvas"])
+        time.sleep(1.0)
+        idle = inp.person_idle_s()
+        pen.drag(app.hwnd["main"], r.left + 30, r.top + 30, r.left + 130, r.top + 90)
+        assert idle >= 1.0 and inp.person_idle_s() > idle
 
 
 def test_an_agent_fills_in_a_wpf_window_while_they_type(desk, tmp_path):

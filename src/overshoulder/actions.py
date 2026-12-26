@@ -5,7 +5,8 @@ Rungs, per action (docs/SPIKE-phase2.md has the measurements behind them):
   invoke            BM_CLICK for a Win32 button -> UIA Invoke -> Toggle -> Select (Paint's tool buttons
                     only toggle); never the mouse, so a control with none of them is refused
   select            UIA SelectionItem -> Invoke (Paint's colour swatches are list items that only invoke)
-  click a point     posted click -> real click
+  click a point     posted click (a tap with a pen of the agent's own in WinUI 3 windows, which ignore those:
+                    driver/pen.py) -> real click
   type              EM_REPLACESEL for edit controls (one message, so nothing arrives out of order) ->
                     WM_CHAR posted to the scope's input window -> real typing
                     (Chromium/Electron windows in the background go straight to real typing)
@@ -17,7 +18,8 @@ naming the action to use instead.
   so a native control gets its own window message first.)
   hotkey            keys posted with modifiers in the target thread's key state -> (real, only if asked)
   drag              button down, moves and up posted to the window under the start, with the left button
-                    set in the target thread's key state -> real drag (needed for OLE drag and drop,
+                    set in the target thread's key state (in WinUI 3 windows a stroke with the agent's
+                    own pen) -> real drag (needed for OLE drag and drop,
                     list and tree views, and drags from one window to another)
 
 The method argument picks how far down the ladder an action may go:
@@ -49,7 +51,7 @@ import time
 from dataclasses import dataclass, field
 
 from overshoulder.driver import background as bg
-from overshoulder.driver import capture, uia
+from overshoulder.driver import capture, pen, uia
 from overshoulder.driver import input as inp
 from overshoulder.driver import windows as w
 from overshoulder.driver.windows import Rect
@@ -392,15 +394,19 @@ class Ladder:
         return self._done("real_click", background=False)
 
     def _click_posted(self, el, target, button: str = "left", count: int = 1) -> Outcome:
-        """Post a click to the window that the target lies in. _NotSent if that one takes none."""
+        """Post a click to the window that the target lies in, or tap there with the agent's pen. _NotSent if that one
+        takes none."""
         x, y = target.point()
         top = self._shown_in(self.window_of(target), el, menus=count == 1)
         child = bg.deepest_child_at(top, x, y)
         self.p["background_target"](child, menu_of=self._window(el))
         region = Rect(x - REGION, y - REGION, x + REGION, y + REGION)
         before = capture.window_image(top, region)
-        self._send("posted_click", top, lambda: bg.post_click(top, x, y, button, count), self._native(el), el)
-        return self._posted("posted_click", top, region, before)
+        name, click = "posted_click", lambda: bg.post_click(top, x, y, button, count)
+        if button == "left" and pen.is_for(child):
+            name, click = "pen_tap", lambda: pen.tap(top, x, y, count)
+        self._send(name, top, click, self._native(el), el)
+        return self._posted(name, top, region, before)
 
     @staticmethod
     def _shown_in(top: int, el, menus: bool = False) -> int:
@@ -419,7 +425,8 @@ class Ladder:
         seen = self._shows(name, top, region, before)
         self._attempt(name, True, "visible change" if seen else "no visible change")
         if not seen:
-            self.out.note = (f"no visible change around it. {LOOK_FIRST}. An app can ignore posted mouse messages; "
+            way = "a pen" if name.startswith("pen") else "posted mouse messages"
+            self.out.note = (f"no visible change around it. {LOOK_FIRST}. An app can ignore {way}; "
                              "then, after that look, use a ref with invoke or select, or method='input'")
         return self._done(name)
 
@@ -437,15 +444,16 @@ class Ladder:
             else:
                 for el in els:
                     self._shown_in(top, el)
-                self.p["background_target"](bg.deepest_child_at(top, x0, y0))
+                child = bg.deepest_child_at(top, x0, y0)
+                self.p["background_target"](child)
                 self.p["background_target"](bg.deepest_child_at(top, x1, y1))
                 region = Rect(min(x0, x1) - REGION, min(y0, y1) - REGION, max(x0, x1) + REGION,
                               max(y0, y1) + REGION)
                 before = capture.window_image(top, region)
+                name, drag = ("pen_drag", pen.drag) if pen.is_for(child) else ("posted_drag", bg.post_drag)
                 try:
-                    self._send("posted_drag", top,
-                               lambda: bg.post_drag(top, x0, y0, x1, y1, abort=self.p["abort"]))
-                    return self._posted("posted_drag", top, region, before)
+                    self._send(name, top, lambda: drag(top, x0, y0, x1, y1, abort=self.p["abort"]))
+                    return self._posted(name, top, region, before)
                 except _NotSent as e:
                     self._no_background_left(str(e))
         with self.p["borrow"]() as b:
