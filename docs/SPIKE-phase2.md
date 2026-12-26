@@ -154,5 +154,26 @@ front as it is made active; the guard puts the person's window back, and the dri
 the keys go out. Windows Settings (XAML) took no posted letters even in front; Invoke, Select and SetValue work there and
 no longer bring it in front. `tests/test_desktop_focus.py` repeats this for a page in Edge and a WPF window on every change.
 
+**A window need not be in view for the pen, nor at all (0.2.3, 2026-12-26).** A pen lands on whatever is on top at a point,
+so in 0.2.2 a covered canvas was refused. The window can be on top without showing. Measured on GitHub's Windows runner
+(build 26100) with Paint 11.2609 wholly under a window in which a simulated person typed or clicked:
+
+- Layered with an alpha of 1 the window takes the pen, and changes the screen by 1 of 255 at most. With 0 it doesn't.
+- Windows looks up what is under a pen a frame or more after the windows changed. Pressed 0.02 s after it was lifted, one
+  stroke of three arrived; from 0.05 s or two frames on all did, 60 of 60. The driver waits for 0.1 s and three frames.
+  Right after the press the window can go back behind; the rest of the stroke still arrives.
+- The person's click in that moment goes to the lifted window. Making it let clicks through from a mouse hook came too
+  late each time, as Windows has picked the window before a hook sees the click. So the hook takes the click out, and it
+  is sent again when their own window is back on top: 24 strokes during 242 clicks, all of both arrived, none in Paint.
+- `SetWindowPos` sometimes returned that it had put the window on top when it had not, three times in a row in a classic
+  app, until it was asked with `SWP_NOOWNERZORDER`. The driver looks at the window afterwards, also on the way back.
+
+A minimized window has no size and shows its controls to nobody. Restored behind everything with an alpha of 1, and
+transparent to the mouse, Paint gave the same pictures and controls as in view, and pen, buttons and text worked. It came
+in front on the way in some rounds, when a click or a pen in it had been the last input of all; after an input of our own
+it never did. Its menus are windows of their own, which come out opaque, so they are made transparent as they show. In four
+runs of a game with lines, ovals and text, two covered and two minimized, the screen changed by 1 of 255 at most, and all
+3,192 letters that the person typed meanwhile arrived.
+
 **Not covered here, for later steps:** launching apps (UWP apps always come to the front at launch);
 games and DirectX canvases (expected to need real input); Firefox; multi-monitor setups.

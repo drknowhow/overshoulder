@@ -72,7 +72,7 @@ user32.GetWindow.argtypes, user32.GetWindow.restype = [wt.HWND, wt.UINT], wt.HWN
 user32.IsIconic.argtypes = user32.IsWindowVisible.argtypes = [wt.HWND]
 user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, *[ctypes.c_int] * 4, wt.UINT]
 user32.SetLayeredWindowAttributes.argtypes = [wt.HWND, wt.DWORD, ctypes.c_ubyte, wt.DWORD]
-user32.ShowWindowAsync.argtypes = [wt.HWND, ctypes.c_int]
+user32.ShowWindow.argtypes = user32.ShowWindowAsync.argtypes = [wt.HWND, ctypes.c_int]
 user32.SetPropW.argtypes = [wt.HWND, wt.LPCWSTR, wt.HANDLE]
 user32.RemovePropW.argtypes = [wt.HWND, wt.LPCWSTR]
 user32.MsgWaitForMultipleObjects.argtypes = [wt.DWORD, wt.LPVOID, wt.BOOL, wt.DWORD, wt.DWORD]
@@ -418,14 +418,16 @@ WINDOWS = Windows()
 
 
 def _until_iconic(hwnd: int, iconic: bool, how: int) -> bool:
-    """Ask an app to show its window like this until it is minimized, or no longer. Whether it is in time."""
+    """Ask an app to show its window like this until it is minimized, or no longer. Whether it is in time. ShowWindow
+    waits for the app, so it gets a thread of its own. ShowWindowAsync doesn't wait, but in 4 runs of 16 it returned that
+    all was well and Paint stayed minimized, up to ten calls in a row (measured)."""
     end, again = time.monotonic() + OPENS_S, 0.0
     while bool(user32.IsIconic(hwnd)) != iconic:
         now = time.monotonic()
         if now > end:
             return False
         if now >= again:
-            user32.ShowWindowAsync(hwnd, how)
+            threading.Thread(target=user32.ShowWindow, args=(hwnd, how), name="overshoulder-show", daemon=True).start()
             again = now + AGAIN_S
         time.sleep(0.01)
     return True

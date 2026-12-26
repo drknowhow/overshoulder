@@ -116,7 +116,7 @@ def test_it_lies_right_over_the_window_it_is_for(desk, badges):  # noqa: F811
     user32.ShowWindow(app, 6)  # minimised
     until(lambda: not user32.IsWindowVisible(badge.hwnd))
     user32.ShowWindow(app, 3)  # as large as the screen: the badge lies in it, at the top
-    until(lambda: user32.IsWindowVisible(badge.hwnd) and w.frame_bounds(app).contains(*middle(badge)))
+    until(lambda: user32.IsWindowVisible(badge.hwnd) and badge.at and w.frame_bounds(app).contains(*middle(badge)))
     user32.ShowWindow(app, 9)
 
 

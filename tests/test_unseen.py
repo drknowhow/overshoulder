@@ -107,12 +107,14 @@ class Desk:
         self.alpha[h] = alpha
         return 1
 
-    def ShowWindowAsync(self, h, how):
+    def ShowWindow(self, h, how):
         self.placed.append(how)
         if how == unseen.SW_SHOWMINNOACTIVE:
             self.iconic.add(h)
         elif len(self.placed) >= self.opens:
             self.iconic.discard(h)
+
+    ShowWindowAsync = ShowWindow
 
     def SetPropW(self, h, name, value):
         self.props[h] = value
@@ -325,8 +327,10 @@ def test_it_goes_back_under_what_they_work_in(desk, before, happens, after):
 
 @pytest.fixture
 def small(desk, monkeypatch):
-    monkeypatch.setattr(unseen.threading.Thread, "start", lambda self: None)  # its watch: called by hand
+    look = unseen.Windows._look  # called by hand
+    monkeypatch.setattr(unseen.Windows, "_look", lambda self: None)
     unseen.WINDOWS._watched = {APP}
+    desk.look = lambda: look(unseen.WINDOWS)
     desk.iconic.add(APP)
     return desk
 
@@ -399,7 +403,7 @@ def test_it_shows_when_the_person_opens_it(small, monkeypatch, front, idle, show
             unseen.WINDOWS._open.clear()
 
     monkeypatch.setattr(small, "MsgWaitForMultipleObjects", tick)
-    unseen.WINDOWS._look()
+    small.look()
     assert small.hook is None
     assert small.quiet() == shows and len(small.placed) == 1
 
@@ -408,6 +412,7 @@ def test_it_shows_when_the_person_opens_it(small, monkeypatch, front, idle, show
 def test_a_menu_that_opens_meanwhile_is_not_seen_either(desk, ends):
     desk.iconic.add(APP)
     assert unseen.WINDOWS.open(APP)
+    watch = unseen.WINDOWS._watch
     desk.shows(MENU)
     desk.shows(OTHER + 1, owner=OTHER)  # one of another window
     end = unseen.time.monotonic() + 2
@@ -419,6 +424,8 @@ def test_a_menu_that_opens_meanwhile_is_not_seen_either(desk, ends):
     unseen.press(APP, *AT, lambda: None)
     assert (desk.alpha[MENU], desk.props[MENU]) == (1, w.OPEN) and desk.style[MENU] & unseen.THROUGH
     getattr(unseen.WINDOWS, ends)(APP)
+    watch.join(2)
+    assert not watch.is_alive() and desk.hook is None
     assert desk.quiet() and desk.style[MENU] == ORDINARY | TOPMOST and desk.alpha[MENU] == 255 and noted() is None
     assert desk.alpha.get(OTHER + 1) is None and not unseen.WINDOWS._with
 

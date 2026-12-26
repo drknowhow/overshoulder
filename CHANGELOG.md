@@ -3,6 +3,12 @@
 To update, run `pip install -U overshoulder` with the `pip` you installed it with. Then restart the gateway and the
 watchdog together, for example with `overshoulder autostart install`.
 
+## 0.2.3
+
+- An agent's window can be covered or minimized while it works, also where it draws with its pen. A minimized window
+  opens for the agent only, out of your sight, and is minimized again when the agent is done. Open it yourself and it
+  shows at once. Your clicks and keys go to your own window all the while.
+
 ## 0.2.2 (2026-12-26)
 
 - An agent draws and taps with a pen of its own in apps such as the new Paint, whose canvas takes no mouse messages.

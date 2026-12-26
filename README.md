@@ -26,8 +26,8 @@ the agents do goes through Overshoulder. The [video](https://github.com/drknowho
 is sharper, and [docs/demo/side-by-side](https://github.com/drknowhow/overshoulder/tree/main/docs/demo/side-by-side)
 tells how it was made.*
 
-- **Beside you.** Agents work behind your window. Your mouse and keyboard are the last resort, and you choose whether an
-  agent may borrow them at all ([Working beside you](#working-beside-you)).
+- **Beside you.** Agents work behind your window, also while theirs is covered or minimized. Your mouse and keyboard are
+  the last resort, and you choose whether an agent may borrow them at all ([Working beside you](#working-beside-you)).
 - **Several at once.** Up to four agents work side by side, each in a window of its own, or share one: one acts, the
   others watch.
 - **Yours at a click.** Each agent's window has a badge. *Take over* stops the agent and gives you the window, and *Hand
@@ -152,8 +152,13 @@ step that the agent has done without them and looked at since. Any other step is
 Each result says which method ran and whether it was a background one.
 
 Apps such as the new Paint (WinUI 3) take no mouse messages. There an agent clicks and drags with a pen of its own,
-which draws while the person works on in another window. The pen reaches only what can be seen, so nothing may cover
-the window there. It isn't used while a monitor lies left of the main one or above it.
+which draws while the person works on in another window. It isn't used while a monitor lies left of the main one or
+above it.
+
+The window may be covered or minimized all the while. A minimized one is open for the agent only: behind everything, too
+transparent to see, and the mouse goes through it. It is minimized again when the agent is done, and shows as soon as the
+person opens it. A pen lands on what is on top, so a covered window comes on top for each press, just as transparent, for
+about 0.2 seconds. A click that the person makes in that moment reaches their own window right after it.
 
 A drag goes from `ref` or `x`/`y` to `to_ref` or `to_x`/`to_y`. Both ends must be in scope, and a drop
 onto something that discards or sends (a Recycle Bin, a "Delete" target) asks the person first.
@@ -720,8 +725,7 @@ writes `tutorial-2.mlt` with its media in `edit-2/`.
 
 - Windows only. Multi-monitor and mixed-DPI setups are untested; development used one 125% monitor.
 - Typing in the background was measured in Edge, Chrome, VS Code, a WebView2 window and a WPF window, not in Firefox or
-  other Electron apps. It doesn't work while the window is minimized, or while you work in another window of the same
-  app. Then `set_value` still does.
+  other Electron apps. It doesn't work while you work in another window of the same app. Then `set_value` still does.
 - VS Code tells other programs what its editor holds only when its setting `editor.accessibilitySupport` is `on`. Otherwise
   text that arrived there still ends with `no_answer`, and the agent has to look at a screenshot.
 - UWP and XAML apps ignore posted clicks, so there a click needs a ref. Letters for a text field didn't arrive in Windows
