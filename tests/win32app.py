@@ -1,6 +1,6 @@
-"""Classic Win32 apps for tests. All but "letter" and "jumper" stay right of every monitor and are never activated,
-so a run neither shows nor takes the focus from whoever is at the PC. Those two are on screen and do take it: for a
-desktop nobody is using (test_desktop_focus.py).
+"""Classic Win32 apps for tests. All but "letter", "jumper" and "canvas" stay right of every monitor and are never
+activated, so a run neither shows nor takes the focus from whoever is at the PC. Those three are on screen and do take
+it: for a desktop nobody is using (test_desktop_focus.py).
 
 win32app.py dialogs
     main window          "Bold", "Delete" (under the Open dialog), a combo box whose list is open over "Send"
@@ -36,6 +36,11 @@ win32app.py jumper
                          with a password in it and "Done", which closes it; a File menu with "Nothing" and "Delete
                          everything"; a text field
 
+win32app.py canvas
+    main window          a canvas that only a pen marks, in a window of the class that WinUI 3 apps such as Paint
+                         have. It says "pen down X Y", "pen move X Y", "pen up X Y" or "pen canceled X Y", and "mouse"
+                         for a mouse button
+
 It prints its window handles as one JSON line, then a line for each thing that happens to it ("pressed Slow",
 "text abc", and in the jumper "key 0x41" for each key that reaches it), until stdin closes. A line "busy SECONDS"
 on stdin keeps its thread busy, "front" brings it in front, and "focus link" gives the link the focus.
@@ -61,6 +66,7 @@ WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.L
 user32.CallWindowProcW.restype = ctypes.c_ssize_t
 user32.CallWindowProcW.argtypes = [ctypes.c_void_p, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
 user32.DestroyWindow.argtypes = [wt.HWND]
+user32.ScreenToClient.argtypes = [wt.HWND, wt.LPVOID]
 user32.SetWindowLongPtrW.restype = ctypes.c_void_p
 user32.SetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int, WNDPROC]
 user32.EnableWindow.argtypes = [wt.HWND, wt.BOOL]
@@ -378,6 +384,30 @@ def jumper() -> dict:
     return {"main": main, "edit": fields[main]}
 
 
+def canvas() -> dict:
+    names = {0x0246: "down", 0x0245: "move", 0x0247: "up"}  # WM_POINTERDOWN, WM_POINTERUPDATE, WM_POINTERUP
+
+    def proc(hwnd, msg, wp, lp):
+        if msg == 0x0201:  # WM_LBUTTONDOWN
+            say("mouse")
+        if msg not in names:
+            return user32.DefWindowProcW(hwnd, msg, wp, lp)
+        at = wt.POINT(ctypes.c_short(lp & 0xFFFF).value, ctypes.c_short(lp >> 16 & 0xFFFF).value)
+        say(f"pen {'canceled' if wp >> 16 & 0x8000 else names[msg]} {at.x} {at.y}")
+        if msg == 0x0247:  # a black square where it ends, as a control, which is in every picture of the window
+            user32.ScreenToClient(hwnd, ctypes.byref(at))
+            child(hwnd, "Static", "", at.x - 15, at.y - 15, 30, 30, style=4)  # SS_BLACKRECT
+        return 0
+
+    cls = "Microsoft.UI.Content.DesktopChildSiteBridge"
+    register(cls, proc)
+    main = user32.CreateWindowExW(0, "OvershoulderWin32Test", "Overshoulder canvas test", 0x00CF0000, 520, 400, 420,
+                                  300, None, None, None, None)
+    drawn = child(main, cls, "", 0, 0, 400, 260)
+    show(main)
+    return {"main": main, "canvas": drawn}
+
+
 question_open: list[int] = []  # the dialog whose keys work: Enter, Tab, and the letters marked on its buttons
 
 
@@ -411,7 +441,7 @@ def orders(main: int, thread: int) -> None:
 if __name__ == "__main__":
     register("OvershoulderWin32Test", main_proc)
     windows = {"dialogs": dialogs, "asks": asks, "press": press, "fields": fields_only, "slow": slow,
-               "letter": letter, "jumper": jumper}[sys.argv[1]](*sys.argv[2:])
+               "letter": letter, "jumper": jumper, "canvas": canvas}[sys.argv[1]](*sys.argv[2:])
     threading.Thread(target=orders, args=(windows["main"], ctypes.windll.kernel32.GetCurrentThreadId()),
                      daemon=True).start()
     say(json.dumps(windows))

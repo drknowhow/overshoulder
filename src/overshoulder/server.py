@@ -89,7 +89,8 @@ INSTRUCTIONS = """Overshoulder lets you see and operate desktop apps on this Win
    means that the person couldn't do it now either, and it was not done: deal with what it names first.
 6. You work beside the person: act() reaches the window through UI Automation and messages to the
    window itself, so their cursor and the app they are using stay theirs. Typing works that way too,
-   also in browsers. Their real mouse and keyboard are the last resort, for the few steps that have no
+   also in browsers. On a canvas such as Paint's it draws with a pen of your own (pen_drag, pen_tap), which
+   needs the window uncovered there. Their real mouse and keyboard are the last resort, for the few steps that have no
    such way and for one you have done without them and looked at since (method="input"). They choose how
    much you may use them (status() shows input_mode): "never", "borrow" (only after they have been idle
    for 15 seconds or more; their cursor and window are put back afterwards, except that a menu or

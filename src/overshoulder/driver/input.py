@@ -11,7 +11,8 @@ import ctypes
 import ctypes.wintypes as wt
 import math
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 
 INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
@@ -170,6 +171,17 @@ def _note_person_input() -> None:
 
 def _mark_injected() -> None:
     _ticks["injected"] = _tick_now()
+
+
+@contextmanager
+def injecting() -> Iterator[None]:
+    """Around input of ours that does not go through send(), such as a pen's: Windows' clock counts that too."""
+    _note_person_input()
+    _mark_injected()
+    try:
+        yield
+    finally:
+        _mark_injected()
 
 
 def person_input_after(tick: int) -> bool:

@@ -151,6 +151,10 @@ their settings allow it; `background` never uses them; `input` asks for them, an
 step that the agent has done without them and looked at since. Any other step is done without them first.
 Each result says which method ran and whether it was a background one.
 
+Apps such as the new Paint (WinUI 3) take no mouse messages. There an agent clicks and drags with a pen of its own,
+which draws while the person works on in another window. The pen reaches only what can be seen, so nothing may cover
+the window there. It isn't used while a monitor lies left of the main one or above it.
+
 A drag goes from `ref` or `x`/`y` to `to_ref` or `to_x`/`to_y`. Both ends must be in scope, and a drop
 onto something that discards or sends (a Recycle Bin, a "Delete" target) asks the person first.
 
