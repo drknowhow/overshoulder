@@ -8,6 +8,8 @@ has to be there after all, so it is there without showing: so transparent that i
 - A minimized window has no size and shows no controls. WINDOWS.open() opens it on top of everything, because a browser
   that something covers takes itself for hidden, and the mouse goes through it. It is minimized again when the agent is
   done, and shows as soon as the person opens it.
+- So does a browser's window that others cover wholly. It goes back to its place under them when the agent is done, and
+  at once when a part of it would show there.
 
 The menus and dialogs of such a window are windows of their own that lie over it. They go with it, just as unseen, but
 for those that their app makes transparent itself. An app that does so with its main window, or lets nobody do it, as
@@ -25,6 +27,7 @@ Measured on Windows Server 2025 with Paint 11.2609, wholly covered by a window t
 - An app may come in front when its window opens, which Windows lets it do if it got the last input, from a pen too.
 - Edge stops drawing, and telling what its fields say, while windows that aren't transparent cover all of it. With its
   own window at the bottom, letters arrived and could not be read back in 18 of 18 rounds; on top, all 18 went well.
+  Meanwhile the page (Chrome_RenderWidgetHostHWND) lies in a hidden window that is disabled and not the browser's.
 - When the person closes or minimizes their last window, the next one comes in front, be it at the bottom and unseen.
   With WS_EX_NOACTIVATE it doesn't, and it still opens from the taskbar.
 - SetWindowLongPtr and SetWindowPos wait for a busy app. SetLayeredWindowAttributes and SetProp don't, and with an alpha
@@ -72,6 +75,8 @@ HWND_TOPMOST, HWND_NOTOPMOST, HWND_BOTTOM = -1, -2, 1
 KEEP, ALONE = 0x1 | 0x2 | 0x10, 0x200  # no size, no move, not activated; and without those that belong to it
 PLACED_S = 0.5  # how long Windows is asked to put a window in its place
 SW_SHOWNOACTIVATE, SW_SHOWMINNOACTIVE = 4, 7
+HIDES_WHEN_COVERED = "Chrome_WidgetWin_1"  # the windows of Edge, Chrome and apps built on them
+SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN = 76, 77, 78, 79
 COVERED = "another window covers this one there, and "
 
 
@@ -291,7 +296,7 @@ def press(top: int, x: int, y: int, down: Callable[[], None]) -> None:
         owned = [h for h, _ in w.owned_windows(top)]
         if any(_is_layered(h) for h in (top, *owned)):
             raise BackgroundUnsupported(COVERED + "its app draws it in a way that the pen can't be let through to")
-        kept = {h: state for h in (top, *owned) if (state := w.unseen(h)) in (w.OPEN, w.ALONG)}
+        kept = {h: state for h in (top, *owned) if (state := w.unseen(h)) in (w.OPEN, w.ALONG, w.BEHIND)}
         pinned = [h for h in owned if _is_topmost(h)]
         on_top, under, front = _is_topmost(top), _above(top), w.foreground()
 
@@ -365,7 +370,8 @@ def _put_under(top: int, under: int, front: int, on_top: bool) -> None:
         return
     if not (under and w.is_window(under) and not _is_topmost(under)):
         # They closed it, or none was there. Then only a window that they went to meanwhile belongs over this one.
-        under = now if now != top and (under or now != front) and now and not _is_topmost(now) else 0
+        under = now if (now != top and (under or now != front) and now and not _is_topmost(now)
+                        and not bg.is_shell(now)) else 0  # the empty desktop: nothing shows under that
     if under:
         goes_under(under)
 
@@ -384,15 +390,51 @@ def _bring_down(top: int, owned: list[int], pinned: list[int]) -> None:
         _pin(h, True)
 
 
-# -- minimized windows ---------------------------------------------------------------------------
+# -- windows that are minimized, and browsers that are covered -------------------------------------
+
+def _without(area: w.Rect, r: w.Rect) -> list[w.Rect]:
+    """What is left of an area that this lies over."""
+    c = area.intersect(r)
+    if c.empty:
+        return [area]
+    parts = (w.Rect(area.left, area.top, area.right, c.top), w.Rect(area.left, c.bottom, area.right, area.bottom),
+             w.Rect(area.left, c.top, c.left, c.bottom), w.Rect(c.right, c.top, area.right, c.bottom))
+    return [p for p in parts if not p.empty]
+
+
+def _screen() -> w.Rect:
+    x, y, width, height = map(user32.GetSystemMetrics, (SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN,
+                                                        SM_CYVIRTUALSCREEN))
+    return w.Rect(x, y, x + width, y + height)
+
+
+def _under(hwnd: int) -> set[int]:
+    """The windows that lie under this one."""
+    order = [h for h, _ in w.visible_windows()]
+    return set(order[order.index(hwnd) + 1:]) if hwnd in order else set()
+
+
+def _is_covered(hwnd: int, below: set[int]) -> bool:
+    """Whether nothing of a window shows where it belongs: over those in below, and under all the others. Only those
+    count that nothing shows through, as far as Windows can tell."""
+    left = [w.frame_bounds(hwnd).intersect(_screen())]
+    for h, r in w.visible_windows():
+        see_through = user32.GetWindowLongPtrW(h, GWL_EXSTYLE) & (LAYERED | THROUGH | WS_EX_TOOLWINDOW)
+        if h != hwnd and h not in below and not see_through and not w.is_owned_by(h, hwnd):
+            left = [p for area in left for p in _without(area, r)]
+        if not left:
+            return True
+    return False
+
 
 class Windows:
-    """The minimized windows that are open for agents, by handle."""
+    """The windows that are open for agents only, by handle."""
 
     def __init__(self) -> None:
         self._books = threading.RLock()  # for what follows, and never for long
         self._locks: dict[int, threading.RLock] = {}
         self._open: dict[int, float] = {}  # and since when, on time.monotonic()'s clock
+        self._below: dict[int, set[int]] = {}  # the covered ones among them, and what lies under each in its place
         self._with: dict[int, int] = {}  # their menus and dialogs, and which of them each goes with
         self._lent: dict[int, float] = {}  # those that an agent needed the person's mouse in, and since when they show
         self._refused: dict[int, float] = {}  # those that didn't open, and until when they are left alone
@@ -405,15 +447,21 @@ class Windows:
             return self._locks.setdefault(hwnd, threading.RLock())
 
     def open(self, hwnd: int) -> bool:
-        """Open a window that is minimized, for agents only. Returns whether it is open like that now."""
+        """Open a window that is minimized, or a browser's that is wholly covered, for agents only. Returns whether it
+        is open like that now."""
         with self.lock_of(hwnd):
+            below = None
             if not user32.IsIconic(hwnd):
-                return hwnd in self._open
+                if hwnd in self._open:
+                    return True
+                if (below := self._hides(hwnd)) is None:
+                    return False
             if (time.monotonic() < self._refused.get(hwnd, 0.0) or CHANGES.wait(hwnd) or _is_busy(hwnd, 1.0)
                     or _is_layered(hwnd)):
                 return False
             with self._books:
                 self._lent.pop(hwnd, None)
+                self._below.pop(hwnd, None)  # if they have minimized it since
                 self._open.setdefault(hwnd, 0.0)
                 if self._watch is None or not self._watch.is_alive():
                     self._watch = threading.Thread(target=self._look, name="overshoulder-unseen", daemon=True)
@@ -422,7 +470,10 @@ class Windows:
             while hwnd not in self._watched and time.monotonic() < end:  # a dialog that it has shows with it
                 time.sleep(0.005)
             try:
-                self._show_to_agents(hwnd)
+                if below is None:
+                    self._show_to_agents(hwnd)
+                else:
+                    self._put_on_top(hwnd, below)
             except BackgroundUnsupported:
                 self._refused[hwnd] = time.monotonic() + REFUSED_S
                 self._end(hwnd, closing=True)
@@ -430,6 +481,26 @@ class Windows:
             self._open[hwnd] = time.monotonic()
             time.sleep(DRAWS_S)
             return True
+
+    def _hides(self, hwnd: int) -> set[int] | None:
+        """What lies under a window that takes itself for hidden, because others cover it and its dialogs wholly. None
+        for any other window."""
+        if (w.class_name(hwnd) != HIDES_WHEN_COVERED or user32.GetWindow(hwnd, GW_OWNER) or w.is_cloaked(hwnd)
+                or w.foreground() == hwnd):
+            return None
+        if all(_is_covered(h, _under(h)) for h in (hwnd, *(h for h, _ in w.owned_windows(hwnd)))):
+            return _under(hwnd)
+        return None
+
+    def _put_on_top(self, hwnd: int, below: set[int]) -> None:
+        with self._books:
+            self._below[hwnd] = below
+        for h, _ in w.owned_windows(hwnd):
+            self._goes_along(h)
+            if not w.unseen(h):
+                raise BackgroundUnsupported("a dialog of it can't be made transparent")
+        if not (_fade(hwnd, w.BEHIND, THROUGH) and _hold_back(hwnd) and _pin(hwnd, True)):
+            raise BackgroundUnsupported("its window can't be on top without showing")
 
     def _show_to_agents(self, hwnd: int) -> None:
         if not _fade(hwnd, w.OPEN, THROUGH):
@@ -456,12 +527,12 @@ class Windows:
                 self._lent.pop(hwnd, None)
                 if hwnd not in self._open:
                     return
-                if lent:
+                if lent and hwnd not in self._below:
                     self._lent[hwnd] = time.monotonic()
             self._end(hwnd)
 
     def close(self, hwnd: int) -> None:
-        """The agents are done with it: it is minimized again, as the person left it."""
+        """The agents are done with it: it is minimized or covered again, as the person left it."""
         with self.lock_of(hwnd):
             with self._books:
                 lent = self._lent.pop(hwnd, None)
@@ -471,19 +542,24 @@ class Windows:
                 CHANGES.make(hwnd, lambda: _minimize(hwnd))
 
     def _end(self, hwnd: int, closing: bool = False) -> None:
-        """closing: it is minimized again, and not to be seen by the person."""
+        """closing: it is as the person left it again, minimized or in its place under others."""
         with self._books:
             del self._open[hwnd]
+            below = self._below.pop(hwnd, None)
             along = [h for h, top in self._with.items() if top == hwnd]
             for h in along:
                 del self._with[h]
 
         def as_it_was() -> None:
-            if closing:  # its app may get to it only now
+            if closing and below is None:  # its app may get to it only now
                 _minimize(hwnd)
             if w.is_window(hwnd):
                 menus = [h for h in along if w.is_menu_of(h, hwnd)]
-                _take_down(hwnd, to_the_bottom=closing)
+                if closing and below is not None:
+                    on_top = bool(w.mark_of(hwnd)[1] & ON_TOP)
+                    _put_under(hwnd, _lowest_over(hwnd, below, on_top), 0, on_top)
+                else:
+                    _take_down(hwnd, to_the_bottom=closing)
                 for h in menus:  # they come down with it, and belong on top
                     _pin(h, True)
             for h in (hwnd, *along):
@@ -532,6 +608,7 @@ class Windows:
                     for hwnd in (*tops, *seen):
                         if not w.is_window(hwnd):
                             self.show(hwnd)
+                    self._look_at_covered(front)
                 except Exception:
                     log.exception("the watch for windows that the person opens failed")
                 last = top
@@ -539,6 +616,16 @@ class Windows:
             for top, hook in hooks.items():
                 user32.UnhookWinEvent(hook)
                 self._watched.discard(top)
+
+    def _look_at_covered(self, front: int) -> None:
+        """Put a covered window back in its place as soon as a part of it would show there."""
+        for hwnd, below in list(self._below.items()):
+            if front in below and not bg.is_shell(front):  # they brought that one up, over this one
+                below.discard(front)
+            if front != hwnd and not user32.IsIconic(hwnd) and not _is_covered(hwnd, below):
+                with self.lock_of(hwnd):
+                    if hwnd in self._below:
+                        self._end(hwnd, closing=True)
 
     def _went_there(self, top: int) -> bool:
         """Whether it was the person who brought this window in front, and not the agent that borrowed their mouse."""
@@ -587,6 +674,13 @@ def _until_iconic(hwnd: int, iconic: bool, how: int) -> bool:
     return True
 
 
+def _lowest_over(hwnd: int, below: set[int], on_top: bool) -> int:
+    """The window right over the place of one that lies over those in below. on_top: it is always on top."""
+    return next((h for h, r in reversed(w.visible_windows())
+                 if h != hwnd and h not in below and not user32.IsIconic(h) and not w.unseen(h) and not r.empty
+                 and _is_topmost(h) == on_top and not w.is_owned_by(h, hwnd)), 0)
+
+
 def _take_down(hwnd: int, to_the_bottom: bool) -> None:
     """One that was open for agents is no longer on top of everything, unless it was before. to_the_bottom: it belongs
     minimized, so if its app hasn't done that, it goes where it covers nothing."""
@@ -613,11 +707,11 @@ def put_back() -> int:
         if state == w.OPEN:
             _minimize(hwnd)
             _take_down(hwnd, to_the_bottom=True)
-        elif state == w.LIFTED and not user32.GetWindow(hwnd, GW_OWNER):
+        elif state in (w.LIFTED, w.BEHIND) and not user32.GetWindow(hwnd, GW_OWNER):
             _put_under(hwnd, 0, 0, on_top)
         elif state == w.LIFTED and _is_topmost(hwnd) != on_top:
             _pin(hwnd, on_top)
-        done += state in (w.OPEN, w.LIFTED) and not user32.GetWindow(hwnd, GW_OWNER)
+        done += state in (w.OPEN, w.LIFTED, w.BEHIND) and not user32.GetWindow(hwnd, GW_OWNER)
         _opaque(hwnd)
         _let_go(hwnd)
     return done

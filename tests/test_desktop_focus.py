@@ -309,7 +309,7 @@ def covered(desk, app):
     bg.user32.SetWindowPos(letter, None, r.left - 20, r.top - 20, r.width + 40, r.height + 40, 0x10)  # and on top
     bg.user32.SetWindowPos(desk.letter.hwnd["edit"], None, 0, 0, r.width + 20, r.height, 0x14)
     try:
-        yield w.window_rect(app.hwnd["canvas"])
+        yield w.window_rect(app.hwnd.get("canvas", app.hwnd["main"]))
     finally:
         bg.user32.SetWindowPos(letter, None, at.left, at.top, at.width, at.height, 0x14)
 
@@ -430,7 +430,7 @@ def test_an_agent_works_in_a_window_that_they_have_minimized(desk, maximized):
             for n in range(3):
                 y = r.top + 30 + 40 * n
                 line = desk.act("drag", x=r.left + 30, y=y, to_x=r.left + 130, to_y=y + 30, method="background")
-                assert line["verify"]["changed"], (n, app.said, line)
+                assert line["verify"]["changed"], (n, app.said[-4:], line)
             assert w.window_at(r.left + 200, r.top + 160) != top  # their mouse goes through it
             desk.hands.done()
             desk.svc.release(desk.token, desk.lease)
@@ -443,6 +443,40 @@ def test_an_agent_works_in_a_window_that_they_have_minimized(desk, maximized):
         assert bool(bg.user32.IsZoomed(top)) == maximized
         desk.back()
         desk.lease = desk.svc.acquire(desk.token, f"window:{desk.app.hwnd['main']}")["lease_id"]
+
+
+def test_an_agent_fills_in_a_web_page_that_they_have_covered(desk, tmp_path, monkeypatch):
+    """A browser that is wholly covered takes itself for hidden too. In 0.2.2 it came in front for a moment for each
+    text, and in some rounds took none."""
+    monkeypatch.setattr(desk.svc.gw, "approver", policy.CallbackApprover(lambda req: True))
+    with browser(tmp_path) as page:
+        top = page.hwnd["main"]
+        desk.work_in(page)
+        until(lambda: desk.svc.find(desk.token, desk.lease, name="City"), 30)
+        style = w.user32.GetWindowLongW(top, w.GWL_EXSTYLE)
+        with covered(desk, page) as r:
+            time.sleep(1.0)
+            with Seen(Rect(r.left + 10, r.top + 200, r.right - 10, r.bottom - 10)) as seen:
+                time.sleep(0.2)
+                desk.svc.observe(desk.token, desk.lease)
+                assert w.unseen(top) == w.BEHIND
+                desk.hands.start(type=LETTER * 2, gap=0.015)
+                desk.act("type", ref=desk.ref("Subject"), text="Hello")
+                desk.act("type", ref=desk.ref("Message"), text="one\ntwo")
+                desk.act("type", ref=desk.ref("Subject"), text=" again")
+                desk.hands.done()
+                assert [desk.read(name) for name in ("Subject", "Message")] == ["Hello again", "one\ntwo"]
+                assert w.unseen(top) == w.BEHIND and seen.most <= 1
+            desk.assert_all_arrived(LETTER * 2)
+        until(lambda: as_it_was(page, style), 1.0)  # their letter has gone back beside it
+        assert w.window_at(r.left + 300, r.top + 300) == top and desk.front() == desk.letter.hwnd["main"]
+        with covered(desk, page):
+            desk.svc.observe(desk.token, desk.lease)
+            assert w.unseen(top) == w.BEHIND
+            desk.svc.release(desk.token, desk.lease)
+            until(lambda: as_it_was(page, style))
+            assert w.window_at(r.left + 300, r.top + 300) == desk.letter.hwnd["main"]
+    desk.lease = desk.svc.acquire(desk.token, f"window:{desk.app.hwnd['main']}")["lease_id"]
 
 
 def test_a_minimized_window_that_is_open_catches_nothing_that_is_for_the_ones_under_it(desk):

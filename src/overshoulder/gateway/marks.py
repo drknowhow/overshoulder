@@ -365,7 +365,7 @@ class Marks:
         if self._quiet:
             return "the person has a question to answer. It shows after that"
         if not self._screen.on_screen(mark.hwnd):
-            return "its window is minimised or on another desktop. It shows when they bring it back"
+            return "its window is minimised, covered or on another desktop. It shows when they bring it back"
         if self._painter.fault:
             return f"it can't be drawn on this PC now: {self._painter.fault}"
         try:

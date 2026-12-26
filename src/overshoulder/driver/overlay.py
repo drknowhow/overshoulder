@@ -36,7 +36,7 @@ def on_screen(hwnd: int) -> bool:
     """Whether a window can be seen at all: shown, not minimised or open for agents only, and on the desktop that is
     in view."""
     return bool(user32.IsWindowVisible(hwnd)) and not user32.IsIconic(hwnd) and not w.is_cloaked(hwnd) \
-        and w.unseen(hwnd) not in (w.OPEN, w.ALONG)
+        and w.unseen(hwnd) not in (w.OPEN, w.ALONG, w.BEHIND)
 
 
 def is_over(own: int, target: int) -> bool:

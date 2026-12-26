@@ -155,8 +155,8 @@ Apps such as the new Paint (WinUI 3) take no mouse messages. There an agent clic
 which draws while the person works on in another window. It isn't used while a monitor lies left of the main one or
 above it.
 
-The window may be covered or minimized all the while. A minimized one is open for the agent only: behind everything, too
-transparent to see, and the mouse goes through it. It is minimized again when the agent is done, and shows as soon as the
+The window may be covered or minimized all the while. A minimized one is open for the agent only: on top of everything,
+too transparent to see, and the mouse goes through it. It is minimized again when the agent is done, and shows as soon as the
 person opens it. A pen lands on what is on top, so a covered window comes on top for each press, just as transparent, for
 about 0.2 seconds. A click that the person makes in that moment reaches their own window right after it, and so do the
 keys that follow the click. Whatever the app does, none waits longer than a second. A part of the window that did show is

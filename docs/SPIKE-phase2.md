@@ -168,16 +168,20 @@ so in 0.2.2 a covered canvas was refused. The window can be on top without showi
 - `SetWindowPos` sometimes returned that it had put the window on top when it had not, three times in a row in a classic
   app, until it was asked with `SWP_NOOWNERZORDER`. The driver looks at the window afterwards, also on the way back.
 
-A minimized window has no size and shows its controls to nobody. Restored behind everything with an alpha of 1, and
-transparent to the mouse, Paint gave the same pictures and controls as in view, and pen, buttons and text worked. It came
+A minimized window has no size and shows its controls to nobody. Restored with an alpha of 1, and transparent to the
+mouse, Paint gave the same pictures and controls as in view, and pen, buttons and text worked. It came
 in front on the way in some rounds, when a click or a pen in it had been the last input of all; after an input of our own
 it never did. Its menus are windows of their own, which come out opaque, so they are made transparent as they show. In four
 runs of a game with lines, ovals and text, two covered and two minimized, the screen changed by 1 of 255 at most, and all
 3,192 letters that the person typed meanwhile arrived.
 
 Other apps, minimized: a page in Edge, Notepad, Windows Settings and a Windows Forms window opened out of sight and
-showed their controls, and Edge took text and a click. The list of a `<select>` in Edge stayed out of sight too. A WPF
-window doesn't: WPF takes the layered style off again.
+showed their controls. (That was the driver alone. Agents may use Settings only if the person allows it.) The list of a
+`<select>` in Edge stayed out of sight too. A WPF window doesn't: WPF takes the layered style off again.
+
+Edge stops drawing a page when opaque windows cover all of it, and then UI Automation keeps the old text of its fields.
+Restored at the bottom, under everything, it got the letters and they could not be read back, in 18 rounds of 18. On top,
+in the same two styles, all 18 rounds went well. So that is where a minimized window opens.
 
 What else was measured for this:
 

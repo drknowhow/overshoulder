@@ -22,8 +22,9 @@ GA_PARENT, GA_ROOTOWNER = 1, 3
 GW_OWNER = 4
 OVERLAY = "OvershoulderOverlay"  # the window property that marks one of our own
 UNSEEN = "OvershoulderUnseen"  # and the one of a window that is there for agents without showing (unseen.py)
-# Its states: for as long as they work there, for one press of a pen, or a menu or dialog that goes with the first.
-OPEN, LIFTED, ALONG = 1, 2, 3
+# Its states: for as long as they work in one that is minimized, for one press of a pen, a menu or dialog that goes with
+# the window it belongs to, and for as long as they work in a browser that others cover.
+OPEN, LIFTED, ALONG, BEHIND = 1, 2, 3, 4
 GWL_STYLE, GWL_EXSTYLE = -16, -20
 WS_POPUP, WS_CAPTION, WS_EX_TOPMOST = 0x80000000, 0x00C00000, 0x8
 CLICK_THROUGH = 0x80000 | 0x20  # WS_EX_LAYERED with WS_EX_TRANSPARENT: the mouse goes to what is under it
@@ -193,7 +194,7 @@ def mark_of(hwnd: int) -> tuple[int, int]:
 
 
 def unseen(hwnd: int) -> int:
-    """OPEN, LIFTED or ALONG if a window is there for agents without showing, else 0."""
+    """OPEN, LIFTED, ALONG or BEHIND if a window is there for agents without showing, else 0."""
     return mark_of(hwnd)[1] & 0xF
 
 

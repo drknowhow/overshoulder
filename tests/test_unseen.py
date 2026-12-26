@@ -15,9 +15,10 @@ from overshoulder.driver import acts, overlay, person, unseen  # noqa: E402
 from overshoulder.driver import background as bg  # noqa: E402
 from overshoulder.driver import windows as w  # noqa: E402
 
-APP, OTHER, THEIRS, PINNED, MENU = 0x10, 0x20, 0x30, 0x40, 0x50
+APP, OTHER, THEIRS, PINNED, MENU, SHELL = 0x10, 0x20, 0x30, 0x40, 0x50, 0x60
 ORDINARY, TOPMOST = 0x200100, 0x8
 AT = (50, 60)
+SCREEN = w.Rect(0, 0, 200, 100)
 
 
 class Alpha(dict):
@@ -38,6 +39,7 @@ class Desk:
         self.front, self.pid, self.buttons, self.opens = THEIRS, 700, 0, 1  # opens: when asked that many times
         self.owner, self.elsewhere = {}, set()  # those that are not at AT
         self.hook, self.shown = None, []
+        self.place_of, self.kind = {}, {APP: "Paint"}  # where a window is, if not on the whole screen, and its class
         self.ignored = 0  # so many calls that move a window do nothing, although they return that they did
         self.seen = []
         self.busy = False  # the app: then what waits for it may not be called
@@ -49,7 +51,13 @@ class Desk:
         self.style[h], self.owner[h] = style, owner
         self.shown.append(h)
 
+    def shown_windows(self):
+        return [(h, w.Rect(0, 0, 0, 0) if h in self.iconic else self.place_of.get(h, SCREEN)) for h in self.order]
+
     # user32
+    def GetSystemMetrics(self, which):
+        return {78: SCREEN.right, 79: SCREEN.bottom}.get(which, 0)
+
     def SetWinEventHook(self, first, last, module, proc, pid, thread, flags):
         assert (first, last, pid, flags) == (unseen.EVENT_OBJECT_SHOW, unseen.EVENT_OBJECT_SHOW, 700, 0)
         self.hook = proc
@@ -204,8 +212,11 @@ def desk(monkeypatch):
                        "is_owned_by": lambda h, owner: d.owner.get(h) == owner, "is_menu_of": lambda h, top: False,
                        "window_rect": lambda h: w.Rect(0, 0, 100, 100), "mark_of": d.mark, "unseen": d.state,
                        "marked": lambda: list(d.props), "takes_our_input": lambda h: True,
-                       "root_owner": lambda h: h, "is_running": lambda pid: pid in d.gateways}.items():
+                       "root_owner": lambda h: h, "is_running": lambda pid: pid in d.gateways,
+                       "class_name": lambda h: d.kind.get(h, ""), "visible_windows": d.shown_windows,
+                       "frame_bounds": lambda h: dict(d.shown_windows())[h]}.items():
         monkeypatch.setattr(unseen.w, name, does)
+    monkeypatch.setattr(bg, "is_shell", lambda h: h == SHELL)
     monkeypatch.setattr(bg, "_take_turn", lambda: True)
 
     class Guard:
@@ -559,6 +570,119 @@ def test_a_menu_without_an_owner_is_taken_for_the_agents_only_while_they_work_in
     small.front = theirs
     unseen.WINDOWS._goes_along(MENU)
     assert (MENU in small.props) == hidden
+
+
+# -- browsers that are covered ----------------------------------------------------------------------
+
+LEFT, RIGHT, UNDER = w.Rect(0, 0, 100, 100), w.Rect(100, 0, 200, 100), 0x70
+
+
+@pytest.fixture
+def browser(small):
+    """The person's window covers the right half of it, and another one the left half."""
+    small.iconic.clear()
+    small.kind[APP] = unseen.HIDES_WHEN_COVERED
+    small.order += [UNDER, SHELL]
+    small.style |= {UNDER: ORDINARY, SHELL: ORDINARY}
+    small.place_of |= {PINNED: w.Rect(0, 0, 200, 10), THEIRS: RIGHT, OTHER: LEFT}
+    return small
+
+
+IN_PLACE = [PINNED, THEIRS, OTHER, APP, UNDER, SHELL]
+
+
+def test_a_browser_that_is_covered_lies_on_top_unseen_and_goes_back_to_its_place(browser):
+    assert unseen.WINDOWS.open(APP) and unseen.WINDOWS.open(APP)
+    assert (browser.order[0], browser.alpha[APP], browser.state(APP)) == (APP, 1, w.BEHIND)
+    assert browser.style[APP] & unseen.THROUGH and browser.style[APP] & bg.WS_EX_NOACTIVATE
+    unseen.press(APP, *AT, lambda: None)
+    assert (browser.order[0], browser.alpha[APP], browser.state(APP)) == (APP, 1, w.BEHIND)
+    unseen.WINDOWS.close(APP)
+    assert browser.order == IN_PLACE and browser.quiet() and browser.placed == []
+
+
+@pytest.mark.parametrize("before", [
+    lambda d: d.kind.update({APP: "Paint"}),  # it goes on drawing
+    lambda d: d.place_of.update({OTHER: w.Rect(0, 0, 100, 99)}),
+    lambda d: d.style.update({OTHER: ORDINARY | unseen.LAYERED}),  # it may be transparent
+    lambda d: d.order.insert(0, d.order.pop(3)),
+    lambda d: setattr(d, "front", APP),
+    lambda d: d.owner.update({APP: OTHER}),
+])
+def test_a_window_that_shows_or_goes_on_drawing_is_left_in_its_place(browser, before):
+    before(browser)
+    order = list(browser.order)
+    assert not unseen.WINDOWS.open(APP) and browser.order == order and browser.quiet()
+
+
+def test_a_dialog_of_a_covered_browser_is_not_seen_on_top_of_all_either(browser):
+    browser.order.insert(3, MENU)
+    browser.style[MENU], browser.owner[MENU] = ORDINARY, APP
+    browser.place_of[MENU] = w.Rect(90, 20, 210, 50)
+    assert unseen.WINDOWS.open(APP)
+    assert browser.order[:2] == [MENU, APP] and (browser.alpha[MENU], browser.state(MENU)) == (1, w.ALONG)
+    unseen.WINDOWS.close(APP)
+    assert browser.order == [PINNED, THEIRS, OTHER, MENU, APP, UNDER, SHELL]
+    assert browser.quiet() and (browser.style[MENU], browser.alpha[MENU]) == (ORDINARY, 255)
+
+
+@pytest.mark.parametrize("does, order", [
+    (lambda d: d.place_of.update({OTHER: w.Rect(0, 0, 90, 100)}), IN_PLACE),  # they move that one
+    (lambda d: d.order.remove(THEIRS), [PINNED, OTHER, APP, UNDER, SHELL]),  # they close it
+    (lambda d: (d.iconic.update({THEIRS, OTHER}), setattr(d, "front", SHELL)),
+     [APP, PINNED, THEIRS, OTHER, UNDER, SHELL]),  # they minimize both. The first is PINNED, which is always on top
+])
+def test_a_covered_browser_shows_in_its_place_as_soon_as_a_part_of_it_would(browser, monkeypatch, does, order):
+    unseen.WINDOWS.open(APP)
+    turns = []
+
+    def tick(*_):
+        turns.append(browser.state(APP))
+        if len(turns) == 3:
+            does(browser)
+
+    monkeypatch.setattr(browser, "MsgWaitForMultipleObjects", tick)
+    browser.look()
+    assert turns == [w.BEHIND] * 3 and browser.quiet() and not unseen.WINDOWS._open
+    assert [h for h in browser.order if h != PINNED] == [h for h in order if h != PINNED]
+
+
+def test_a_window_that_they_bring_up_from_under_a_covered_browser_lies_over_it_then(browser):
+    unseen.WINDOWS.open(APP)
+    browser.order.remove(UNDER)
+    browser.order.insert(2, UNDER)
+    browser.front = UNDER
+    unseen.WINDOWS._look_at_covered(UNDER)
+    assert browser.state(APP) == w.BEHIND
+    browser.order.remove(OTHER)  # and that one covers it as well
+    unseen.WINDOWS._look_at_covered(UNDER)
+    assert browser.state(APP) == w.BEHIND
+    unseen.WINDOWS.close(APP)
+    assert browser.order == [PINNED, UNDER, THEIRS, APP, SHELL] and browser.quiet()
+
+
+def test_a_covered_browser_is_not_minimized_after_an_agent_needed_their_mouse_there(browser):
+    unseen.WINDOWS.open(APP)
+    unseen.WINDOWS.show(APP, lent=True)
+    assert browser.quiet() and not unseen.WINDOWS._lent
+    unseen.WINDOWS.close(APP)
+    assert not browser.iconic and browser.placed == []
+
+
+def test_a_covered_browser_that_they_minimize_meanwhile_stays_minimized(browser):
+    unseen.WINDOWS.open(APP)
+    browser.iconic.add(APP)
+    unseen.WINDOWS._look_at_covered(THEIRS)
+    assert unseen.WINDOWS.open(APP) and browser.state(APP) == w.OPEN and APP not in browser.iconic
+    unseen.WINDOWS.close(APP)
+    assert APP in browser.iconic and browser.quiet()
+
+
+def test_the_watchdog_puts_a_covered_browser_back_under_what_they_work_in(browser):
+    unseen.WINDOWS.open(APP)
+    ended(browser)
+    assert unseen.put_back() == 1 and browser.quiet() and not browser.iconic
+    assert browser.order.index(APP) > browser.order.index(THEIRS)
 
 
 GONE = 0x999
