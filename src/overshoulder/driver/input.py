@@ -147,7 +147,7 @@ def _tick_now() -> int:
 
 # Windows' last-input clock also counts our own SendInput, so the person's last input is tracked around
 # every injection: input newer than our last injection (plus slack for Windows to process it) is
-# theirs. All of this process's SendInput goes through send().
+# theirs. All of this process's SendInput goes through send(), but for clicks of theirs that it hands on (person.py).
 _INJECT_SLACK_MS = 50
 _ticks: dict[str, int | None] = {"injected": None, "person": None}
 

@@ -33,6 +33,7 @@ from overshoulder.driver import input as inp
 from overshoulder.driver import windows as w
 from overshoulder.driver.acts import acts
 from overshoulder.driver.person import PersonWatch, wait_answering
+from overshoulder.driver.unseen import WINDOWS
 from overshoulder.driver.windows import Rect
 from overshoulder.gateway import policy
 from overshoulder.gateway.clients import ClientRegistry, default_home
@@ -391,6 +392,10 @@ def _restore_desk(state) -> dict:
 
 def _bring_forward(hwnd: int) -> bool:
     bg.ForegroundGuard.end()
+    top = w.root_owner(hwnd) or hwnd
+    WINDOWS.show(top, lent=True)
+    if w.unseen(top):  # its app is busy. The person's mouse would go through it, to what lies under it
+        return False
     return bg.set_foreground(hwnd) or bg.comes_front(hwnd, 0.5)
 
 
@@ -476,6 +481,10 @@ class Checks:
     # Notes from now on which window gets the focus in any app, so that keys go there while the person's is in front.
     follow_focus: Callable[[], None] = bg.follow_focus
     left_open: Callable[[Any, int], bool] = _left_open
+    # Opens a window that is minimized for agents only, without showing it, and minimizes it again.
+    open_unseen: Callable[[int], bool] = WINDOWS.open
+    close_unseen: Callable[[int], None] = WINDOWS.close
+    unseen: Callable[[int], int] = w.unseen
     # Narrowing: the program names a window belongs to, a pid's program, and the window under a point.
     window_processes: Callable[[int], list[str]] = PROCESS_NAMES.of_window
     pid_process: Callable[[int], str] = PROCESS_NAMES.of_pid
@@ -697,6 +706,7 @@ class Gateway:
         self._going_back: set[object] = set()  # one for each that is being given back or waits for that
         # The windows that are active behind the person's own, and the lease each is for.
         self._own_focus: dict[int, str] = {}
+        self._opened: set[int] = set()  # those that the person had minimized and that are open for agents only
         # Where the person was in the last leases that ended, and when that was: the next one for such a window goes on
         # from there.
         self._presences: deque[tuple[float, Presence]] = deque(maxlen=8)
@@ -1032,9 +1042,21 @@ class Gateway:
                 del self._own_focus[hwnd]
                 self.checks.leave_focus(hwnd, lambda hwnd=hwnd: hwnd in self._own_focus)
 
+    def _minimize_again(self) -> None:
+        """The windows that were open for agents only, once none of them works there any more."""
+        with self.turn:
+            for hwnd in self._opened - {a.scope.binding.hwnd for a in self.leases.all()
+                                        if not a.held and getattr(a.scope, "binding", None) is not None}:
+                self._opened.discard(hwnd)
+                self.checks.close_unseen(hwnd)
+
+    def _tidy_after(self, lease_id: str) -> None:
+        self._leave_focus(lease_id)
+        self._minimize_again()
+
     def _lease_ended(self, lease, reason: str) -> None:
         self.marks.remove(lease.id)
-        threading.Thread(target=self._leave_focus, args=(lease.id,), name="overshoulder-focus", daemon=True).start()
+        threading.Thread(target=self._tidy_after, args=(lease.id,), name="overshoulder-focus", daemon=True).start()
         if end := lease.meta.pop("end_watch", None):
             end()
             self._presences.append((time.monotonic(), lease.meta["presence"]))
@@ -1323,10 +1345,12 @@ class Gateway:
             scope = lease.scope
             scope_desc = scope.describe()
             scope.check_alive()
-            if (binding := getattr(scope, "binding", None)) is not None:
-                self.require_answer(binding.hwnd)
             if action not in ENDINGS:
                 self._require_in_view(scope)
+            if (binding := getattr(scope, "binding", None)) is not None:
+                if action not in ENDINGS and self.checks.open_unseen(binding.hwnd):
+                    self._opened.add(binding.hwnd)
+                self.require_answer(binding.hwnd)
             self.checks.desktop()
             lim = self.lease_limits(client.name, lease.meta.get("session_limits", Limits()))
             if not read_only:
@@ -2083,7 +2107,7 @@ class Gateway:
         """Put the scope's window (or the target's dialog) in front for real input. A screen scope acts
         where the person approved, in place."""
         binding = getattr(scope, "binding", None)
-        if binding is None or self._scope_in_front(scope):
+        if binding is None or self._scope_in_front(scope) and not self.checks.unseen(binding.hwnd):
             return False
         self.checks.bring_forward(target.hwnd if target is not None and target.hwnd else binding.hwnd)
         return True

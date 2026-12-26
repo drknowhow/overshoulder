@@ -10,15 +10,21 @@ from dataclasses import dataclass
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 dwmapi = ctypes.windll.dwmapi
+advapi32 = ctypes.windll.advapi32
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 SYNCHRONIZE = 0x00100000
+TOKEN_QUERY, TOKEN_ELEVATION = 0x0008, 20
 ERROR_INVALID_PARAMETER = 87  # OpenProcess: there is no such process
 DWMWA_EXTENDED_FRAME_BOUNDS = 9
 DWMWA_CLOAKED = 14
 GA_PARENT, GA_ROOTOWNER = 1, 3
 GW_OWNER = 4
 OVERLAY = "OvershoulderOverlay"  # the window property that marks one of our own
+UNSEEN = "OvershoulderUnseen"  # and the one of a window that is there for agents without showing (unseen.py)
+# Its states: for as long as they work in one that is minimized, for one press of a pen, a menu or dialog that goes with
+# the window it belongs to, and for as long as they work in a browser that others cover.
+OPEN, LIFTED, ALONG, BEHIND = 1, 2, 3, 4
 GWL_STYLE, GWL_EXSTYLE = -16, -20
 WS_POPUP, WS_CAPTION, WS_EX_TOPMOST = 0x80000000, 0x00C00000, 0x8
 CLICK_THROUGH = 0x80000 | 0x20  # WS_EX_LAYERED with WS_EX_TRANSPARENT: the mouse goes to what is under it
@@ -42,6 +48,10 @@ user32.GetWindowTextLengthW.argtypes = [wt.HWND]
 kernel32.OpenProcess.restype = wt.HANDLE
 kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
 kernel32.CloseHandle.argtypes = [wt.HANDLE]
+kernel32.GetCurrentProcess.restype = wt.HANDLE
+advapi32.OpenProcessToken.argtypes = [wt.HANDLE, wt.DWORD, ctypes.POINTER(wt.HANDLE)]
+advapi32.GetTokenInformation.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD,
+                                         ctypes.POINTER(wt.DWORD)]
 kernel32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
 kernel32.GetProcessTimes.argtypes = [wt.HANDLE] + [ctypes.c_void_p] * 4
 kernel32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
@@ -176,6 +186,66 @@ def is_overlay(hwnd: int) -> bool:
     return bool(user32.GetPropW(hwnd, OVERLAY))
 
 
+def mark_of(hwnd: int) -> tuple[int, int]:
+    """What unseen.py has noted on a window that it changed: the gateway's pid, and the state with some flags. (0, 0)
+    for a window that is as its app made it."""
+    value = user32.GetPropW(hwnd, UNSEEN) or 0
+    return value >> 8, value & 0xFF
+
+
+def unseen(hwnd: int) -> int:
+    """OPEN, LIFTED, ALONG or BEHIND if a window is there for agents without showing, else 0."""
+    return mark_of(hwnd)[1] & 0xF
+
+
+def marked() -> list[int]:
+    """All top-level windows that unseen.py has changed."""
+    out: list[int] = []
+
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def _cb(h, _lp):
+        if user32.GetPropW(h, UNSEEN):
+            out.append(h)
+        return True
+
+    user32.EnumWindows(_cb, 0)
+    return out
+
+
+def is_minimized(hwnd: int) -> bool:
+    return bool(user32.IsIconic(hwnd))
+
+
+def token_elevated(process_handle) -> bool | None:
+    tok = wt.HANDLE()
+    if not advapi32.OpenProcessToken(process_handle, TOKEN_QUERY, ctypes.byref(tok)):
+        return None
+    try:
+        val, size = wt.DWORD(), wt.DWORD()
+        if not advapi32.GetTokenInformation(tok, TOKEN_ELEVATION, ctypes.byref(val), ctypes.sizeof(val),
+                                            ctypes.byref(size)):
+            return None
+        return bool(val.value)
+    finally:
+        kernel32.CloseHandle(tok)
+
+
+def process_elevated(pid: int) -> bool | None:
+    """True/False, or None when the process cannot be inspected."""
+    h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        return None
+    try:
+        return token_elevated(h)
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def takes_our_input(hwnd: int) -> bool:
+    """Whether Windows lets us send input to a window: not to one that runs as administrator, unless we do too."""
+    return token_elevated(kernel32.GetCurrentProcess()) or process_elevated(pid_of(hwnd)) is False
+
+
 def in_one_line(a: int, b: int) -> bool:
     """Whether two windows are the same, or one lies in the other."""
     return a in (0, b) or bool(user32.IsChild(a, b) or user32.IsChild(b, a))
@@ -289,15 +359,15 @@ def top_windows(also: Callable[[int], bool] = lambda hwnd: False) -> list[Window
     return out
 
 
-def visible_windows() -> list[tuple[int, Rect]]:
+def visible_windows(also_cloaked: bool = False) -> list[tuple[int, Rect]]:
     """Every visible, uncloaked top-level window with its frame, owned and untitled ones too (menus,
     dialogs, tooltips), in z-order. top_windows() lists what an agent can pick; this is what is on screen. Neither
-    has the badges and outlines of Overshoulder itself."""
+    has the badges and outlines of Overshoulder itself. also_cloaked: and those on other desktops."""
     out: list[tuple[int, Rect]] = []
 
     @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
     def _cb(h, _lp):
-        if user32.IsWindowVisible(h) and not is_cloaked(h) and not is_overlay(h):
+        if user32.IsWindowVisible(h) and (also_cloaked or not is_cloaked(h)) and not is_overlay(h):
             out.append((h, frame_bounds(h)))
         return True
 
@@ -324,9 +394,9 @@ def owned_windows(hwnd: int) -> list[tuple[int, Rect]]:
 
 
 def _takes_clicks(hwnd: int) -> bool:
-    """Not a tooltip, nor a window that the mouse goes through."""
-    return "tooltips_class32" not in class_name(hwnd) \
-        and user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & CLICK_THROUGH != CLICK_THROUGH
+    """Not a tooltip, nor a window that the mouse goes through, unless that is our doing."""
+    return "tooltips_class32" not in class_name(hwnd) and (
+        user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & CLICK_THROUGH != CLICK_THROUGH or unseen(hwnd) != 0)
 
 
 def is_menu_of(hwnd: int, window: int) -> bool:

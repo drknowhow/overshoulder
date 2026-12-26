@@ -12,7 +12,7 @@ from test_actions import POINT, FakeScope, env  # noqa: E402, F401
 
 from overshoulder import actions as A  # noqa: E402
 from overshoulder.driver import background as bg  # noqa: E402
-from overshoulder.driver import pen  # noqa: E402
+from overshoulder.driver import pen, unseen  # noqa: E402
 from overshoulder.gateway.core import Target  # noqa: E402
 
 DROP = Target("point", x=300, y=400)
@@ -21,12 +21,13 @@ TOP, ORDINARY = 0x10, 0x200100  # Paint's window style
 
 
 class FakeWindows:
-    """The calls that pen.py makes. sent: (x, y, flags) of what the pen did; style: the window's."""
+    """The calls that pen.py makes, and unseen.stays_behind. sent: (x, y, flags) of what the pen did; style: the
+    window's."""
 
     def __init__(self, style=ORDINARY, origin=0, refuse_from=None, owner=0, never=0):
         self.style, self.origin, self.refuse_from, self.owner = style, origin, refuse_from, owner
         self.never = never  # a part of the style that this window does not take
-        self.sent, self.styles, self.devices = [], [], 0
+        self.sent, self.styles, self.devices, self.mark = [], [], 0, 0
 
     def GetSystemMetrics(self, _):
         return self.origin
@@ -56,12 +57,20 @@ class FakeWindows:
     def SetWindowLongPtrW(self, hwnd, _, style):
         self.style = style & ~self.never
 
+    def SetPropW(self, hwnd, name, value):
+        self.mark = value
+
+    def RemovePropW(self, hwnd, name):
+        self.mark = 0
+
 
 @pytest.fixture
 def windows(monkeypatch):
     def use(at=lambda x, y: TOP, **kw):
         fake = FakeWindows(**kw)
         monkeypatch.setattr(pen, "user32", fake)
+        monkeypatch.setattr(unseen, "user32", fake)
+        monkeypatch.setattr(unseen.w, "mark_of", lambda hwnd: (fake.mark >> 8, fake.mark & 0xFF))
         monkeypatch.setattr(pen.w, "window_at", at)
         monkeypatch.setattr(pen, "SETTLE_S", 0.0)
         monkeypatch.setattr(pen, "answers", lambda top, timeout_s: True)
@@ -83,7 +92,7 @@ def test_a_window_keeps_its_taskbar_button_and_one_without_gets_none(windows, kw
     fake = windows(**kw)
     before = fake.style
     pen.tap(TOP, 5, 6)
-    assert {bool(style & pen.WS_EX_APPWINDOW) for style in fake.styles} == {asks} and fake.style == before
+    assert {bool(style & unseen.WS_EX_APPWINDOW) for style in fake.styles} == {asks} and fake.style == before
 
 
 def test_a_double_click_is_two_taps(windows):
@@ -92,8 +101,22 @@ def test_a_double_click_is_two_taps(windows):
     assert fake.sent == [(5, 6, pen.DOWN), (5, 6, pen.UP)] * 2
 
 
-def test_a_window_that_comes_over_it_between_two_taps_gets_none(windows):
+def test_only_the_press_needs_the_window_on_top(windows, monkeypatch):
+    """The rest of a stroke goes to the app, whatever lies over it by then."""
+    fake, lifted = windows(at=lambda x, y: 0x99), []
+    monkeypatch.setattr(unseen, "press", lambda top, x, y, down: (lifted.append((top, x, y)), down()))
+    pen.drag(TOP, 10, 20, 110, 220)
+    assert lifted == [(TOP, 10, 20)] and fake.sent[0] == (10, 20, pen.DOWN) and fake.sent[-1] == (110, 220, pen.UP)
+    pen.tap(TOP, 5, 6, count=2)
+    assert lifted[1:] == [(TOP, 5, 6)] * 2
+
+
+def test_a_window_that_comes_over_it_between_two_taps_gets_none(windows, monkeypatch):
+    def refuse(*a):
+        raise bg.BackgroundUnsupported("another window covers this one there")
+
     fake = windows(at=lambda x, y: TOP if len(fake.sent) < 2 else 0x99)
+    monkeypatch.setattr(unseen, "press", refuse)
     with pytest.raises(bg.NoAnswer, match="another window covers"):
         pen.tap(TOP, 5, 6, count=2)
     assert len(fake.sent) == 2 and (fake.style, fake.devices) == (ORDINARY, 0)
@@ -119,7 +142,7 @@ def test_a_stroke_that_is_stopped_has_no_end_and_the_pen_is_gone_before_the_wind
 
 
 @pytest.mark.parametrize("how, why", [
-    ({"at": lambda x, y: TOP if x < 50 else 0x99}, "another window covers"),  # only at its end
+    ({"owner": 0x98, "at": lambda x, y: 0x99}, "another window covers"),
     ({"origin": -1920}, "a monitor lies left"),
     ({"refuse_from": 0}, "refused the pen"),
     ({"never": bg.WS_EX_NOACTIVATE}, "can't be kept from coming in front"),

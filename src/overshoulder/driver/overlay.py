@@ -33,8 +33,10 @@ def claim(hwnd: int) -> bool:
 
 
 def on_screen(hwnd: int) -> bool:
-    """Whether a window can be seen at all: shown, not minimised, and on the desktop that is in view."""
-    return bool(user32.IsWindowVisible(hwnd)) and not user32.IsIconic(hwnd) and not w.is_cloaked(hwnd)
+    """Whether a window can be seen at all: shown, not minimised or open for agents only, and on the desktop that is
+    in view."""
+    return bool(user32.IsWindowVisible(hwnd)) and not user32.IsIconic(hwnd) and not w.is_cloaked(hwnd) \
+        and w.unseen(hwnd) not in (w.OPEN, w.ALONG, w.BEHIND)
 
 
 def is_over(own: int, target: int) -> bool:
@@ -58,6 +60,8 @@ def put_over(own: int, target: int) -> None:
     if not target:
         if not _topmost(own):
             _place(own, HWND_TOPMOST)
+        return
+    if w.unseen(target):  # it is on top of everything for a moment, and nobody is to see that
         return
     top = _topmost(target)
     if _topmost(own) == top and is_over(own, target):

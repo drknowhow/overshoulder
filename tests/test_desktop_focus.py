@@ -25,8 +25,10 @@ from overshoulder import approvals, phone  # noqa: E402
 from overshoulder import settings as st  # noqa: E402
 from overshoulder.driver import background as bg  # noqa: E402
 from overshoulder.driver import input as inp  # noqa: E402
-from overshoulder.driver import pen, uia  # noqa: E402
+from overshoulder.driver import pen, uia, unseen  # noqa: E402
 from overshoulder.driver import windows as w  # noqa: E402
+from overshoulder.driver.acts import acts  # noqa: E402
+from overshoulder.driver.windows import Rect  # noqa: E402
 from overshoulder.gateway import core, policy  # noqa: E402
 from overshoulder.gateway.errors import GatewayError  # noqa: E402
 
@@ -298,15 +300,397 @@ def test_an_agent_draws_with_its_own_pen_while_they_type(desk):
         assert not bg.user32.GetWindowLongW(app.hwnd["main"], bg.GWL_EXSTYLE) & bg.WS_EX_NOACTIVATE
 
 
-def test_the_pen_does_not_draw_in_a_window_that_covers_the_canvas(desk):
+@contextlib.contextmanager
+def covered(desk, app):
+    """The letter lies over the whole of an app's window, and is as large as that. Yields the canvas's place."""
+    letter, at = desk.letter.hwnd["main"], w.window_rect(desk.letter.hwnd["main"])
+    r = w.window_rect(app.hwnd["main"])
+    desk.back()
+    bg.user32.SetWindowPos(letter, None, r.left - 20, r.top - 20, r.width + 40, r.height + 40, 0x10)  # and on top
+    bg.user32.SetWindowPos(desk.letter.hwnd["edit"], None, 0, 0, r.width + 20, r.height, 0x14)
+    try:
+        yield w.window_rect(app.hwnd.get("canvas", app.hwnd["main"]))
+    finally:
+        bg.user32.SetWindowPos(letter, None, at.left, at.top, at.width, at.height, 0x14)
+
+
+class Seen:
+    """What changes on the screen in a place, for as long as this is open: the most by which a colour does."""
+
+    def __init__(self, r):
+        self.area, self.most, self.over = {"left": r.left, "top": r.top, "width": r.width, "height": r.height}, 0, False
+
+    def __enter__(self):
+        ready = threading.Event()
+        self.thread = threading.Thread(target=self.look, args=(ready,))
+        self.thread.start()
+        ready.wait(5)
+        return self
+
+    def __exit__(self, *exc):
+        self.over = True
+        self.thread.join()
+
+    def look(self, ready):
+        import mss
+        with mss.MSS() as screen:
+            first = bytes(screen.grab(self.area).raw)
+            ready.set()
+            while not self.over:
+                if (now := bytes(screen.grab(self.area).raw)) != first:
+                    self.most = max(self.most, *(abs(a - b) for a, b in zip(now[::13], first[::13], strict=True)))
+
+
+def as_it_was(app, style):
+    top = app.hwnd["main"]
+    return w.user32.GetWindowLongW(top, w.GWL_EXSTYLE) == style and not w.unseen(top) and not unseen.WINDOWS._open
+
+
+def test_the_pen_draws_in_a_window_that_they_have_covered(desk):
     with canvas_app() as app:
         desk.work_in(app)
-        r = w.window_rect(app.hwnd["canvas"])
+        style = w.user32.GetWindowLongW(app.hwnd["main"], w.GWL_EXSTYLE)
+        with covered(desk, app) as r:
+            below = Rect(r.left + 10, r.top + 110, r.right - 10, r.bottom - 10)  # none of the letter's text is there
+            assert w.window_at(r.left + 30, r.top + 30) == desk.letter.hwnd["main"]
+            desk.hands.start(type=LETTER, gap=0.015)
+            time.sleep(0.4)
+            with Seen(below) as seen:
+                line = desk.act("drag", x=r.left + 30, y=r.top + 130, to_x=r.left + 130, to_y=r.top + 190,
+                                method="background")
+                dot = desk.act("double_click", x=r.left + 200, y=r.top + 160, method="background")
+            desk.hands.done()
+            assert [x["result"]["method"] for x in (line, dot)] == ["pen_drag", "pen_tap"]
+            assert strokes_in(app, 3) == ["down", "move", "up", "down", "up", "down", "up"]
+            assert line["verify"]["changed"] and seen.most <= 1
+            assert w.window_at(r.left + 30, r.top + 30) == desk.letter.hwnd["main"] and as_it_was(app, style)
+            desk.assert_all_arrived()
+
+
+def test_their_clicks_go_to_their_own_window_while_the_pen_draws_under_it(desk):
+    """For the press the agent's window is on top. A click then waits until theirs is again."""
+    clicks, noticed = 0, []
+    end = acts.watch(lambda hwnd, scrolled: noticed.append(hwnd))
+    with canvas_app() as app:
+        desk.work_in(app)
+        with covered(desk, app) as r:
+            stop = threading.Event()
+
+            def click():
+                nonlocal clicks
+                while not stop.is_set():
+                    desk.hands.do(click=[r.left + 150, r.top + 160])
+                    clicks += 1
+
+            t = threading.Thread(target=click)
+            t.start()
+            for n in range(8):
+                pen.drag(app.hwnd["main"], r.left + 30, r.top + 100 + 10 * n, r.left + 130, r.top + 100 + 10 * n)
+            stop.set()
+            t.join()
+            time.sleep(0.5)
+            assert strokes_in(app, 8) == ["down", "move", "up"] * 8 and "mouse" not in app.said
+            assert desk.letter.said.count("click") == clicks > 8
+            assert set(noticed) == {desk.letter.hwnd["main"]}  # none was taken for a step into the agent's window
+            assert cursor() == (r.left + 150, r.top + 160)
+    end()
+
+
+def minimize(desk, app):
+    """As the person does, who then goes on in their letter."""
+    bg.user32.PostMessageW(app.hwnd["main"], 0x112, 0xF020, 0)  # WM_SYSCOMMAND, SC_MINIMIZE
+    until(lambda: bg.user32.IsIconic(app.hwnd["main"]))
+    desk.back()
+
+
+def until(what, timeout=5.0):
+    end = time.time() + timeout
+    while not what() and time.time() < end:
+        time.sleep(0.02)
+    assert what()
+
+
+@pytest.mark.parametrize("maximized", [False, True])
+def test_an_agent_works_in_a_window_that_they_have_minimized(desk, maximized):
+    with canvas_app() as app:
+        top = app.hwnd["main"]
+        desk.work_in(app)
+        beside_the_letter = w.window_rect(app.hwnd["canvas"])
+        if maximized:
+            bg.user32.ShowWindow(top, 3)
+            time.sleep(0.5)
+        r, style = w.window_rect(app.hwnd["canvas"]), w.user32.GetWindowLongW(top, w.GWL_EXSTYLE)
+        minimize(desk, app)
+        with Seen(beside_the_letter) as seen:
+            time.sleep(0.3)
+            desk.hands.start(type=LETTER, gap=0.015)
+            time.sleep(0.4)
+            looked = desk.svc.observe(desk.token, desk.lease)
+            assert not bg.user32.IsIconic(top) and w.window_rect(app.hwnd["canvas"]) == r, looked
+            for n in range(3):
+                y = r.top + 30 + 40 * n
+                line = desk.act("drag", x=r.left + 30, y=y, to_x=r.left + 130, to_y=y + 30, method="background")
+                assert line["verify"]["changed"], (n, app.said[-4:], line)
+            assert w.window_at(r.left + 200, r.top + 160) != top  # their mouse goes through it
+            desk.hands.done()
+            desk.svc.release(desk.token, desk.lease)
+            until(lambda: bg.user32.IsIconic(top) and as_it_was(app, style))
+            time.sleep(0.5)
+        assert strokes_in(app, 3) == ["down", "move", "up"] * 3 and seen.most <= 1
+        desk.assert_all_arrived()
+        bg.user32.ShowWindow(top, 9)  # they open it again, as they left it
+        until(lambda: w.foreground() == top)
+        assert bool(bg.user32.IsZoomed(top)) == maximized
         desk.back()
-        bg.user32.SetWindowPos(desk.letter.hwnd["main"], None, r.left + 60, r.top - 60, 0, 0, 0x11)  # and on top
-        with pytest.raises(GatewayError, match="another window covers this one"):
+        desk.lease = desk.svc.acquire(desk.token, f"window:{desk.app.hwnd['main']}")["lease_id"]
+
+
+def test_an_agent_fills_in_a_web_page_that_they_have_covered(desk, tmp_path, monkeypatch):
+    """A browser that is wholly covered takes itself for hidden too. In 0.2.2 it came in front for a moment for each
+    text, and in some rounds took none."""
+    monkeypatch.setattr(desk.svc.gw, "approver", policy.CallbackApprover(lambda req: True))
+    with browser(tmp_path) as page:
+        top = page.hwnd["main"]
+        desk.work_in(page)
+        until(lambda: desk.svc.find(desk.token, desk.lease, name="City"), 30)
+        style = w.user32.GetWindowLongW(top, w.GWL_EXSTYLE)
+        with covered(desk, page) as r:
+            time.sleep(1.0)
+            with Seen(Rect(r.left + 10, r.top + 200, r.right - 10, r.bottom - 10)) as seen:
+                time.sleep(0.2)
+                desk.svc.observe(desk.token, desk.lease)
+                assert w.unseen(top) == w.BEHIND
+                desk.hands.start(type=LETTER * 2, gap=0.015)
+                desk.act("type", ref=desk.ref("Subject"), text="Hello")
+                desk.act("type", ref=desk.ref("Message"), text="one\ntwo")
+                desk.act("type", ref=desk.ref("Subject"), text=" again")
+                desk.hands.done()
+                assert [desk.read(name) for name in ("Subject", "Message")] == ["Hello again", "one\ntwo"]
+                assert w.unseen(top) == w.BEHIND and seen.most <= 1
+            desk.assert_all_arrived(LETTER * 2)
+        until(lambda: as_it_was(page, style), 1.0)  # their letter has gone back beside it
+        assert w.window_at(r.left + 300, r.top + 300) == top and desk.front() == desk.letter.hwnd["main"]
+        with covered(desk, page):
+            desk.svc.observe(desk.token, desk.lease)
+            assert w.unseen(top) == w.BEHIND
+            desk.svc.release(desk.token, desk.lease)
+            until(lambda: as_it_was(page, style))
+            assert w.window_at(r.left + 300, r.top + 300) == desk.letter.hwnd["main"]
+    desk.lease = desk.svc.acquire(desk.token, f"window:{desk.app.hwnd['main']}")["lease_id"]
+
+
+@pytest.mark.parametrize("ends", ["the agent is done", "they open it"])
+def test_a_dialog_that_opens_out_of_sight_does_not_stay_on_top_of_all(desk, ends):
+    """Windows puts it there with its window."""
+    top = desk.app.hwnd["main"]
+    minimize(desk, desk.app)
+    desk.svc.observe(desk.token, desk.lease)
+    desk.act("invoke", "Ask")
+    until(lambda: w.owned_windows(top))
+    [(dialog, r)] = w.owned_windows(top)
+    until(lambda: w.unseen(dialog) == w.ALONG)
+
+    def is_on_top(h):
+        return bool(w.user32.GetWindowLongW(h, w.GWL_EXSTYLE) & w.WS_EX_TOPMOST)
+
+    assert is_on_top(top) and is_on_top(dialog) and desk.front() == desk.letter.hwnd["main"]
+    if ends == "they open it":
+        time.sleep(bg.GUARD_S + 0.2)
+        at = w.window_rect(desk.letter.hwnd["edit"])
+        desk.hands.do(click=[at.left + 100, at.top + 60])
+        desk.letter.order(f"open {top}")
+    else:
+        desk.svc.release(desk.token, desk.lease)
+        until(lambda: bg.user32.IsIconic(top) and not w.unseen(top))
+        bg.user32.ShowWindow(top, 9)
+    until(lambda: not w.unseen(top) and not w.unseen(dialog) and bg.user32.IsWindowVisible(dialog))
+    assert not is_on_top(top) and not is_on_top(dialog) and w.window_at(*r.center()) == dialog
+    assert not w.user32.GetWindowLongW(dialog, w.GWL_EXSTYLE) & unseen.LAYERED
+    desk.back()
+    assert not is_on_top(dialog)
+    if ends != "they open it":
+        desk.lease = desk.svc.acquire(desk.token, f"window:{top}")["lease_id"]
+
+
+def test_a_minimized_window_that_is_open_catches_nothing_that_is_for_the_ones_under_it(desk):
+    """It lies on top, out of sight: over the person's window, and over the one that another agent draws in."""
+    with canvas_app() as app, canvas_app() as other:
+        minimize(desk, other)
+        assert unseen.WINDOWS.open(other.hwnd["main"])
+        try:
+            desk.work_in(app)
+            desk.back()
+            r, at = w.window_rect(app.hwnd["canvas"]), w.window_rect(desk.letter.hwnd["edit"])
+            bg.user32.SetWindowPos(other.hwnd["main"], None, r.left - 30, r.top - 40, 0, 0, 0x15)
+            assert w.user32.GetWindowLongW(other.hwnd["main"], w.GWL_EXSTYLE) & w.WS_EX_TOPMOST
             desk.act("drag", x=r.left + 30, y=r.top + 30, to_x=r.left + 130, to_y=r.top + 90, method="background")
-        assert strokes_in(app, 0) == [] and desk.front() == desk.letter.hwnd["main"]
+            assert strokes_in(app, 1) == ["down", "move", "up"]
+            bg.user32.SetWindowPos(other.hwnd["main"], None, at.left - 30, at.top - 60, 0, 0, 0x15)
+            desk.hands.do(click=[at.left + 100, at.top + 60])
+            time.sleep(0.3)
+            assert other.said == [] and desk.front() == desk.letter.hwnd["main"]
+        finally:
+            unseen.WINDOWS.close(other.hwnd["main"])
+        until(lambda: bg.user32.IsIconic(other.hwnd["main"]))
+
+
+def test_an_agent_fills_in_a_web_page_that_they_have_minimized(desk, tmp_path, monkeypatch):
+    """A browser that something covers takes itself for hidden, and no longer says what its fields hold."""
+    monkeypatch.setattr(desk.svc.gw, "approver", policy.CallbackApprover(lambda req: True))
+    with browser(tmp_path) as page:
+        top = page.hwnd["main"]
+        desk.work_in(page)
+        until(lambda: desk.svc.find(desk.token, desk.lease, name="City"), 30)
+        bg.user32.PostMessageW(top, 0x112, 0xF020, 0)
+        until(lambda: bg.user32.IsIconic(top))
+        desk.back()
+        desk.svc.observe(desk.token, desk.lease)
+        assert w.unseen(top) == w.OPEN
+        desk.hands.start(type=LETTER * 2, gap=0.015)
+        desk.act("type", ref=desk.ref("Subject"), text="Hello")
+        desk.act("type", ref=desk.ref("Message"), text="one\ntwo")
+        desk.act("type", ref=desk.ref("City"), text="Ber")
+        desk.act("click", "Berlin")
+        desk.act("type", ref=desk.ref("Subject"), text=" again")
+        desk.hands.done()
+        page_says = [desk.read(name) for name in ("Subject", "Message", "City")]
+        assert page_says == ["Hello again", "one\ntwo", "Berlin"] and w.unseen(top) == w.OPEN
+        desk.assert_all_arrived(LETTER * 2)
+        desk.svc.release(desk.token, desk.lease)
+        until(lambda: bg.user32.IsIconic(top) and not w.unseen(top))
+    desk.lease = desk.svc.acquire(desk.token, f"window:{desk.app.hwnd['main']}")["lease_id"]
+
+
+def test_it_shows_as_soon_as_they_open_it(desk):
+    with canvas_app() as app:
+        top = app.hwnd["main"]
+        desk.work_in(app)
+        r = w.window_rect(app.hwnd["canvas"])
+        style = w.user32.GetWindowLongW(top, w.GWL_EXSTYLE)
+        minimize(desk, app)
+        desk.svc.observe(desk.token, desk.lease)
+        assert w.unseen(top) == w.OPEN
+        time.sleep(bg.GUARD_S + 0.2)  # until then the guard takes it for an app that came in front by itself
+        at = w.window_rect(desk.letter.hwnd["edit"])
+        desk.hands.do(click=[at.left + 100, at.top + 60])
+        desk.letter.order(f"open {top}")
+        until(lambda: as_it_was(app, style))
+        assert desk.front() == top
+        assert w.window_at(r.left + 30, r.top + 30) == top
+        desk.svc.release(desk.token, desk.lease)
+        time.sleep(0.5)
+        assert not bg.user32.IsIconic(top)  # it is theirs now
+        desk.back()
+        desk.lease = desk.svc.acquire(desk.token, f"window:{desk.app.hwnd['main']}")["lease_id"]
+
+
+def test_a_click_with_ctrl_is_still_one_when_it_had_to_wait(desk):
+    """They let go of Ctrl right after it, while the click still waits. In a list it would else undo a selection."""
+    clicks = 0
+    with canvas_app() as app:
+        desk.work_in(app)
+        with covered(desk, app) as r:
+            stop = threading.Event()
+
+            def click():
+                nonlocal clicks
+                while not stop.is_set():
+                    desk.hands.do(click=[r.left + 150, r.top + 160], **{"with": "ctrl"})
+                    clicks += 1
+
+            t = threading.Thread(target=click)
+            t.start()
+            for n in range(8):
+                pen.drag(app.hwnd["main"], r.left + 30, r.top + 100 + 10 * n, r.left + 130, r.top + 100 + 10 * n)
+            stop.set()
+            t.join()
+            time.sleep(0.5)
+            assert [x for x in desk.letter.said if "click" in x] == ["ctrl click"] * clicks and clicks > 8
+            assert strokes_in(app, 8) == ["down", "move", "up"] * 8
+            assert not bg.user32.GetAsyncKeyState(0x11) & 0x8000
+
+
+def test_an_app_that_a_press_keeps_busy_keeps_neither_their_clicks_nor_the_agents(desk):
+    with canvas_app() as app:
+        top = app.hwnd["main"]
+        style = w.user32.GetWindowLongW(top, w.GWL_EXSTYLE)
+        with covered(desk, app) as r:
+            at, began = (r.left + 150, r.top + 160), time.time()
+
+            def down():
+                app.busy(4)
+                desk.hands.start(click=at)
+
+            unseen.press(top, r.left + 30, r.top + 130, down)
+            assert time.time() - began < 2.5
+            desk.hands.done()
+            until(lambda: "click" in desk.letter.said, timeout=0.5)
+            assert unseen.CHANGES.wait(top) and w.window_at(*at) == desk.letter.hwnd["main"]
+            until(lambda: not unseen.CHANGES.wait(top), timeout=8)
+            assert as_it_was(app, style) and w.window_at(*at) == desk.letter.hwnd["main"]
+            pen.tap(top, r.left + 30, r.top + 130)
+            assert strokes_in(app, 1) == ["down", "up"] and "mouse" not in app.said
+
+
+def test_it_stays_out_of_sight_when_they_minimize_the_window_that_they_work_in(desk):
+    """Windows then brings the next window in front that is not minimized, however far down it is."""
+    with canvas_app() as app:
+        top, letter = app.hwnd["main"], desk.letter.hwnd["main"]
+        desk.work_in(app)
+        minimize(desk, app)
+        desk.svc.observe(desk.token, desk.lease)
+        time.sleep(bg.GUARD_S + 0.2)  # until then the guard puts theirs in front
+        others = [x.hwnd for x in w.top_windows() if x.hwnd not in (top, letter) and x.class_name != "Progman"]
+        for h in others:
+            bg.user32.ShowWindow(h, 7)  # SW_SHOWMINNOACTIVE
+        at = w.window_rect(desk.letter.hwnd["edit"])
+        try:
+            desk.hands.do(click=[at.left + 100, at.top + 60])
+            bg.user32.PostMessageW(letter, 0x112, 0xF020, 0)  # WM_SYSCOMMAND, SC_MINIMIZE
+            until(lambda: bg.user32.IsIconic(letter))
+            fronts = set()
+            for _ in range(20):
+                fronts.add(w.foreground())
+                time.sleep(0.05)
+            assert top not in fronts and w.unseen(top) == w.OPEN
+        finally:
+            for h in (*others, letter):
+                bg.user32.ShowWindow(h, 4)  # SW_SHOWNOACTIVATE
+            desk.back()
+        desk.svc.release(desk.token, desk.lease)
+        until(lambda: bg.user32.IsIconic(top))
+        desk.lease = desk.svc.acquire(desk.token, f"window:{desk.app.hwnd['main']}")["lease_id"]
+
+
+GATEWAY_THAT_ENDS = """
+import os, sys
+from overshoulder.driver import unseen
+hwnd, x, y = map(int, sys.argv[2:])
+if sys.argv[1] == "open":
+    assert unseen.WINDOWS.open(hwnd)
+    os._exit(0)
+with unseen.stays_behind(hwnd):
+    unseen.press(hwnd, x, y, lambda: os._exit(0))
+"""
+
+
+@pytest.mark.parametrize("ends", ["open", "lifted"])
+def test_the_watchdog_puts_a_window_back_that_a_gateway_left_unseen(desk, ends):
+    with canvas_app() as app:
+        top = app.hwnd["main"]
+        r = w.window_rect(app.hwnd["canvas"])
+        style = w.user32.GetWindowLongW(top, w.GWL_EXSTYLE)
+        if ends == "open":
+            minimize(desk, app)
+        with covered(desk, app) if ends == "lifted" else contextlib.nullcontext():
+            subprocess.run([sys.executable, "-c", GATEWAY_THAT_ENDS, ends, str(top), str(r.left + 30),
+                            str(r.top + 30)], check=True, timeout=30)
+            assert w.unseen(top) == (w.OPEN if ends == "open" else w.LIFTED)
+            assert unseen.put_back() == 1
+            assert as_it_was(app, style) and bool(bg.user32.IsIconic(top)) == (ends == "open")
+            if ends == "lifted":
+                assert w.window_at(r.left + 30, r.top + 30) == desk.letter.hwnd["main"]
+        assert desk.front() == desk.letter.hwnd["main"]
 
 
 def test_a_stroke_that_is_stopped_is_canceled_in_the_app(desk):

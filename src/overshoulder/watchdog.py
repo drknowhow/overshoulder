@@ -461,6 +461,7 @@ class OnScreen:
 def run(port: int | None = None, hotkey: str = DEFAULT_HOTKEY, idle_resume_s: float = 5.0) -> None:
     import tkinter as tk
 
+    from overshoulder.driver import unseen
     from overshoulder.gateway.lent import LENT_FILE, give_back
     from overshoulder.server import DEFAULT_PORT, ensure_operator_key, operator_key_path
 
@@ -488,6 +489,18 @@ def run(port: int | None = None, hotkey: str = DEFAULT_HOTKEY, idle_resume_s: fl
         if give_back(lent, _put_back):
             _say("gave the person's window and pointer back, which an agent had when the gateway ended")
 
+    def put_windows_back():
+        """The windows that agents worked in unseen when a gateway ended. On a thread of its own, because an app may
+        keep it waiting, and agents stop without the signs of life."""
+        while True:
+            try:
+                if n := unseen.put_back():
+                    _say(f"put {n} window(s) back as the person had them, in which agents worked unseen when the "
+                         "gateway ended")
+            except Exception as e:
+                _say(f"could not put a window back yet: {e}")
+            time.sleep(1.0)
+
     def poll():
         root.after(TICK_MS, poll)  # first, so that a fault below doesn't end the signs of life
         tidy_up()  # before the next call, which takes seconds to find that no gateway answers
@@ -506,5 +519,6 @@ def run(port: int | None = None, hotkey: str = DEFAULT_HOTKEY, idle_resume_s: fl
             view.draw(agents.get(place), status or {})
 
     print(f"watchdog: auto-pause on physical input; daemon port {port or DEFAULT_PORT}", flush=True)
+    threading.Thread(target=put_windows_back, name="put-windows-back", daemon=True).start()
     root.after(TICK_MS, poll)
     root.mainloop()

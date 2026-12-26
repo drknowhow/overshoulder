@@ -28,7 +28,7 @@ win32app.py fields
                          group box around it, and a combo box to type in
 
 win32app.py letter
-    main window          one text field, for the person to write in
+    main window          one text field, for the person to write in. It says "click" for each one there
 
 win32app.py jumper
     main window          "Jump" comes in front, "Hang" does and is busy for a second then, "Later" comes 0.7 s
@@ -164,6 +164,9 @@ def main_proc(hwnd, msg, wp, lp):
         return 0
     if msg == WM_APP + 2:
         user32.SetFocus(links[0])
+        return 0
+    if msg == WM_APP + 3:  # as the taskbar does it: from the app in front, right after the person clicked there
+        user32.SetForegroundWindow(lp)
         return 0
     if msg == 0x4E and ctypes.c_int.from_address(lp + 16).value in (-2, -4):  # WM_NOTIFY: NM_CLICK, NM_RETURN
         say("pressed the link")
@@ -418,6 +421,8 @@ def pump(going) -> bool:
         if user32.GetMessageW(ctypes.byref(msg), None, 0, 0) <= 0:
             user32.PostQuitMessage(0)  # for the loop outside this one
             return False
+        if msg.message in (0x201, 0x203) and sys.argv[1] == "letter":  # WM_LBUTTONDOWN, WM_LBUTTONDBLCLK
+            say("ctrl click" if msg.wParam & 0x8 else "click")  # MK_CONTROL
         if msg.message in (0x100, 0x104) and sys.argv[1] == "jumper":  # WM_KEYDOWN, WM_SYSKEYDOWN
             say(f"key {msg.wParam:#x}")
         if question_open and user32.IsDialogMessageW(question_open[-1], ctypes.byref(msg)):
@@ -435,6 +440,8 @@ def orders(main: int, thread: int) -> None:
             user32.PostMessageW(main, WM_APP + 1, 0, 0)
         elif line.startswith("focus link"):
             user32.PostMessageW(main, WM_APP + 2, 0, 0)
+        elif line.startswith("open "):
+            user32.PostMessageW(main, WM_APP + 3, 0, int(line.split()[1]))
     user32.PostThreadMessageW(thread, WM_QUIT, 0, 0)
 
 

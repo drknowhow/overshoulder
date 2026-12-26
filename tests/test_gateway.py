@@ -238,6 +238,46 @@ def test_an_app_keeps_its_own_focus_until_the_lease_ends(gw):
         kept["take"](0x10)
 
 
+def test_a_window_they_minimized_is_open_for_agents_until_the_last_one_is_done(gw):
+    """It opens before the app is asked whether it answers: Windows puts some to sleep while they are minimized."""
+    g, token, lease_id, scope = gw
+    scope.binding = SimpleNamespace(hwnd=0x10, pid=1)
+    did, closed = [], threading.Event()
+    g.checks.open_unseen = lambda hwnd: did.append(("open", hwnd)) or True
+    g.checks.answers = lambda hwnd: did.append(("asked", hwnd)) or True
+    g.checks.close_unseen = lambda hwnd: (did.append(("closed", hwnd)), closed.set())
+    g.run(token, lease_id, "observe", lambda t, p: {}, read_only=True)
+    assert did[:2] == [("open", 0x10), ("asked", 0x10)]
+    b = g.registry.add("agent-b", window="allow")
+    other = g.acquire(b, "window:16", watch=True)["lease_id"]
+    g.release(token, lease_id)
+    assert not closed.wait(0.3)
+    g.release(b, other)
+    assert closed.wait(5) and did[-1] == ("closed", 0x10)
+
+
+def test_a_window_that_was_open_anyway_is_not_minimized(gw):
+    g, token, lease_id, scope = gw
+    scope.binding = SimpleNamespace(hwnd=0x10, pid=1)
+    g.checks.open_unseen = lambda hwnd: False
+    closed = threading.Event()
+    g.checks.close_unseen = lambda hwnd: closed.set()
+    g.run(token, lease_id, "observe", lambda t, p: {}, read_only=True)
+    g.release(token, lease_id)
+    assert not closed.wait(0.2)
+
+
+@pytest.mark.parametrize("unseen, brought", [(0, []), (1, [0x10])])
+def test_a_window_in_front_that_nobody_sees_is_shown_before_their_mouse_is_used_there(gw, unseen, brought):
+    """Their mouse would go through it."""
+    g, _, _, scope = gw
+    scope.binding = SimpleNamespace(hwnd=0x10, pid=1)
+    did = []
+    g._scope_in_front = lambda scope: True
+    g.checks.unseen, g.checks.bring_forward = lambda hwnd: unseen, did.append
+    assert g._bring_scope_forward(scope, None) == bool(brought) and did == brought
+
+
 def test_the_focus_of_an_app_is_left_between_the_steps_of_others(gw):
     """Leaving it has a guard of the person's window, which would end the one of a step under way."""
     g, token, lease_id, _ = gw

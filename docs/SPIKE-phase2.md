@@ -154,5 +154,55 @@ front as it is made active; the guard puts the person's window back, and the dri
 the keys go out. Windows Settings (XAML) took no posted letters even in front; Invoke, Select and SetValue work there and
 no longer bring it in front. `tests/test_desktop_focus.py` repeats this for a page in Edge and a WPF window on every change.
 
+**A window need not be in view for the pen, nor at all (0.2.3, 2026-12-26).** A pen lands on whatever is on top at a point,
+so in 0.2.2 a covered canvas was refused. The window can be on top without showing. Measured on GitHub's Windows runner
+(build 26100) with Paint 11.2609 wholly under a window in which a simulated person typed or clicked:
+
+- Layered with an alpha of 1 the window takes the pen, and changes the screen by 1 of 255 at most. With 0 it doesn't.
+- Windows looks up what is under a pen a frame or more after the windows changed. Pressed 0.02 s after it was lifted, one
+  stroke of three arrived; from 0.05 s or two frames on all did, 60 of 60. The driver waits for 0.1 s and three frames.
+  Right after the press the window can go back behind; the rest of the stroke still arrives.
+- The person's click in that moment goes to the lifted window. Making it let clicks through from a mouse hook came too
+  late each time, as Windows has picked the window before a hook sees the click. So the hook takes the click out, and it
+  is sent again when their own window is back on top: 24 strokes during 242 clicks, all of both arrived, none in Paint.
+- `SetWindowPos` sometimes returned that it had put the window on top when it had not, three times in a row in a classic
+  app, until it was asked with `SWP_NOOWNERZORDER`. The driver looks at the window afterwards, also on the way back.
+
+A minimized window has no size and shows its controls to nobody. Restored with an alpha of 1, and transparent to the
+mouse, Paint gave the same pictures and controls as in view, and pen, buttons and text worked. It came
+in front on the way in some rounds, when a click or a pen in it had been the last input of all; after an input of our own
+it never did. Its menus are windows of their own, which come out opaque, so they are made transparent as they show. In four
+runs of a game with lines, ovals and text, two covered and two minimized, the screen changed by 1 of 255 at most, and
+in each all 3,192 letters that the person typed meanwhile arrived.
+
+Other apps, minimized: a page in Edge, Notepad, Windows Settings and a Windows Forms window opened out of sight and
+showed their controls. (That was the driver alone. Agents may use Settings only if the person allows it.) The list of a
+`<select>` in Edge stayed out of sight too. A WPF window doesn't: WPF takes the layered style off again.
+
+Edge stops drawing a page when opaque windows cover all of it, and then UI Automation keeps the old text of its fields.
+Restored at the bottom, under everything, it got the letters and they could not be read back, in 18 rounds of 18. On top,
+in the same two styles, all 18 rounds went well. So that is where a minimized window opens.
+
+The same happens to an Edge that is only covered, and one thing more: the window that the page is drawn in
+(`Chrome_RenderWidgetHostHWND`) moves into a hidden window of the browser that is disabled, so keys for it seemed to go to
+a window that takes none. With 0.2.2 text failed in 4 rounds of 9, on some machines in all three, and each text brought
+Edge in front for about 10 ms. Lying on top unseen for as long as the agent works there, it took the text in 18 rounds of
+18 and never came in front. Whether the windows over it leave a part free is looked at every 50 ms, which takes 0.6 ms
+with 24 windows shown; then it goes back to its place under them.
+
+That Edge stayed unseen through a change to another virtual desktop and back, and through Win+D pressed twice, 2 of 2
+each. When the agent was done while the other desktop was in view, it was in its old place afterwards. When the window
+over it was minimized it showed within 0.05 s, and when something brought it in front, within 0.1 s. A window that is
+itself layered or has a shape of its own doesn't count as covering it, as things may show through.
+
+What else was measured for this:
+
+- When the person minimizes or closes the window that they work in, Windows brings the next one in front that is not
+  minimized, 4 of 4 times the agent's unseen one. With `WS_EX_NOACTIVATE` it did so 0 of 4 times.
+- `SetWindowLongPtr` and `SetWindowPos` wait for the thread of the window, 1.8 s for one that was busy for 2 s.
+  `SetLayeredWindowAttributes` and `SetProp` return at once. With an alpha of 0 clicks go through the window, 2 of 2, and
+  with 1 they don't. So when an app hangs in the middle of a press, its window lets the clicks through at once, and goes
+  back to its place when the app answers.
+
 **Not covered here, for later steps:** launching apps (UWP apps always come to the front at launch);
 games and DirectX canvases (expected to need real input); Firefox; multi-monitor setups.
