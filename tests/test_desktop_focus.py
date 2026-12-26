@@ -290,8 +290,8 @@ def test_the_pen_does_not_draw_in_a_window_that_covers_the_canvas(desk):
     with Win32App("canvas") as app:
         desk.work_in(app)
         r = w.window_rect(app.hwnd["canvas"])
-        bg.user32.SetWindowPos(desk.letter.hwnd["main"], None, r.left + 60, r.top - 60, 0, 0, 0x15)
         desk.back()
+        bg.user32.SetWindowPos(desk.letter.hwnd["main"], None, r.left + 60, r.top - 60, 0, 0, 0x11)  # and on top
         with pytest.raises(GatewayError, match="another window covers this one"):
             desk.act("drag", x=r.left + 30, y=r.top + 30, to_x=r.left + 130, to_y=r.top + 90, method="background")
         assert strokes_in(app) == [] and desk.front() == desk.letter.hwnd["main"]
