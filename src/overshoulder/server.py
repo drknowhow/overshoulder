@@ -29,7 +29,6 @@ from starlette.responses import JSONResponse
 
 from overshoulder import __version__
 from overshoulder.approvals import SettingsApprover
-from overshoulder.driver.unseen import UNSEEN_FILE, WINDOWS, put_back
 from overshoulder.gateway.clients import default_home
 from overshoulder.gateway.core import Gateway
 from overshoulder.gateway.errors import LeaseBusy, LeaseInvalid, Paused, Unauthorized
@@ -788,8 +787,6 @@ def serve(port: int = DEFAULT_PORT, listen_wsl: bool = False) -> None:
     hosts = ["127.0.0.1", BOX_LOOPBACK]
     socks = _take_port(hosts, port)  # first: a second gateway must end before it asks the person anything
     quiet_status_polls()  # on the logger, which uvicorn's own logging setup leaves in place
-    WINDOWS.path = operator_key_path().parent / UNSEEN_FILE
-    put_back(WINDOWS.path)
     daemon = Daemon(port=port)
     daemon.gw.leases.need_watchdog()
     daemon.start_config_guard()

@@ -479,7 +479,7 @@ def run(port: int | None = None, hotkey: str = DEFAULT_HOTKEY, idle_resume_s: fl
     root = tk.Tk()
     root.withdraw()
     shown: dict[int, OnScreen] = {}  # by the agent's place
-    lent, hidden = (operator_key_path().parent / name for name in (LENT_FILE, unseen.UNSEEN_FILE))
+    lent = operator_key_path().parent / LENT_FILE
 
     def tidy_up():
         """What a gateway that has ended left behind."""
@@ -488,8 +488,18 @@ def run(port: int | None = None, hotkey: str = DEFAULT_HOTKEY, idle_resume_s: fl
                 view.draw(None, {})
         if give_back(lent, _put_back):
             _say("gave the person's window and pointer back, which an agent had when the gateway ended")
-        if n := unseen.put_back(hidden):
-            _say(f"put {n} window(s) back as the person had them, which agents worked in unseen when the gateway ended")
+
+    def put_windows_back():
+        """The windows that agents worked in unseen when a gateway ended. On a thread of its own, because an app may
+        keep it waiting, and agents stop without the signs of life."""
+        while True:
+            try:
+                if n := unseen.put_back():
+                    _say(f"put {n} window(s) back as the person had them, in which agents worked unseen when the "
+                         "gateway ended")
+            except Exception as e:
+                _say(f"could not put a window back yet: {e}")
+            time.sleep(1.0)
 
     def poll():
         root.after(TICK_MS, poll)  # first, so that a fault below doesn't end the signs of life
@@ -509,5 +519,6 @@ def run(port: int | None = None, hotkey: str = DEFAULT_HOTKEY, idle_resume_s: fl
             view.draw(agents.get(place), status or {})
 
     print(f"watchdog: auto-pause on physical input; daemon port {port or DEFAULT_PORT}", flush=True)
+    threading.Thread(target=put_windows_back, name="put-windows-back", daemon=True).start()
     root.after(TICK_MS, poll)
     root.mainloop()

@@ -13,30 +13,21 @@ from collections.abc import Callable
 from enum import Enum
 from typing import Protocol
 
+from overshoulder.driver.windows import process_elevated, token_elevated
 from overshoulder.gateway.errors import ApprovalDenied, Denied
 
 kernel32 = ctypes.windll.kernel32
 user32 = ctypes.windll.user32
-advapi32 = ctypes.windll.advapi32
 
 DESKTOP_READOBJECTS = 0x0001
 UOI_NAME = 2
-TOKEN_QUERY = 0x0008
-TOKEN_ELEVATION = 20
-PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 user32.OpenInputDesktop.restype = wt.HANDLE
 user32.OpenInputDesktop.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
 user32.CloseDesktop.argtypes = [wt.HANDLE]
 user32.GetUserObjectInformationW.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD,
                                              ctypes.POINTER(wt.DWORD)]
-kernel32.OpenProcess.restype = wt.HANDLE
-kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
 kernel32.GetCurrentProcess.restype = wt.HANDLE
-kernel32.CloseHandle.argtypes = [wt.HANDLE]
-advapi32.OpenProcessToken.argtypes = [wt.HANDLE, wt.DWORD, ctypes.POINTER(wt.HANDLE)]
-advapi32.GetTokenInformation.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD,
-                                         ctypes.POINTER(wt.DWORD)]
 
 
 def input_desktop_name() -> str | None:
@@ -60,33 +51,8 @@ def require_default_desktop(name_fn: Callable[[], str | None] = input_desktop_na
         raise Denied(f"input desktop is {name or 'secure/unavailable'}; agents never act on it")
 
 
-def _token_elevated(process_handle) -> bool | None:
-    tok = wt.HANDLE()
-    if not advapi32.OpenProcessToken(process_handle, TOKEN_QUERY, ctypes.byref(tok)):
-        return None
-    try:
-        val, size = wt.DWORD(), wt.DWORD()
-        if not advapi32.GetTokenInformation(tok, TOKEN_ELEVATION, ctypes.byref(val), ctypes.sizeof(val),
-                                            ctypes.byref(size)):
-            return None
-        return bool(val.value)
-    finally:
-        kernel32.CloseHandle(tok)
-
-
-def process_elevated(pid: int) -> bool | None:
-    """True/False, or None when the process cannot be inspected."""
-    h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-    if not h:
-        return None
-    try:
-        return _token_elevated(h)
-    finally:
-        kernel32.CloseHandle(h)
-
-
 def self_elevated() -> bool:
-    return bool(_token_elevated(kernel32.GetCurrentProcess()))
+    return bool(token_elevated(kernel32.GetCurrentProcess()))
 
 
 def require_not_elevated(pid: int, check: Callable[[int], bool | None] = process_elevated) -> None:

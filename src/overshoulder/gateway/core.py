@@ -392,7 +392,10 @@ def _restore_desk(state) -> dict:
 
 def _bring_forward(hwnd: int) -> bool:
     bg.ForegroundGuard.end()
-    WINDOWS.show(w.root_owner(hwnd) or hwnd)
+    top = w.root_owner(hwnd) or hwnd
+    WINDOWS.show(top, lent=True)
+    if w.unseen(top):  # its app is busy. The person's mouse would go through it, to what lies under it
+        return False
     return bg.set_foreground(hwnd) or bg.comes_front(hwnd, 0.5)
 
 
@@ -481,6 +484,7 @@ class Checks:
     # Opens a window that is minimized for agents only, without showing it, and minimizes it again.
     open_unseen: Callable[[int], bool] = WINDOWS.open
     close_unseen: Callable[[int], None] = WINDOWS.close
+    unseen: Callable[[int], int] = w.unseen
     # Narrowing: the program names a window belongs to, a pid's program, and the window under a point.
     window_processes: Callable[[int], list[str]] = PROCESS_NAMES.of_window
     pid_process: Callable[[int], str] = PROCESS_NAMES.of_pid
@@ -2103,7 +2107,7 @@ class Gateway:
         """Put the scope's window (or the target's dialog) in front for real input. A screen scope acts
         where the person approved, in place."""
         binding = getattr(scope, "binding", None)
-        if binding is None or self._scope_in_front(scope):
+        if binding is None or self._scope_in_front(scope) and not self.checks.unseen(binding.hwnd):
             return False
         self.checks.bring_forward(target.hwnd if target is not None and target.hwnd else binding.hwnd)
         return True

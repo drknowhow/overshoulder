@@ -468,22 +468,98 @@ def test_it_shows_as_soon_as_they_open_it(desk):
         desk.lease = desk.svc.acquire(desk.token, f"window:{desk.app.hwnd['main']}")["lease_id"]
 
 
+def test_a_click_with_ctrl_is_still_one_when_it_had_to_wait(desk):
+    """They let go of Ctrl right after it, while the click still waits. In a list it would else undo a selection."""
+    clicks = 0
+    with canvas_app() as app:
+        desk.work_in(app)
+        with covered(desk, app) as r:
+            stop = threading.Event()
+
+            def click():
+                nonlocal clicks
+                while not stop.is_set():
+                    desk.hands.do(click=[r.left + 150, r.top + 160], **{"with": "ctrl"})
+                    clicks += 1
+
+            t = threading.Thread(target=click)
+            t.start()
+            for n in range(8):
+                pen.drag(app.hwnd["main"], r.left + 30, r.top + 100 + 10 * n, r.left + 130, r.top + 100 + 10 * n)
+            stop.set()
+            t.join()
+            time.sleep(0.5)
+            assert [x for x in desk.letter.said if "click" in x] == ["ctrl click"] * clicks and clicks > 8
+            assert strokes_in(app, 8) == ["down", "move", "up"] * 8
+            assert not bg.user32.GetAsyncKeyState(0x11) & 0x8000
+
+
+def test_an_app_that_a_press_keeps_busy_keeps_neither_their_clicks_nor_the_agents(desk):
+    with canvas_app() as app:
+        top = app.hwnd["main"]
+        style = w.user32.GetWindowLongW(top, w.GWL_EXSTYLE)
+        with covered(desk, app) as r:
+            at, began = (r.left + 150, r.top + 160), time.time()
+
+            def down():
+                app.busy(4)
+                desk.hands.start(click=at)
+
+            unseen.press(top, r.left + 30, r.top + 130, down)
+            assert time.time() - began < 2.5
+            desk.hands.done()
+            until(lambda: "click" in desk.letter.said, timeout=0.5)
+            assert unseen.CHANGES.wait(top) and w.window_at(*at) == desk.letter.hwnd["main"]
+            until(lambda: not unseen.CHANGES.wait(top), timeout=8)
+            assert as_it_was(app, style) and w.window_at(*at) == desk.letter.hwnd["main"]
+            pen.tap(top, r.left + 30, r.top + 130)
+            assert strokes_in(app, 1) == ["down", "up"] and "mouse" not in app.said
+
+
+def test_it_stays_out_of_sight_when_they_minimize_the_window_that_they_work_in(desk):
+    """Windows then brings the next window in front that is not minimized, however far down it is."""
+    with canvas_app() as app:
+        top, letter = app.hwnd["main"], desk.letter.hwnd["main"]
+        desk.work_in(app)
+        minimize(desk, app)
+        desk.svc.observe(desk.token, desk.lease)
+        time.sleep(bg.GUARD_S + 0.2)  # until then the guard puts theirs in front
+        others = [x.hwnd for x in w.top_windows() if x.hwnd not in (top, letter) and x.class_name != "Progman"]
+        for h in others:
+            bg.user32.ShowWindow(h, 7)  # SW_SHOWMINNOACTIVE
+        at = w.window_rect(desk.letter.hwnd["edit"])
+        try:
+            desk.hands.do(click=[at.left + 100, at.top + 60])
+            bg.user32.PostMessageW(letter, 0x112, 0xF020, 0)  # WM_SYSCOMMAND, SC_MINIMIZE
+            until(lambda: bg.user32.IsIconic(letter))
+            fronts = set()
+            for _ in range(20):
+                fronts.add(w.foreground())
+                time.sleep(0.05)
+            assert top not in fronts and w.unseen(top) == w.OPEN
+        finally:
+            for h in (*others, letter):
+                bg.user32.ShowWindow(h, 4)  # SW_SHOWNOACTIVATE
+            desk.back()
+        desk.svc.release(desk.token, desk.lease)
+        until(lambda: bg.user32.IsIconic(top))
+        desk.lease = desk.svc.acquire(desk.token, f"window:{desk.app.hwnd['main']}")["lease_id"]
+
+
 GATEWAY_THAT_ENDS = """
-import os, sys, time
-from pathlib import Path
+import os, sys
 from overshoulder.driver import unseen
-unseen.WINDOWS.path = Path(sys.argv[2])
-hwnd, x, y = map(int, sys.argv[3:])
+hwnd, x, y = map(int, sys.argv[2:])
 if sys.argv[1] == "open":
     assert unseen.WINDOWS.open(hwnd)
     os._exit(0)
-unseen.press(hwnd, x, y, lambda: os._exit(0))
+with unseen.stays_behind(hwnd):
+    unseen.press(hwnd, x, y, lambda: os._exit(0))
 """
 
 
 @pytest.mark.parametrize("ends", ["open", "lifted"])
-def test_the_watchdog_puts_a_window_back_that_a_gateway_left_unseen(desk, tmp_path, ends):
-    note = tmp_path / unseen.UNSEEN_FILE
+def test_the_watchdog_puts_a_window_back_that_a_gateway_left_unseen(desk, ends):
     with canvas_app() as app:
         top = app.hwnd["main"]
         r = w.window_rect(app.hwnd["canvas"])
@@ -491,10 +567,10 @@ def test_the_watchdog_puts_a_window_back_that_a_gateway_left_unseen(desk, tmp_pa
         if ends == "open":
             minimize(desk, app)
         with covered(desk, app) if ends == "lifted" else contextlib.nullcontext():
-            subprocess.run([sys.executable, "-c", GATEWAY_THAT_ENDS, ends, str(note), str(top), str(r.left + 30),
+            subprocess.run([sys.executable, "-c", GATEWAY_THAT_ENDS, ends, str(top), str(r.left + 30),
                             str(r.top + 30)], check=True, timeout=30)
-            assert note.exists() and w.unseen(top) == (w.OPEN if ends == "open" else w.LIFTED)
-            assert unseen.put_back(note) == 1
+            assert w.unseen(top) == (w.OPEN if ends == "open" else w.LIFTED)
+            assert unseen.put_back() == 1
             assert as_it_was(app, style) and bool(bg.user32.IsIconic(top)) == (ends == "open")
             if ends == "lifted":
                 assert w.window_at(r.left + 30, r.top + 30) == desk.letter.hwnd["main"]

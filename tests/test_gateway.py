@@ -260,10 +260,22 @@ def test_a_window_that_was_open_anyway_is_not_minimized(gw):
     g, token, lease_id, scope = gw
     scope.binding = SimpleNamespace(hwnd=0x10, pid=1)
     g.checks.open_unseen = lambda hwnd: False
-    g.checks.close_unseen = lambda hwnd: pytest.fail("they had it open")
+    closed = threading.Event()
+    g.checks.close_unseen = lambda hwnd: closed.set()
     g.run(token, lease_id, "observe", lambda t, p: {}, read_only=True)
     g.release(token, lease_id)
-    time.sleep(0.2)
+    assert not closed.wait(0.2)
+
+
+@pytest.mark.parametrize("unseen, brought", [(0, []), (1, [0x10])])
+def test_a_window_in_front_that_nobody_sees_is_shown_before_their_mouse_is_used_there(gw, unseen, brought):
+    """Their mouse would go through it."""
+    g, _, _, scope = gw
+    scope.binding = SimpleNamespace(hwnd=0x10, pid=1)
+    did = []
+    g._scope_in_front = lambda scope: True
+    g.checks.unseen, g.checks.bring_forward = lambda hwnd: unseen, did.append
+    assert g._bring_scope_forward(scope, None) == bool(brought) and did == brought
 
 
 def test_the_focus_of_an_app_is_left_between_the_steps_of_others(gw):

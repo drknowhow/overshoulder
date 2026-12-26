@@ -422,7 +422,7 @@ def pump(going) -> bool:
             user32.PostQuitMessage(0)  # for the loop outside this one
             return False
         if msg.message in (0x201, 0x203) and sys.argv[1] == "letter":  # WM_LBUTTONDOWN, WM_LBUTTONDBLCLK
-            say("click")
+            say("ctrl click" if msg.wParam & 0x8 else "click")  # MK_CONTROL
         if msg.message in (0x100, 0x104) and sys.argv[1] == "jumper":  # WM_KEYDOWN, WM_SYSKEYDOWN
             say(f"key {msg.wParam:#x}")
         if question_open and user32.IsDialogMessageW(question_open[-1], ctypes.byref(msg)):

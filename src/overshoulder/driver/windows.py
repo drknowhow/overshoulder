@@ -10,9 +10,11 @@ from dataclasses import dataclass
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 dwmapi = ctypes.windll.dwmapi
+advapi32 = ctypes.windll.advapi32
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 SYNCHRONIZE = 0x00100000
+TOKEN_QUERY, TOKEN_ELEVATION = 0x0008, 20
 ERROR_INVALID_PARAMETER = 87  # OpenProcess: there is no such process
 DWMWA_EXTENDED_FRAME_BOUNDS = 9
 DWMWA_CLOAKED = 14
@@ -20,7 +22,8 @@ GA_PARENT, GA_ROOTOWNER = 1, 3
 GW_OWNER = 4
 OVERLAY = "OvershoulderOverlay"  # the window property that marks one of our own
 UNSEEN = "OvershoulderUnseen"  # and the one of a window that is there for agents without showing (unseen.py)
-OPEN, LIFTED = 1, 2  # its values: for as long as they work there, or for one press of a pen
+# Its states: for as long as they work there, for one press of a pen, or a menu or dialog that goes with the first.
+OPEN, LIFTED, ALONG = 1, 2, 3
 GWL_STYLE, GWL_EXSTYLE = -16, -20
 WS_POPUP, WS_CAPTION, WS_EX_TOPMOST = 0x80000000, 0x00C00000, 0x8
 CLICK_THROUGH = 0x80000 | 0x20  # WS_EX_LAYERED with WS_EX_TRANSPARENT: the mouse goes to what is under it
@@ -44,6 +47,10 @@ user32.GetWindowTextLengthW.argtypes = [wt.HWND]
 kernel32.OpenProcess.restype = wt.HANDLE
 kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
 kernel32.CloseHandle.argtypes = [wt.HANDLE]
+kernel32.GetCurrentProcess.restype = wt.HANDLE
+advapi32.OpenProcessToken.argtypes = [wt.HANDLE, wt.DWORD, ctypes.POINTER(wt.HANDLE)]
+advapi32.GetTokenInformation.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD,
+                                         ctypes.POINTER(wt.DWORD)]
 kernel32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
 kernel32.GetProcessTimes.argtypes = [wt.HANDLE] + [ctypes.c_void_p] * 4
 kernel32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
@@ -178,9 +185,64 @@ def is_overlay(hwnd: int) -> bool:
     return bool(user32.GetPropW(hwnd, OVERLAY))
 
 
+def mark_of(hwnd: int) -> tuple[int, int]:
+    """What unseen.py has noted on a window that it changed: the gateway's pid, and the state with some flags. (0, 0)
+    for a window that is as its app made it."""
+    value = user32.GetPropW(hwnd, UNSEEN) or 0
+    return value >> 8, value & 0xFF
+
+
 def unseen(hwnd: int) -> int:
-    """OPEN or LIFTED if a window is there for agents without showing, else 0."""
-    return user32.GetPropW(hwnd, UNSEEN) or 0
+    """OPEN, LIFTED or ALONG if a window is there for agents without showing, else 0."""
+    return mark_of(hwnd)[1] & 0xF
+
+
+def marked() -> list[int]:
+    """All top-level windows that unseen.py has changed."""
+    out: list[int] = []
+
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def _cb(h, _lp):
+        if user32.GetPropW(h, UNSEEN):
+            out.append(h)
+        return True
+
+    user32.EnumWindows(_cb, 0)
+    return out
+
+
+def is_minimized(hwnd: int) -> bool:
+    return bool(user32.IsIconic(hwnd))
+
+
+def token_elevated(process_handle) -> bool | None:
+    tok = wt.HANDLE()
+    if not advapi32.OpenProcessToken(process_handle, TOKEN_QUERY, ctypes.byref(tok)):
+        return None
+    try:
+        val, size = wt.DWORD(), wt.DWORD()
+        if not advapi32.GetTokenInformation(tok, TOKEN_ELEVATION, ctypes.byref(val), ctypes.sizeof(val),
+                                            ctypes.byref(size)):
+            return None
+        return bool(val.value)
+    finally:
+        kernel32.CloseHandle(tok)
+
+
+def process_elevated(pid: int) -> bool | None:
+    """True/False, or None when the process cannot be inspected."""
+    h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        return None
+    try:
+        return token_elevated(h)
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def takes_our_input(hwnd: int) -> bool:
+    """Whether Windows lets us send input to a window: not to one that runs as administrator, unless we do too."""
+    return token_elevated(kernel32.GetCurrentProcess()) or process_elevated(pid_of(hwnd)) is False
 
 
 def in_one_line(a: int, b: int) -> bool:

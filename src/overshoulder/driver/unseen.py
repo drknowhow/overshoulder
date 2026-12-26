@@ -8,7 +8,12 @@ has to be there after all, so it is there without showing: so transparent that i
 - A minimized window has no size and shows no controls. WINDOWS.open() opens it at the bottom, behind everything, and
   the mouse goes through it. It is minimized again when the agent is done, and shows as soon as the person opens it.
 
-The menus and dialogs of such a window are windows of their own that lie over it. They go with it, just as unseen.
+The menus and dialogs of such a window are windows of their own that lie over it. They go with it, just as unseen, but
+for those that their app makes transparent itself. An app that does so with its main window, or lets nobody do it, as
+WPF does, can't be opened like this and stays minimized.
+
+What we change in a window is noted on the window itself (_mark), so that the watchdog can undo it if this process ends.
+Nearly every change waits for the app, so one that hangs would take us along. CHANGES makes them when it answers.
 
 Measured on Windows Server 2025 with Paint 11.2609, wholly covered by a window that somebody typed in:
 - Windows looks up what is under the pen a frame or more after the windows changed. Hit 0.02 s after it was lifted, one
@@ -17,6 +22,10 @@ Measured on Windows Server 2025 with Paint 11.2609, wholly covered by a window t
 - A click of the person in that moment is for the lifted window too. Windows has picked that before a hook sees the
   click, so it can't be steered away, only taken out and sent again (person.HeldClicks).
 - An app may come in front when its window opens, which Windows lets it do if it got the last input, from a pen too.
+- When the person closes or minimizes their last window, the next one comes in front, be it at the bottom and unseen.
+  With WS_EX_NOACTIVATE it doesn't, and it still opens from the taskbar.
+- SetWindowLongPtr and SetWindowPos wait for a busy app. SetLayeredWindowAttributes and SetProp don't, and with an alpha
+  of 0 clicks go through the window at once.
 """
 
 from __future__ import annotations
@@ -24,13 +33,11 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import ctypes.wintypes as wt
-import json
 import logging
 import os
 import threading
 import time
 from collections.abc import Callable, Iterator
-from pathlib import Path
 
 from overshoulder.driver import background as bg
 from overshoulder.driver import input as inp
@@ -45,12 +52,15 @@ from overshoulder.driver.person import BUTTONS, HeldClicks
 
 log = logging.getLogger(__name__)
 
-UNSEEN_FILE = "unseen.json"
 LAYERED, THROUGH, WS_EX_APPWINDOW = 0x80000, 0x20, 0x40000
 ALPHA, LWA_ALPHA = 1, 2
+# What _mark notes beside the state: it was always on top, and which of these two styles are ours.
+ON_TOP, NO_ACTIVATE, APP_WINDOW = 0x10, 0x20, 0x40
 HITTABLE_S, FRAMES = 0.1, 3  # both, at least: how long a window is on top before the press
 HELD_BUTTON_S = 3.0  # how long a mouse button that the person holds down is waited for
+ANSWERS_S, WAITS_S = 0.3, 2.0  # how long an app may take to answer: for a change, and before a press
 OPENS_S, AGAIN_S = 4.0, 0.5  # how long a window may take to open, and when it is asked again
+REFUSED_S = 30.0  # how long one that did not open is left alone
 DRAWS_S, READY_S = 0.5, 1.5  # how long after that it is looked at, and a pen used in it (pen.py)
 LOOK_S = 0.05
 EVENT_OBJECT_SHOW, QS_ALLINPUT = 0x8002, 0x04FF
@@ -116,8 +126,8 @@ def _frames(count: int) -> None:
             time.sleep(0.03)
 
 
-def _is_busy(hwnd: int) -> bool:
-    return bg._ask(hwnd, bg.WM_NULL, timeout_s=1.0) == bg.ERROR_TIMEOUT
+def _is_busy(hwnd: int, timeout_s: float | None = None) -> bool:
+    return not bg.answers(hwnd, ANSWERS_S if timeout_s is None else timeout_s)
 
 
 def _is_layered(hwnd: int) -> bool:
@@ -125,37 +135,122 @@ def _is_layered(hwnd: int) -> bool:
     return bool(user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & LAYERED) and not w.unseen(hwnd)
 
 
+def _mark(hwnd: int, state: int | None = None, on: int = 0, off: int = 0) -> None:
+    """Note on a window what we change in it, and that it was this process. state: w.OPEN and so on, or 0."""
+    with _marking:
+        flags = (w.mark_of(hwnd)[1] | on) & ~off
+        if state is not None:
+            flags = flags & ~0xF | state
+        if flags:
+            user32.SetPropW(hwnd, w.UNSEEN, os.getpid() << 8 | flags)
+        else:
+            user32.RemovePropW(hwnd, w.UNSEEN)
+
+
+_marking = threading.Lock()
+
+
+def _alpha(hwnd: int, alpha: int) -> bool:
+    return bool(user32.SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA))
+
+
 def _fade(hwnd: int, state: int, through: int = 0) -> bool:
     """Make a window transparent, so that nobody sees it. through: and let the mouse and a pen through it."""
-    user32.SetPropW(hwnd, w.UNSEEN, state)
+    _mark(hwnd, state, on=ON_TOP if state == w.LIFTED and _is_topmost(hwnd) else 0)
     _style(hwnd, on=LAYERED | through, off=THROUGH & ~through)
-    return bool(user32.SetLayeredWindowAttributes(hwnd, 0, ALPHA, LWA_ALPHA))
+    return _alpha(hwnd, ALPHA)
 
 
-def _opaque(hwnd: int, more: int = 0) -> None:
+def _opaque(hwnd: int) -> None:
     """Take our transparency off a window again."""
-    user32.SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA)
-    _style(hwnd, off=LAYERED | THROUGH | more)
-    user32.RemovePropW(hwnd, w.UNSEEN)
+    _alpha(hwnd, 255)
+    _style(hwnd, off=LAYERED | THROUGH)
+    _mark(hwnd, 0, off=ON_TOP)
+
+
+def _hold_back(hwnd: int) -> bool:
+    """Have a window not come in front by itself: when it is pressed, or when the person closes the one in front. It
+    has no button in the taskbar then unless it asks for one, and Paint's went away for each stroke."""
+    before = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+    if before & WS_EX_NOACTIVATE:
+        return True
+    ours, noted = WS_EX_NOACTIVATE, NO_ACTIVATE
+    if not before & (WS_EX_TOOLWINDOW | WS_EX_APPWINDOW) and not user32.GetWindow(hwnd, GW_OWNER):
+        ours, noted = ours | WS_EX_APPWINDOW, noted | APP_WINDOW
+    _mark(hwnd, on=noted)
+    return bool(_style(hwnd, on=ours) & WS_EX_NOACTIVATE)
+
+
+def _let_go(hwnd: int) -> None:
+    """It may come in front again."""
+    noted = w.mark_of(hwnd)[1]
+    _style(hwnd, off=(WS_EX_NOACTIVATE if noted & NO_ACTIVATE else 0) | (WS_EX_APPWINDOW if noted & APP_WINDOW else 0))
+    _mark(hwnd, off=NO_ACTIVATE | APP_WINDOW)
+
+
+class Changes:
+    """Changes to windows. Windows waits for the app with nearly all of them, so those of one that is busy are made
+    as soon as it answers, in their order."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._waiting: dict[int, list[Callable[[], None]]] = {}
+
+    def wait(self, hwnd: int) -> bool:
+        """Whether some are still to be made in this window."""
+        return hwnd in self._waiting
+
+    def make(self, hwnd: int, change: Callable[[], None]) -> bool:
+        """Returns whether it is made. If not, it will be."""
+        if not self._is_after_others(hwnd, change):
+            if not _is_busy(hwnd):
+                change()
+                return True
+            with self._lock:
+                first = hwnd not in self._waiting
+                self._waiting.setdefault(hwnd, []).append(change)
+            if first:
+                threading.Thread(target=self._later, args=(hwnd,), name="overshoulder-changes", daemon=True).start()
+        return False
+
+    def _is_after_others(self, hwnd: int, change: Callable[[], None]) -> bool:
+        with self._lock:
+            if hwnd in self._waiting:
+                self._waiting[hwnd].append(change)
+            return hwnd in self._waiting
+
+    def _later(self, hwnd: int) -> None:
+        while True:
+            while w.is_window(hwnd) and _is_busy(hwnd):
+                time.sleep(LOOK_S)
+            with self._lock:
+                if not self._waiting[hwnd] or not w.is_window(hwnd):
+                    del self._waiting[hwnd]
+                    return
+                change = self._waiting[hwnd].pop(0)
+            try:
+                change()
+            except Exception:
+                log.exception("a window could not be put back as it was")
+
+
+CHANGES = Changes()
 
 
 @contextlib.contextmanager
 def stays_behind(top: int) -> Iterator[None]:
-    """Meanwhile a press in the window does not bring it in front. Such a window has no button in the taskbar unless it
-    asks for one, and Paint's went away for each stroke."""
-    before = user32.GetWindowLongPtrW(top, GWL_EXSTYLE)
-    if before & WS_EX_NOACTIVATE:
+    """Meanwhile a press in the window does not bring it in front."""
+    if user32.GetWindowLongPtrW(top, GWL_EXSTYLE) & WS_EX_NOACTIVATE:
         yield
         return
-    ours = WS_EX_NOACTIVATE
-    if not before & (WS_EX_TOOLWINDOW | WS_EX_APPWINDOW) and not user32.GetWindow(top, GW_OWNER):
-        ours |= WS_EX_APPWINDOW
+    if CHANGES.wait(top) or _is_busy(top, WAITS_S):
+        raise BackgroundUnsupported("its app doesn't answer now")
     try:
-        if not _style(top, on=ours) & WS_EX_NOACTIVATE:
+        if not _hold_back(top):
             raise BackgroundUnsupported("its window can't be kept from coming in front")
         yield
     finally:
-        _style(top, off=ours)
+        CHANGES.make(top, lambda: _let_go(top))
 
 
 # -- the press of a pen --------------------------------------------------------------------------
@@ -168,25 +263,53 @@ def press(top: int, x: int, y: int, down: Callable[[], None]) -> None:
         raise BackgroundUnsupported("the pen doesn't reach a window on another desktop")
     if not w.window_rect(top).contains(x, y):
         raise BackgroundUnsupported("this point is not in the window any more")
+    if any(h and not w.takes_our_input(h) for h in (w.window_at(*bg.cursor_pos()), w.foreground())):
+        # What they click now is kept back for a moment, and could not be handed on to that one.
+        raise BackgroundUnsupported(COVERED + "the person works in a program that runs as administrator")
     end = time.monotonic() + HELD_BUTTON_S
     while any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in BUTTONS):  # what they drag must not end up there
         if time.monotonic() > end:
             raise BackgroundUnsupported("the person holds a mouse button down")
         time.sleep(0.005)
     WINDOWS.wait_ready(top)
-    with WINDOWS.lock, HeldClicks() as clicks:  # the lock: it is not to show in the middle of this
+    if CHANGES.wait(top) or _is_busy(top, WAITS_S):
+        raise BackgroundUnsupported(COVERED + "its app doesn't answer now")
+    lifted: list[int] = []
+
+    def let_clicks_through() -> None:
+        """At once, whatever the app does."""
+        for h in lifted:
+            _alpha(h, 0)
+        _frames(FRAMES)
+
+    with WINDOWS.lock_of(top), HeldClicks(let_clicks_through) as clicks:  # the lock: it is not to show in this moment
         if not clicks.ok:
             raise BackgroundUnsupported(COVERED + "Windows doesn't let us keep the person's clicks out of it")
         owned = [h for h, _ in w.owned_windows(top)]
         if any(_is_layered(h) for h in (top, *owned)):
             raise BackgroundUnsupported(COVERED + "its app draws it in a way that the pen can't be let through to")
-        kept = {h for h in (top, *owned) if w.unseen(h) == w.OPEN}
+        kept = {h: state for h in (top, *owned) if (state := w.unseen(h)) in (w.OPEN, w.ALONG)}
         pinned = [h for h in owned if _is_topmost(h)]
         on_top, under, front = _is_topmost(top), _above(top), w.foreground()
-        WINDOWS.lifts(top, owned)
+
+        def lower() -> None:
+            for h in lifted:
+                _style(h, on=THROUGH)
+            _put_under(top, under, front, on_top)
+            _bring_down(top, owned, pinned)
+            _frames(FRAMES)  # only now do clicks go where they did before
+
+        def show_again() -> None:
+            for h in lifted:
+                if h in kept and w.unseen(h):
+                    _alpha(h, ALPHA)
+                else:
+                    _opaque(h)
+
+        lifted += [top, *owned]
         try:
             for h in (*owned, top):
-                _fade(h, w.OPEN if h in kept else w.LIFTED)
+                _fade(h, kept.get(h, w.LIFTED))
             if not all([_pin(h, True) for h in (top, *reversed(owned))]):
                 raise BackgroundUnsupported(COVERED + "Windows doesn't let it on top")
             since = time.perf_counter()
@@ -196,20 +319,15 @@ def press(top: int, x: int, y: int, down: Callable[[], None]) -> None:
                 raise BackgroundUnsupported(
                     "a menu or dialog of the app is open there" if there in owned else
                     COVERED + "it can't be reached under that one")
+            if not clicks.more_time():
+                raise BackgroundUnsupported(COVERED + "its app takes too long")
             down()
             time.sleep(0.01)
         finally:
-            for h in (top, *owned):
-                _style(h, on=THROUGH)
-            _put_under(top, under, front, on_top)
-            for h in reversed(owned):  # they come down with it, or don't
-                _pin(h, h in pinned)
-            _frames(FRAMES)  # only now do clicks go where they did before
+            if not CHANGES.make(top, lower):  # the press may well be what keeps the app busy
+                let_clicks_through()
             clicks.hand_on()
-            for h in (top, *owned):
-                if h not in kept:
-                    _opaque(h)
-            WINDOWS.lifts(top, None)
+            CHANGES.make(top, show_again)
 
 
 def _is_topmost(hwnd: int) -> bool:
@@ -240,6 +358,8 @@ def _put_under(top: int, under: int, front: int, on_top: bool) -> None:
         return
     _pin(top, False)  # over all the others that are not always on top
     now = w.foreground()
+    if now == top != front:  # they went to this one meanwhile, and are to see what they type in
+        return
     if not (under and w.is_window(under) and not _is_topmost(under)):
         # They closed it, or none was there. Then only a window that they went to meanwhile belongs over this one.
         under = now if now != top and (under or now != front) and now and not _is_topmost(now) else 0
@@ -247,32 +367,51 @@ def _put_under(top: int, under: int, front: int, on_top: bool) -> None:
         goes_under(under)
 
 
+def _bring_down(top: int, owned: list[int], pinned: list[int]) -> None:
+    """Its menus and dialogs, topmost first, came down with a window, or didn't. pinned: those that stay on top."""
+    over = _above(top)
+    for h in owned:
+        if h not in pinned:
+            if _is_topmost(h):
+                _pin(h, False)  # over all the others that are not always on top
+                if over:
+                    _place(h, over)
+            over = h
+    for h in reversed(pinned):
+        _pin(h, True)
+
+
 # -- minimized windows ---------------------------------------------------------------------------
 
 class Windows:
-    """The minimized windows that are open for agents, by handle. What is changed in any window is noted on disk, so
-    that the watchdog can undo it if this process ends (put_back)."""
+    """The minimized windows that are open for agents, by handle."""
 
-    def __init__(self, path: Path | None = None):
-        self.path = path
-        self.lock = threading.RLock()  # for as long as a window is being changed
+    def __init__(self) -> None:
         self._books = threading.RLock()  # for what follows, and never for long
+        self._locks: dict[int, threading.RLock] = {}
         self._open: dict[int, float] = {}  # and since when, on time.monotonic()'s clock
         self._with: dict[int, int] = {}  # their menus and dialogs, and which of them each goes with
-        self._lifted: dict[int, list[int]] = {}  # and those that are lifted along
+        self._lent: dict[int, float] = {}  # those that an agent needed the person's mouse in, and since when they show
+        self._refused: dict[int, float] = {}  # those that didn't open, and until when they are left alone
         self._watch: threading.Thread | None = None
         self._watched: set[int] = set()
 
+    def lock_of(self, hwnd: int) -> threading.RLock:
+        """Held while this window is being changed."""
+        with self._books:
+            return self._locks.setdefault(hwnd, threading.RLock())
+
     def open(self, hwnd: int) -> bool:
         """Open a window that is minimized, for agents only. Returns whether it is open like that now."""
-        with self.lock:
+        with self.lock_of(hwnd):
             if not user32.IsIconic(hwnd):
                 return hwnd in self._open
-            if _is_busy(hwnd) or _is_layered(hwnd):
+            if (time.monotonic() < self._refused.get(hwnd, 0.0) or CHANGES.wait(hwnd) or _is_busy(hwnd, 1.0)
+                    or _is_layered(hwnd)):
                 return False
             with self._books:
+                self._lent.pop(hwnd, None)
                 self._open.setdefault(hwnd, 0.0)
-                self._note()
                 if self._watch is None or not self._watch.is_alive():
                     self._watch = threading.Thread(target=self._look, name="overshoulder-unseen", daemon=True)
                     self._watch.start()
@@ -282,8 +421,8 @@ class Windows:
             try:
                 self._show_to_agents(hwnd)
             except BackgroundUnsupported:
-                user32.ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE)  # for when it gets to that
-                self.close(hwnd)
+                self._refused[hwnd] = time.monotonic() + REFUSED_S
+                self._end(hwnd, lambda: _minimize(hwnd))  # its app may get to it only now
                 return False
             self._open[hwnd] = time.monotonic()
             time.sleep(DRAWS_S)
@@ -292,7 +431,9 @@ class Windows:
     def _show_to_agents(self, hwnd: int) -> None:
         if not _fade(hwnd, w.OPEN, THROUGH):
             raise BackgroundUnsupported("its window can't be made transparent")
-        with bg.ForegroundGuard(hwnd, None), stays_behind(hwnd):
+        if not _hold_back(hwnd):
+            raise BackgroundUnsupported("its window can't be kept from coming in front")
+        with bg.ForegroundGuard(hwnd, None):
             bg._take_turn()  # now the app did not get the last input, and may not come in front
             if not _until_iconic(hwnd, False, SW_SHOWNOACTIVATE):  # as large as the screen if it was
                 raise BackgroundUnsupported("its window doesn't open")
@@ -304,27 +445,43 @@ class Windows:
         if since is not None:
             time.sleep(max(0.0, since + READY_S - time.monotonic()))
 
-    def show(self, hwnd: int) -> None:
-        """The person opened it, or their mouse is needed there: from now on it is a window like any other."""
-        with self.lock:
-            if hwnd in self._open:
-                self._end(hwnd)
+    def show(self, hwnd: int, lent: bool = False) -> None:
+        """The person opened it: from now on it is a window like any other. lent: an agent needs their mouse there, and
+        it is minimized again after all when the agents are done, unless the person has gone to it by then."""
+        with self.lock_of(hwnd):
+            with self._books:
+                self._lent.pop(hwnd, None)
+                if hwnd not in self._open:
+                    return
+                if lent:
+                    self._lent[hwnd] = time.monotonic()
+            self._end(hwnd)
 
     def close(self, hwnd: int) -> None:
         """The agents are done with it: it is minimized again, as the person left it."""
-        with self.lock:
+        with self.lock_of(hwnd):
+            with self._books:
+                lent = self._lent.pop(hwnd, None)
             if hwnd in self._open:
-                _minimize(hwnd)
-                self._end(hwnd)
+                self._end(hwnd, lambda: _minimize(hwnd))
+            elif lent and hwnd not in (front := w.foreground(), w.root_owner(front)):
+                CHANGES.make(hwnd, lambda: _minimize(hwnd))
 
-    def _end(self, hwnd: int) -> None:
+    def _end(self, hwnd: int, first: Callable[[], None] = lambda: None) -> None:
         with self._books:
             del self._open[hwnd]
-            for h in [hwnd, *(h for h, top in self._with.items() if top == hwnd)]:
-                self._with.pop(h, None)
+            along = [h for h, top in self._with.items() if top == hwnd]
+            for h in along:
+                del self._with[h]
+
+        def as_it_was() -> None:
+            first()
+            for h in (hwnd, *along):
                 if w.is_window(h) and w.unseen(h):
                     _opaque(h)
-            self._note()
+                    _let_go(h)
+
+        CHANGES.make(hwnd, as_it_was)
 
     def _look(self) -> None:
         """Whether the person has opened one of them, from the taskbar for example: then it comes in front. An app that
@@ -343,7 +500,7 @@ class Windows:
         try:
             while True:
                 with self._books:
-                    tops = list(self._open)
+                    tops, seen = list(self._open), list(self._lent)
                     for top in set(tops) - set(hooks):
                         hooks[top] = user32.SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, shown,
                                                             w.pid_of(top), 0, 0)
@@ -351,18 +508,18 @@ class Windows:
                     for top in set(hooks) - set(tops):
                         user32.UnhookWinEvent(hooks.pop(top))
                         self._watched.discard(top)
-                    if not tops:
+                    if not tops and not seen:
                         self._watch = None
                         return
                 user32.MsgWaitForMultipleObjects(0, None, False, int(LOOK_S * 1000), QS_ALLINPUT)
                 while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
                     user32.DispatchMessageW(ctypes.byref(msg))
                 front = w.foreground()
-                top = next((h for h in (front, w.root_owner(front)) if h in tops), 0) if front else 0
+                top = next((h for h in (front, w.root_owner(front)) if h in (*tops, *seen)), 0) if front else 0
                 try:
-                    if top and top == last and inp.person_idle_s() < 1.0:
+                    if top and top == last and self._went_there(top):
                         self.show(top)
-                    for hwnd in tops:
+                    for hwnd in (*tops, *seen):
                         if not w.is_window(hwnd):
                             self.show(hwnd)
                 except Exception:
@@ -373,45 +530,32 @@ class Windows:
                 user32.UnhookWinEvent(hook)
                 self._watched.discard(top)
 
+    def _went_there(self, top: int) -> bool:
+        """Whether it was the person who brought this window in front, and not the agent that borrowed their mouse."""
+        idle, since = inp.person_idle_s(), self._lent.get(top)
+        return idle < 1.0 and (since is None or idle < time.monotonic() - since)
+
     def _goes_along(self, hwnd: int) -> None:
         """A menu or dialog that a window shows which is open for agents only is not to be seen either."""
         top = next((h for h in list(self._open) if w.is_owned_by(hwnd, h)), 0) or self._menu_of(hwnd)
         if not top or w.unseen(hwnd) or _is_layered(hwnd):
             return
-        _fade(hwnd, w.OPEN, THROUGH)
         with self._books:
-            if top in self._open:
-                self._with = {h: t for h, t in self._with.items() if w.is_window(h)} | {hwnd: top}
-                self._note()
-            else:
+            if top not in self._open:
+                return
+            self._with = {h: t for h, t in self._with.items() if w.is_window(h)} | {hwnd: top}
+
+        def fade() -> None:
+            _fade(hwnd, w.ALONG, THROUGH)
+            if hwnd not in self._with:  # the person opened the window right now
                 _opaque(hwnd)
+
+        CHANGES.make(hwnd, fade)
 
     def _menu_of(self, hwnd: int) -> int:
         """Some menus have no owner. While the person works in another app, the menu of this one is not theirs."""
         return next((h for h in list(self._open) if w.is_menu_of(hwnd, h)
                      and w.app_pid(w.foreground()) != w.app_pid(h)), 0)
-
-    def lifts(self, top: int, owned: list[int] | None) -> None:
-        """press() has these on top of everything for a moment, or no longer (None)."""
-        with self._books:
-            if owned is None:
-                self._lifted.pop(top, None)
-            else:
-                self._lifted[top] = [h for h in owned if h not in self._with]
-            self._note()
-
-    def _note(self) -> None:
-        if self.path is None:
-            return
-        along = {h for owned in self._lifted.values() for h in owned} | set(self._with)
-        changed = [{"hwnd": h, "pid": w.pid_of(h),
-                    "was": "minimized" if h in self._open else "with" if h in along else "covered"}
-                   for h in {**self._open, **self._lifted, **dict.fromkeys(along)}]
-        with contextlib.suppress(OSError):  # it is needed only if this process ends right now
-            if changed:
-                self.path.write_text(json.dumps({"gateway": os.getpid(), "windows": changed}), encoding="utf-8")
-            else:
-                self.path.unlink(missing_ok=True)
 
 
 WINDOWS = Windows()
@@ -419,8 +563,8 @@ WINDOWS = Windows()
 
 def _until_iconic(hwnd: int, iconic: bool, how: int) -> bool:
     """Ask an app to show its window like this until it is minimized, or no longer. Whether it is in time. ShowWindow
-    waits for the app, so it gets a thread of its own. ShowWindowAsync doesn't wait, but in 4 runs of 16 it returned that
-    all was well and Paint stayed minimized, up to ten calls in a row (measured)."""
+    waits for the app, so it gets a thread of its own. ShowWindowAsync doesn't wait, but in 4 runs of 16 it returned
+    that all was well and Paint stayed minimized, up to ten calls in a row (measured)."""
     end, again = time.monotonic() + OPENS_S, 0.0
     while bool(user32.IsIconic(hwnd)) != iconic:
         now = time.monotonic()
@@ -438,31 +582,23 @@ def _minimize(hwnd: int) -> None:
         time.sleep(0.3)  # Windows shows how it shrinks
 
 
-def put_back(path: Path) -> int:
-    """For the watchdog: undo what a gateway that has ended left changed. Returns in how many windows, not counting
-    their menus and dialogs."""
-    try:
-        note = json.loads(path.read_text(encoding="utf-8"))
-        gateway, changed = int(note["gateway"]), [(int(x["hwnd"]), int(x["pid"]), x["was"]) for x in note["windows"]]
-    except (OSError, ValueError, KeyError, TypeError):  # there is none, or the gateway ended while it wrote it
-        return 0
-    if w.is_running(gateway):
-        return 0
-    with contextlib.suppress(OSError):
-        path.unlink()
+def put_back() -> int:
+    """For the watchdog, again and again: undo what a gateway that has ended left changed. Returns in how many windows,
+    not counting their menus and dialogs. An app that doesn't answer keeps its window as it is until the next time."""
     done = 0
-    for hwnd, pid, was in changed:
-        if not w.is_window(hwnd) or w.pid_of(hwnd) != pid:
+    for hwnd in sorted(w.marked(), key=lambda h: bool(user32.GetWindow(h, GW_OWNER))):  # those go with their owners
+        gateway, noted = w.mark_of(hwnd)
+        if not noted or w.is_running(gateway) or _is_busy(hwnd):
             continue
-        if was == "with":
-            _opaque(hwnd)
-            continue
-        done += 1
-        if was == "minimized":
+        state, on_top = noted & 0xF, bool(noted & ON_TOP)
+        if state == w.OPEN:
             _pin(hwnd, False)
             _minimize(hwnd)
-            _opaque(hwnd)
-        else:
-            _put_under(hwnd, 0, 0, False)
-            _opaque(hwnd, WS_EX_NOACTIVATE)
+        elif state == w.LIFTED and not user32.GetWindow(hwnd, GW_OWNER):
+            _put_under(hwnd, 0, 0, on_top)
+        elif state == w.LIFTED and _is_topmost(hwnd) != on_top:
+            _pin(hwnd, on_top)
+        done += state in (w.OPEN, w.LIFTED) and not user32.GetWindow(hwnd, GW_OWNER)
+        _opaque(hwnd)
+        _let_go(hwnd)
     return done

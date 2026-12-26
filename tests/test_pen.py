@@ -27,7 +27,7 @@ class FakeWindows:
     def __init__(self, style=ORDINARY, origin=0, refuse_from=None, owner=0, never=0):
         self.style, self.origin, self.refuse_from, self.owner = style, origin, refuse_from, owner
         self.never = never  # a part of the style that this window does not take
-        self.sent, self.styles, self.devices = [], [], 0
+        self.sent, self.styles, self.devices, self.mark = [], [], 0, 0
 
     def GetSystemMetrics(self, _):
         return self.origin
@@ -57,6 +57,12 @@ class FakeWindows:
     def SetWindowLongPtrW(self, hwnd, _, style):
         self.style = style & ~self.never
 
+    def SetPropW(self, hwnd, name, value):
+        self.mark = value
+
+    def RemovePropW(self, hwnd, name):
+        self.mark = 0
+
 
 @pytest.fixture
 def windows(monkeypatch):
@@ -64,6 +70,7 @@ def windows(monkeypatch):
         fake = FakeWindows(**kw)
         monkeypatch.setattr(pen, "user32", fake)
         monkeypatch.setattr(unseen, "user32", fake)
+        monkeypatch.setattr(unseen.w, "mark_of", lambda hwnd: (fake.mark >> 8, fake.mark & 0xFF))
         monkeypatch.setattr(pen.w, "window_at", at)
         monkeypatch.setattr(pen, "SETTLE_S", 0.0)
         monkeypatch.setattr(pen, "answers", lambda top, timeout_s: True)

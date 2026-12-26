@@ -42,7 +42,10 @@ MOUSE_FLAGS = {0x0201: 0x2, 0x0202: 0x4, 0x0204: 0x8, 0x0205: 0x10, 0x0207: 0x20
 SWAPPED = {0x0201: 0x0204, 0x0202: 0x0205, 0x0204: 0x0201, 0x0205: 0x0202}  # left and right, for SM_SWAPBUTTON
 SM_SWAPBUTTON = 23
 WITH_DATA = (0x020A, 0x020B, 0x020C, 0x020E)  # how far a wheel turned, or which of the side buttons it is
-HANDED_ON = 0x4F564854  # what we write on a click of theirs that we send again
+HANDED_ON = 0x4F564854  # what we write on a click or key of theirs that we send again
+KEYS, KEYS_UP = frozenset({0x0100, 0x0101, 0x0104, 0x0105}), (0x0101, 0x0105)  # the messages for keys
+LLKHF_EXTENDED, VK_PACKET = 0x01, 0xE7
+HELD_S = 1.0  # how long clicks are held at most
 WM_MOUSEMOVE = 0x0200
 VK_TAB, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_RWIN = 0x09, 0x11, 0x1B, 0x5B, 0x5C
 VK_RETURN, VK_MENU, VK_LMENU, VK_RMENU = 0x0D, 0x12, 0xA4, 0xA5
@@ -80,11 +83,13 @@ class MSLLHOOKSTRUCT(ctypes.Structure):
 
 
 def physical_key(lparam) -> bool:
-    return not ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents.flags & LLKHF_INJECTED
+    k = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+    return not k.flags & LLKHF_INJECTED or k.dwExtraInfo == HANDED_ON
 
 
 def physical_mouse(lparam) -> bool:
-    return not ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents.flags & LLMHF_INJECTED
+    m = ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+    return not m.flags & LLMHF_INJECTED or m.dwExtraInfo == HANDED_ON
 
 
 def wait_answering(done: Callable[[], object], timeout_s: float = HOLD_S) -> bool:
@@ -100,79 +105,136 @@ def wait_answering(done: Callable[[], object], timeout_s: float = HOLD_S) -> boo
 
 
 class HeldClicks:
-    """While open, the person's clicks and turns of the wheel wait here. hand_on() sends them on, in their order and
-    where they were made, and from then on they pass. They stay the person's for everybody who looks (is_ours).
+    """While open, the person's clicks and turns of the wheel wait here, and after the first one their keys too: a
+    click with Ctrl must not come after Ctrl was let go. hand_on() sends all of it on, in its order and where it was
+    made, and from then on they pass. They stay the person's for everybody who looks (is_ours).
 
     Windows has picked the window for a click by the time a hook sees it (measured), so while the wrong one is on top
-    there is no other way to keep them out of it. Moving the mouse goes on as ever. `ok` is false without a hook."""
+    there is no other way to keep them out of it. Moving the mouse goes on as ever. `ok` is false without a hook.
 
-    def __init__(self):
+    None waits longer than HELD_S, whatever we are stuck in. Then in_time() is called, which has to let them through
+    to where they belong, and they are handed on."""
+
+    def __init__(self, in_time: Callable[[], None] = lambda: None):
         self.ok = False
+        self._in_time = in_time
         self._held: list[tuple[int, int, int, int]] = []
-        self._passes = False
+        self._passes = self._sending = self._too_late = False
+        self._by_program = False
         self._lock = threading.Lock()  # never while sending: the hook sees that too, and would wait for it
+        self._sends = threading.Lock()
         self._tid = 0
-        self._ready = threading.Event()
+        self._ready, self._done = threading.Event(), threading.Event()
+        self._end = clock() + HELD_S
 
     def __enter__(self) -> HeldClicks:
         self._thread = threading.Thread(target=self._run, name="held-clicks", daemon=True)
         self._thread.start()
         self._ready.wait(2.0)
+        self._end = clock() + HELD_S
+        self._clock = threading.Thread(target=self._look_at_the_time, name="held-clicks-limit", daemon=True)
+        self._clock.start()
         return self
 
     def __exit__(self, *exc) -> bool:
+        self._done.set()
         self.hand_on()
         if self._tid:
             user32.PostThreadMessageW(self._tid, WM_QUIT, 0, 0)
         self._thread.join(2.0)
         return False
 
-    def hold(self, message: int, x: int, y: int, data: int, extra: int) -> bool:
-        """Whether an event of the mouse is to wait. If so it is kept."""
-        if message not in MOUSE_FLAGS or is_ours(extra) or extra == HANDED_ON:
+    def more_time(self) -> bool:
+        """Start the time over. False if it was up already."""
+        with self._lock:
+            self._end = clock() + HELD_S
+            return not self._too_late
+
+    def _look_at_the_time(self) -> None:
+        while not self._done.wait(max(0.0, self._end - clock())):
+            with self._lock:
+                if self._passes:
+                    return
+                self._too_late = clock() >= self._end
+            if self._too_late:
+                try:
+                    self._in_time()
+                except Exception:
+                    log.exception("a window is still in the way of the person's clicks")
+                self.hand_on()
+                return
+
+    def hold(self, message: int, x: int, y: int, data: int, extra: int, by_program: bool = False) -> bool:
+        """Whether an event of the mouse is to wait. If so it is kept. Or a key: then x is the key, y its scan code
+        and data its flags."""
+        if message not in MOUSE_FLAGS and message not in KEYS or is_ours(extra) or extra == HANDED_ON:
             return False
         with self._lock:
-            if not self._passes:
-                self._held.append((message, x, y, data))
-            return not self._passes
+            if self._passes or message in KEYS and not (self._held or self._sending):
+                return False
+            self._held.append((message, x, y, data))
+            self._by_program |= by_program
+            return True
 
     def hand_on(self) -> None:
-        while True:
-            with self._lock:
-                events, self._held = self._held, []
-                self._passes = not events
-            if not events:
-                return
-            at = wt.POINT()
-            user32.GetCursorPos(ctypes.byref(at))
-            hand_on(events, (at.x, at.y))
+        with self._sends:
+            while True:
+                with self._lock:
+                    events, self._held = self._held, []
+                    self._sending, self._passes = bool(events), not events
+                if not events:
+                    return
+                at = wt.POINT()
+                user32.GetCursorPos(ctypes.byref(at))
+                hand_on(events, (at.x, at.y), self._by_program)
 
     def _run(self) -> None:
-        @HOOKPROC
-        def proc(n, wparam, lparam):
-            try:
-                if n == 0 and wparam != WM_MOUSEMOVE:
-                    m = ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                    if self.hold(wparam, m.pt.x, m.pt.y, m.mouseData, m.dwExtraInfo):
+        def hook(told):
+            @HOOKPROC
+            def proc(n, wparam, lparam):
+                try:
+                    if n == 0 and wparam != WM_MOUSEMOVE and self.hold(wparam, *told(lparam)):
                         return 1
-            except Exception:
-                log.exception("a click of the person's could not be held")
-            return user32.CallNextHookEx(None, n, wparam, lparam)
+                except Exception:
+                    log.exception("a click of the person's could not be held")
+                return user32.CallNextHookEx(None, n, wparam, lparam)
+            return proc
 
-        msg = wt.MSG()
+        def of_mouse(lparam):
+            m = ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+            return m.pt.x, m.pt.y, m.mouseData, m.dwExtraInfo, bool(m.flags & LLMHF_INJECTED)
+
+        def of_key(lparam):
+            k = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+            return k.vkCode, k.scanCode, k.flags, k.dwExtraInfo, bool(k.flags & LLKHF_INJECTED)
+
+        mouse, keys, msg = hook(of_mouse), hook(of_key), wt.MSG()
         user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
         self._tid = kernel32.GetCurrentThreadId()
-        hook = user32.SetWindowsHookExW(WH_MOUSE_LL, proc, kernel32.GetModuleHandleW(None), 0)
-        self.ok = bool(hook)
+        module = kernel32.GetModuleHandleW(None)
+        hooks = [user32.SetWindowsHookExW(WH_KEYBOARD_LL, keys, module, 0),
+                 user32.SetWindowsHookExW(WH_MOUSE_LL, mouse, module, 0)]
+        self.ok = all(hooks)
         self._ready.set()
-        while hook and user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+        while self.ok and user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
             pass
-        if hook:
-            user32.UnhookWindowsHookEx(hook)
+        for h in hooks:
+            if h:
+                user32.UnhookWindowsHookEx(h)
 
 
-def hand_on(events: list[tuple[int, int, int, int]], now: tuple[int, int]) -> None:
-    """Send events of the person's mouse again, each (message, x, y, data), and leave the pointer where it is now."""
+_theirs_until = 0.0
+
+
+def is_theirs_again(extra_info: int) -> bool:
+    """Whether this process has sent this on just now for the person's own hand. Any program could write HANDED_ON."""
+    return extra_info == HANDED_ON and clock() < _theirs_until
+
+
+def hand_on(events: list[tuple[int, int, int, int]], now: tuple[int, int], by_program: bool = False) -> None:
+    """Send what the person did again, each as HeldClicks.hold takes it, and leave the pointer where it is now.
+    by_program: a program did some of it."""
+    global _theirs_until
     base, area = inp.MOUSEEVENTF_ABSOLUTE | inp.MOUSEEVENTF_VIRTUALDESK | inp.MOUSEEVENTF_MOVE, inp._virtual_screen()
     # With a mouse for the left hand a hook sees what a button does, and SendInput takes which one it is.
     swapped = SWAPPED if user32.GetSystemMetrics(SM_SWAPBUTTON) else {}
@@ -185,9 +247,20 @@ def hand_on(events: list[tuple[int, int, int, int]], now: tuple[int, int]) -> No
         return inp.INPUT(type=inp.INPUT_MOUSE, mi=inp.MOUSEINPUT(nx, ny, more, base | MOUSE_FLAGS.get(message, 0), 0,
                                                                  HANDED_ON))
 
-    out = [at(x, y, swapped.get(message, message), data) for message, x, y, data in events]
-    if now != events[-1][1:3]:
+    def key(vk: int, scan: int, flags: int, message: int) -> inp.INPUT:
+        how = inp.KEYEVENTF_EXTENDEDKEY if flags & LLKHF_EXTENDED else 0
+        if vk == VK_PACKET:  # a character that a program typed
+            vk, how = 0, inp.KEYEVENTF_UNICODE
+        if message in KEYS_UP:
+            how |= inp.KEYEVENTF_KEYUP
+        return inp.INPUT(type=inp.INPUT_KEYBOARD, ki=inp.KEYBDINPUT(vk, scan, how, 0, HANDED_ON))
+
+    out = [key(x, y, data, message) if message in KEYS else at(x, y, swapped.get(message, message), data)
+           for message, x, y, data in events]
+    clicks = [(x, y) for message, x, y, _ in events if message not in KEYS]
+    if clicks and now != clicks[-1]:
         out.append(at(*now))
+    _theirs_until = 0.0 if by_program else clock() + 1.0
     user32.SendInput(len(out), (inp.INPUT * len(out))(*out), ctypes.sizeof(inp.INPUT))
 
 
