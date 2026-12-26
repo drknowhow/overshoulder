@@ -28,7 +28,7 @@ win32app.py fields
                          group box around it, and a combo box to type in
 
 win32app.py letter
-    main window          one text field, for the person to write in
+    main window          one text field, for the person to write in. It says "click" for each one there
 
 win32app.py jumper
     main window          "Jump" comes in front, "Hang" does and is busy for a second then, "Later" comes 0.7 s
@@ -418,6 +418,8 @@ def pump(going) -> bool:
         if user32.GetMessageW(ctypes.byref(msg), None, 0, 0) <= 0:
             user32.PostQuitMessage(0)  # for the loop outside this one
             return False
+        if msg.message in (0x201, 0x203) and sys.argv[1] == "letter":  # WM_LBUTTONDOWN, WM_LBUTTONDBLCLK
+            say("click")
         if msg.message in (0x100, 0x104) and sys.argv[1] == "jumper":  # WM_KEYDOWN, WM_SYSKEYDOWN
             say(f"key {msg.wParam:#x}")
         if question_open and user32.IsDialogMessageW(question_open[-1], ctypes.byref(msg)):

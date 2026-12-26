@@ -461,6 +461,7 @@ class OnScreen:
 def run(port: int | None = None, hotkey: str = DEFAULT_HOTKEY, idle_resume_s: float = 5.0) -> None:
     import tkinter as tk
 
+    from overshoulder.driver import unseen
     from overshoulder.gateway.lent import LENT_FILE, give_back
     from overshoulder.server import DEFAULT_PORT, ensure_operator_key, operator_key_path
 
@@ -478,7 +479,7 @@ def run(port: int | None = None, hotkey: str = DEFAULT_HOTKEY, idle_resume_s: fl
     root = tk.Tk()
     root.withdraw()
     shown: dict[int, OnScreen] = {}  # by the agent's place
-    lent = operator_key_path().parent / LENT_FILE
+    lent, hidden = (operator_key_path().parent / name for name in (LENT_FILE, unseen.UNSEEN_FILE))
 
     def tidy_up():
         """What a gateway that has ended left behind."""
@@ -487,6 +488,8 @@ def run(port: int | None = None, hotkey: str = DEFAULT_HOTKEY, idle_resume_s: fl
                 view.draw(None, {})
         if give_back(lent, _put_back):
             _say("gave the person's window and pointer back, which an agent had when the gateway ended")
+        if n := unseen.put_back(hidden):
+            _say(f"put {n} window(s) back as the person had them, which agents worked in unseen when the gateway ended")
 
     def poll():
         root.after(TICK_MS, poll)  # first, so that a fault below doesn't end the signs of life

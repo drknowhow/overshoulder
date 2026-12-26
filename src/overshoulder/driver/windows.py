@@ -19,6 +19,8 @@ DWMWA_CLOAKED = 14
 GA_PARENT, GA_ROOTOWNER = 1, 3
 GW_OWNER = 4
 OVERLAY = "OvershoulderOverlay"  # the window property that marks one of our own
+UNSEEN = "OvershoulderUnseen"  # and the one of a window that is there for agents without showing (unseen.py)
+OPEN, LIFTED = 1, 2  # its values: for as long as they work there, or for one press of a pen
 GWL_STYLE, GWL_EXSTYLE = -16, -20
 WS_POPUP, WS_CAPTION, WS_EX_TOPMOST = 0x80000000, 0x00C00000, 0x8
 CLICK_THROUGH = 0x80000 | 0x20  # WS_EX_LAYERED with WS_EX_TRANSPARENT: the mouse goes to what is under it
@@ -176,6 +178,11 @@ def is_overlay(hwnd: int) -> bool:
     return bool(user32.GetPropW(hwnd, OVERLAY))
 
 
+def unseen(hwnd: int) -> int:
+    """OPEN or LIFTED if a window is there for agents without showing, else 0."""
+    return user32.GetPropW(hwnd, UNSEEN) or 0
+
+
 def in_one_line(a: int, b: int) -> bool:
     """Whether two windows are the same, or one lies in the other."""
     return a in (0, b) or bool(user32.IsChild(a, b) or user32.IsChild(b, a))
@@ -324,9 +331,9 @@ def owned_windows(hwnd: int) -> list[tuple[int, Rect]]:
 
 
 def _takes_clicks(hwnd: int) -> bool:
-    """Not a tooltip, nor a window that the mouse goes through."""
-    return "tooltips_class32" not in class_name(hwnd) \
-        and user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & CLICK_THROUGH != CLICK_THROUGH
+    """Not a tooltip, nor a window that the mouse goes through, unless that is our doing."""
+    return "tooltips_class32" not in class_name(hwnd) and (
+        user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & CLICK_THROUGH != CLICK_THROUGH or unseen(hwnd) != 0)
 
 
 def is_menu_of(hwnd: int, window: int) -> bool:

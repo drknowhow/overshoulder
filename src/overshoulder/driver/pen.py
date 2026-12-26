@@ -8,9 +8,9 @@ Measured on Windows Server 2025 with Paint 11.2609 and a WinUI 3 canvas, while s
 window: a pen press brings its window in front, as a click does, and up to 201 of the letters went astray. With
 WS_EX_NOACTIVATE on the window during the stroke it stayed behind, and none did.
 
-The pen lands on whatever is on top at a point, so the window must not be covered there. A pen cannot reach a window
-on another desktop either. A window that has just opened can miss a stroke: 9 of 12 right after it showed, none of 12
-when it had been open 1.5 s longer.
+The pen lands on whatever is on top at a point. A window that is covered there comes on top for the press, without
+showing (unseen.press). A pen cannot reach a window on another desktop. A window that has just opened can miss a stroke:
+9 of 12 right after it showed, none of 12 when it had been open 1.5 s longer.
 """
 
 from __future__ import annotations
@@ -22,15 +22,9 @@ import time
 from collections.abc import Callable, Iterator
 
 from overshoulder.driver import input as inp
+from overshoulder.driver import unseen
 from overshoulder.driver import windows as w
-from overshoulder.driver.background import (
-    GWL_EXSTYLE,
-    WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW,
-    BackgroundUnsupported,
-    NoAnswer,
-    answers,
-)
+from overshoulder.driver.background import BackgroundUnsupported, NoAnswer, answers
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 
@@ -39,13 +33,10 @@ WINUI = frozenset({"Microsoft.UI.Content.DesktopChildSiteBridge", "InputSiteWind
 PT_PEN, FEEDBACK_NONE, PEN_MASK_PRESSURE, PRESSURE = 3, 3, 1, 512
 IN_RANGE, IN_CONTACT = 0x2, 0x4
 DOWN, UPDATE, UP = 0x10000 | IN_RANGE | IN_CONTACT, 0x20000 | IN_RANGE | IN_CONTACT, 0x40000
-SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, GW_OWNER = 76, 77, 4
-WS_EX_APPWINDOW = 0x00040000
+SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN = 76, 77
 STEPS, STEP_S = 20, 0.01
 SETTLE_S = 0.3  # how long after a stroke the app may still bring its window in front for it
 BUSY_S = 2.0  # how long a busy app is waited for before that
-COVERED = ("another window covers this one there, and the pen reaches only what can be seen; the person can move that "
-           "window away")
 
 
 class POINTER_INFO(ctypes.Structure):
@@ -78,12 +69,6 @@ class POINTER_TYPE_INFO(ctypes.Structure):
     _fields_ = [("type", ctypes.c_uint32), ("u", _POINTER)]
 
 
-user32.GetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int]
-user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
-user32.SetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_ssize_t]
-user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
-user32.GetWindow.argtypes = [wt.HWND, wt.UINT]
-user32.GetWindow.restype = wt.HWND
 if hasattr(user32, "CreateSyntheticPointerDevice"):  # since Windows 10 1809
     user32.CreateSyntheticPointerDevice.argtypes = [ctypes.c_uint32, wt.ULONG, ctypes.c_uint32]
     user32.CreateSyntheticPointerDevice.restype = wt.HANDLE
@@ -99,7 +84,7 @@ def is_for(hwnd: int) -> bool:
 
 def tap(top: int, x: int, y: int, count: int = 1) -> None:
     """Tap at a screen point in `top`, `count` times."""
-    with _pen(top, [(x, y)]) as send:
+    with _pen(top) as send:
         for k in range(count):
             time.sleep(0.05 * bool(k))
             send(x, y, DOWN)
@@ -110,7 +95,7 @@ def tap(top: int, x: int, y: int, count: int = 1) -> None:
 def drag(top: int, x0: int, y0: int, x1: int, y1: int, abort: Callable[[], object] | None = None) -> None:
     """Draw from (x0, y0) to (x1, y1) in `top`. If abort raises on the way, the app sees the stroke canceled."""
     path = inp.drag_path(x0, y0, x1, y1, STEPS)
-    with _pen(top, [(x0, y0), *path]) as send:
+    with _pen(top) as send:
         send(x0, y0, DOWN)
         for x, y in path:
             time.sleep(STEP_S)
@@ -122,9 +107,9 @@ def drag(top: int, x0: int, y0: int, x1: int, y1: int, abort: Callable[[], objec
 
 
 @contextlib.contextmanager
-def _pen(top: int, points: list[tuple[int, int]]) -> Iterator[Callable[[int, int, int], None]]:
-    """A pen for one stroke or tap through these points, as send(x, y, flags). An error within takes it away in the
-    middle of the stroke. That is what cancels one: the flag for it came out as an ordinary end (measured)."""
+def _pen(top: int) -> Iterator[Callable[[int, int, int], None]]:
+    """A pen for one stroke, or for taps, as send(x, y, flags). An error within takes it away in the middle of the
+    stroke. That is what cancels one: the flag for it came out as an ordinary end (measured)."""
     if not hasattr(user32, "CreateSyntheticPointerDevice"):
         raise BackgroundUnsupported("this Windows version has no pen for programs")
     if user32.GetSystemMetrics(SM_XVIRTUALSCREEN) or user32.GetSystemMetrics(SM_YVIRTUALSCREEN):
@@ -134,9 +119,18 @@ def _pen(top: int, points: list[tuple[int, int]]) -> Iterator[Callable[[int, int
     sent = False
 
     def send(x: int, y: int, flags: int) -> None:
+        if flags != DOWN or w.window_at(x, y) == top:
+            inject(x, y, flags)
+            return
+        try:
+            unseen.press(top, x, y, lambda: inject(x, y, flags))
+        except BackgroundUnsupported as e:
+            if sent:
+                raise NoAnswer(str(e)) from None
+            raise
+
+    def inject(x: int, y: int, flags: int) -> None:
         nonlocal sent
-        if flags == DOWN and w.window_at(x, y) != top:  # the person may have moved one there since
-            raise NoAnswer(COVERED) if sent else BackgroundUnsupported(COVERED)
         info = POINTER_TYPE_INFO(type=PT_PEN)
         info.penInfo.pointerInfo.pointerType = PT_PEN
         info.penInfo.pointerInfo.pointerFlags = flags
@@ -150,9 +144,7 @@ def _pen(top: int, points: list[tuple[int, int]]) -> Iterator[Callable[[int, int
         sent = True
 
     try:
-        with _stays_behind(top):
-            if any(w.window_at(x, y) != top for x, y in points):
-                raise BackgroundUnsupported(COVERED)
+        with unseen.stays_behind(top):
             try:
                 yield send
             except BaseException:
@@ -167,23 +159,3 @@ def _pen(top: int, points: list[tuple[int, int]]) -> Iterator[Callable[[int, int
     finally:
         if device:
             user32.DestroySyntheticPointerDevice(device)
-
-
-@contextlib.contextmanager
-def _stays_behind(top: int) -> Iterator[None]:
-    """Meanwhile a press in the window does not bring it in front. Such a window has no button in the taskbar unless it
-    asks for one, and Paint's went away for each stroke."""
-    before = user32.GetWindowLongPtrW(top, GWL_EXSTYLE)
-    if before & WS_EX_NOACTIVATE:
-        yield
-        return
-    ours = WS_EX_NOACTIVATE
-    if not before & (WS_EX_TOOLWINDOW | WS_EX_APPWINDOW) and not user32.GetWindow(top, GW_OWNER):
-        ours |= WS_EX_APPWINDOW
-    try:
-        user32.SetWindowLongPtrW(top, GWL_EXSTYLE, before | ours)
-        if not user32.GetWindowLongPtrW(top, GWL_EXSTYLE) & WS_EX_NOACTIVATE:
-            raise BackgroundUnsupported("its window can't be kept from coming in front")
-        yield
-    finally:  # only these bits: the app may have changed others
-        user32.SetWindowLongPtrW(top, GWL_EXSTYLE, user32.GetWindowLongPtrW(top, GWL_EXSTYLE) & ~ours)

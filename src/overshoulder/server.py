@@ -29,6 +29,7 @@ from starlette.responses import JSONResponse
 
 from overshoulder import __version__
 from overshoulder.approvals import SettingsApprover
+from overshoulder.driver.unseen import UNSEEN_FILE, WINDOWS, put_back
 from overshoulder.gateway.clients import default_home
 from overshoulder.gateway.core import Gateway
 from overshoulder.gateway.errors import LeaseBusy, LeaseInvalid, Paused, Unauthorized
@@ -89,8 +90,9 @@ INSTRUCTIONS = """Overshoulder lets you see and operate desktop apps on this Win
    means that the person couldn't do it now either, and it was not done: deal with what it names first.
 6. You work beside the person: act() reaches the window through UI Automation and messages to the
    window itself, so their cursor and the app they are using stay theirs. Typing works that way too,
-   also in browsers. On a canvas such as Paint's it draws with a pen of your own (pen_drag, pen_tap), which
-   needs the window uncovered there. Their real mouse and keyboard are the last resort, for the few steps that have no
+   also in browsers. On a canvas such as Paint's it draws with a pen of your own (pen_drag, pen_tap).
+   The window may be covered or minimized meanwhile: work on, and don't ask them to bring it back.
+   Their real mouse and keyboard are the last resort, for the few steps that have no
    such way and for one you have done without them and looked at since (method="input"). They choose how
    much you may use them (status() shows input_mode): "never", "borrow" (only after they have been idle
    for 15 seconds or more; their cursor and window are put back afterwards, except that a menu or
@@ -786,6 +788,8 @@ def serve(port: int = DEFAULT_PORT, listen_wsl: bool = False) -> None:
     hosts = ["127.0.0.1", BOX_LOOPBACK]
     socks = _take_port(hosts, port)  # first: a second gateway must end before it asks the person anything
     quiet_status_polls()  # on the logger, which uvicorn's own logging setup leaves in place
+    WINDOWS.path = operator_key_path().parent / UNSEEN_FILE
+    put_back(WINDOWS.path)
     daemon = Daemon(port=port)
     daemon.gw.leases.need_watchdog()
     daemon.start_config_guard()

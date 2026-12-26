@@ -24,6 +24,7 @@ import time
 from collections.abc import Callable
 from typing import NamedTuple
 
+from overshoulder.driver import input as inp
 from overshoulder.driver import windows as w
 from overshoulder.driver.input import is_ours
 
@@ -35,6 +36,11 @@ WM_QUIT = 0x0012
 KEY_DOWN = (0x0100, 0x0104)  # WM_KEYDOWN, WM_SYSKEYDOWN
 BUTTON_DOWN = (0x0201, 0x0204, 0x0207, 0x020B)  # left, right, middle, side
 BUTTONS = (0x01, 0x02, 0x04, 0x05, 0x06)  # their virtual keys
+# What SendInput calls each event of the mouse but a move: the buttons down and up, and the wheels.
+MOUSE_FLAGS = {0x0201: 0x2, 0x0202: 0x4, 0x0204: 0x8, 0x0205: 0x10, 0x0207: 0x20, 0x0208: 0x40, 0x020B: 0x80,
+               0x020C: 0x100, 0x020A: 0x800, 0x020E: 0x1000}
+WITH_DATA = (0x020A, 0x020B, 0x020C, 0x020E)  # how far a wheel turned, or which of the side buttons it is
+HANDED_ON = 0x4F564854  # what we write on a click of theirs that we send again
 WM_MOUSEMOVE = 0x0200
 VK_TAB, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_RWIN = 0x09, 0x11, 0x1B, 0x5B, 0x5C
 VK_RETURN, VK_MENU, VK_LMENU, VK_RMENU = 0x0D, 0x12, 0xA4, 0xA5
@@ -89,6 +95,96 @@ def wait_answering(done: Callable[[], object], timeout_s: float = HOLD_S) -> boo
         user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)  # lets in the calls of this thread's hook
         time.sleep(0.001)
     return True
+
+
+class HeldClicks:
+    """While open, the person's clicks and turns of the wheel wait here. hand_on() sends them on, in their order and
+    where they were made, and from then on they pass. They stay the person's for everybody who looks (is_ours).
+
+    Windows has picked the window for a click by the time a hook sees it (measured), so while the wrong one is on top
+    there is no other way to keep them out of it. Moving the mouse goes on as ever. `ok` is false without a hook."""
+
+    def __init__(self):
+        self.ok = False
+        self._held: list[tuple[int, int, int, int]] = []
+        self._passes = False
+        self._lock = threading.Lock()  # never while sending: the hook sees that too, and would wait for it
+        self._tid = 0
+        self._ready = threading.Event()
+
+    def __enter__(self) -> HeldClicks:
+        self._thread = threading.Thread(target=self._run, name="held-clicks", daemon=True)
+        self._thread.start()
+        self._ready.wait(2.0)
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        self.hand_on()
+        if self._tid:
+            user32.PostThreadMessageW(self._tid, WM_QUIT, 0, 0)
+        self._thread.join(2.0)
+        return False
+
+    def hold(self, message: int, x: int, y: int, data: int, extra: int) -> bool:
+        """Whether an event of the mouse is to wait. If so it is kept."""
+        if message not in MOUSE_FLAGS or is_ours(extra) or extra == HANDED_ON:
+            return False
+        with self._lock:
+            if not self._passes:
+                self._held.append((message, x, y, data))
+            return not self._passes
+
+    def hand_on(self) -> None:
+        while True:
+            with self._lock:
+                events, self._held = self._held, []
+                self._passes = not events
+            if not events:
+                return
+            at = wt.POINT()
+            user32.GetCursorPos(ctypes.byref(at))
+            hand_on(events, (at.x, at.y))
+
+    def _run(self) -> None:
+        @HOOKPROC
+        def proc(n, wparam, lparam):
+            try:
+                if n == 0 and wparam != WM_MOUSEMOVE:
+                    m = ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+                    if self.hold(wparam, m.pt.x, m.pt.y, m.mouseData, m.dwExtraInfo):
+                        return 1
+            except Exception:
+                log.exception("a click of the person's could not be held")
+            return user32.CallNextHookEx(None, n, wparam, lparam)
+
+        msg = wt.MSG()
+        user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
+        self._tid = kernel32.GetCurrentThreadId()
+        hook = user32.SetWindowsHookExW(WH_MOUSE_LL, proc, kernel32.GetModuleHandleW(None), 0)
+        self.ok = bool(hook)
+        self._ready.set()
+        while hook and user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            pass
+        if hook:
+            user32.UnhookWindowsHookEx(hook)
+
+
+def hand_on(events: list[tuple[int, int, int, int]], now: tuple[int, int]) -> None:
+    """Send events of the person's mouse again, each (message, x, y, data), and leave the pointer where it is now."""
+    base, area = inp.MOUSEEVENTF_ABSOLUTE | inp.MOUSEEVENTF_VIRTUALDESK | inp.MOUSEEVENTF_MOVE, inp._virtual_screen()
+
+    def at(x: int, y: int, message: int = 0, data: int = 0) -> inp.INPUT:
+        x = min(max(x, area[0]), area[0] + area[2] - 1)  # a hook also sees points just past the edge
+        y = min(max(y, area[1]), area[1] + area[3] - 1)
+        nx, ny = inp.normalize_point(x, y, area)
+        more = ctypes.c_short(data >> 16).value & 0xFFFFFFFF if message in WITH_DATA else 0
+        return inp.INPUT(type=inp.INPUT_MOUSE, mi=inp.MOUSEINPUT(nx, ny, more, base | MOUSE_FLAGS.get(message, 0), 0,
+                                                                 HANDED_ON))
+
+    out = [at(x, y, message, data) for message, x, y, data in events]
+    if now != events[-1][1:3]:
+        out.append(at(*now))
+    user32.SendInput(len(out), (inp.INPUT * len(out))(*out), ctypes.sizeof(inp.INPUT))
 
 
 class Press(NamedTuple):
