@@ -180,10 +180,10 @@ def _stays_behind(top: int) -> Iterator[None]:
     ours = WS_EX_NOACTIVATE
     if not before & (WS_EX_TOOLWINDOW | WS_EX_APPWINDOW) and not user32.GetWindow(top, GW_OWNER):
         ours |= WS_EX_APPWINDOW
-    user32.SetWindowLongPtrW(top, GWL_EXSTYLE, before | ours)
-    if not user32.GetWindowLongPtrW(top, GWL_EXSTYLE) & WS_EX_NOACTIVATE:
-        raise BackgroundUnsupported("its window can't be kept from coming in front")
     try:
+        user32.SetWindowLongPtrW(top, GWL_EXSTYLE, before | ours)
+        if not user32.GetWindowLongPtrW(top, GWL_EXSTYLE) & WS_EX_NOACTIVATE:
+            raise BackgroundUnsupported("its window can't be kept from coming in front")
         yield
     finally:  # only these bits: the app may have changed others
         user32.SetWindowLongPtrW(top, GWL_EXSTYLE, user32.GetWindowLongPtrW(top, GWL_EXSTYLE) & ~ours)

@@ -23,8 +23,9 @@ TOP, ORDINARY = 0x10, 0x200100  # Paint's window style
 class FakeWindows:
     """The calls that pen.py makes. sent: (x, y, flags) of what the pen did; style: the window's."""
 
-    def __init__(self, style=ORDINARY, origin=0, refuse_from=None, owner=0):
+    def __init__(self, style=ORDINARY, origin=0, refuse_from=None, owner=0, never=0):
         self.style, self.origin, self.refuse_from, self.owner = style, origin, refuse_from, owner
+        self.never = never  # a part of the style that this window does not take
         self.sent, self.styles, self.devices = [], [], 0
 
     def GetSystemMetrics(self, _):
@@ -53,7 +54,7 @@ class FakeWindows:
         return self.style
 
     def SetWindowLongPtrW(self, hwnd, _, style):
-        self.style = style
+        self.style = style & ~self.never
 
 
 @pytest.fixture
@@ -121,6 +122,7 @@ def test_a_stroke_that_is_stopped_has_no_end_and_the_pen_is_gone_before_the_wind
     ({"at": lambda x, y: TOP if x < 50 else 0x99}, "another window covers"),  # only at its end
     ({"origin": -1920}, "a monitor lies left"),
     ({"refuse_from": 0}, "refused the pen"),
+    ({"never": bg.WS_EX_NOACTIVATE}, "can't be kept from coming in front"),
 ])
 def test_where_the_pen_cannot_draw_nothing_is_sent(windows, how, why):
     fake = windows(**how)
