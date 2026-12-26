@@ -259,11 +259,16 @@ def test_three_agents_type_at_once_while_they_type(desk, tmp_path):
     desk.lease = svc.acquire(desk.token, f"window:{desk.app.hwnd['main']}")["lease_id"]
 
 
-def strokes_in(app):
-    """What the pen did in the canvas app, each kind once: ["down", "move", "up"] is a whole stroke."""
+def strokes_in(app, count):
+    """What the pen did in the canvas app, each kind once: ["down", "move", "up"] is a whole stroke. count: how many
+    strokes it waits for, as an app can take its first one late."""
     time.sleep(0.2)
-    kinds = [x.split()[1] for x in app.said if x.startswith("pen ")]
-    return [k for i, k in enumerate(kinds) if kinds[i - 1:i] != [k]]
+    end = time.time() + 5
+    while True:
+        kinds = [x.split()[1] for x in app.said if x.startswith("pen ")]
+        if len([k for k in kinds if k in ("up", "canceled")]) >= count or time.time() > end:
+            return [k for i, k in enumerate(kinds) if kinds[i - 1:i] != [k]]
+        time.sleep(0.02)
 
 
 def test_an_agent_draws_with_its_own_pen_while_they_type(desk):
@@ -278,7 +283,7 @@ def test_an_agent_draws_with_its_own_pen_while_they_type(desk):
         dot = desk.act("click", x=r.left + 200, y=r.top + 60)
         desk.hands.done()
         assert [x["result"]["method"] for x in (line, dot)] == ["pen_drag", "pen_tap"]
-        assert (strokes_in(app), "mouse" in app.said) == (["down", "move", "up", "down", "up"], False)
+        assert (strokes_in(app, 2), "mouse" in app.said) == (["down", "move", "up", "down", "up"], False)
         assert line["result"]["background"] and line["verify"]["changed"] and dot["verify"]["changed"], (line, dot)
         assert f"pen down {r.left + 30} {r.top + 30}" in app.said and f"pen up {r.left + 130} {r.top + 90}" in app.said
         assert cursor() == at
@@ -294,7 +299,7 @@ def test_the_pen_does_not_draw_in_a_window_that_covers_the_canvas(desk):
         bg.user32.SetWindowPos(desk.letter.hwnd["main"], None, r.left + 60, r.top - 60, 0, 0, 0x11)  # and on top
         with pytest.raises(GatewayError, match="another window covers this one"):
             desk.act("drag", x=r.left + 30, y=r.top + 30, to_x=r.left + 130, to_y=r.top + 90, method="background")
-        assert strokes_in(app) == [] and desk.front() == desk.letter.hwnd["main"]
+        assert strokes_in(app, 0) == [] and desk.front() == desk.letter.hwnd["main"]
 
 
 def test_a_stroke_that_is_stopped_is_canceled_in_the_app(desk):
@@ -309,7 +314,7 @@ def test_a_stroke_that_is_stopped_is_canceled_in_the_app(desk):
         r = w.window_rect(app.hwnd["canvas"])
         with pytest.raises(GatewayError, match="stopped"):
             pen.drag(app.hwnd["main"], r.left + 30, r.top + 30, r.left + 130, r.top + 90, abort=stop)
-        assert strokes_in(app) == ["down", "move", "canceled"]
+        assert strokes_in(app, 1) == ["down", "move", "canceled"]
 
 
 def test_the_agents_pen_is_not_taken_for_the_person(desk):

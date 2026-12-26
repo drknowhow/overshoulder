@@ -399,7 +399,7 @@ def canvas() -> dict:
         say(f"pen {'canceled' if wp >> 16 & 0x8000 else names[msg]} {at.x} {at.y}")
         user32.ScreenToClient(hwnd, ctypes.byref(at))
         dc = user32.GetDC(hwnd)
-        user32.FillRect(dc, ctypes.byref(wt.RECT(at.x - 4, at.y - 4, at.x + 4, at.y + 4)), 9)  # COLOR_WINDOWTEXT + 1
+        user32.FillRect(dc, ctypes.byref(wt.RECT(at.x - 9, at.y - 9, at.x + 9, at.y + 9)), 9)  # COLOR_WINDOWTEXT + 1
         user32.ReleaseDC(hwnd, dc)
         return 0
 

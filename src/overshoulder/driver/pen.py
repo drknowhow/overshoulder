@@ -28,6 +28,7 @@ from overshoulder.driver.background import (
     WS_EX_TOOLWINDOW,
     BackgroundUnsupported,
     NoAnswer,
+    answers,
 )
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -35,12 +36,13 @@ user32 = ctypes.WinDLL("user32", use_last_error=True)
 # The windows in which WinUI 3 shows an app's content.
 WINUI = frozenset({"Microsoft.UI.Content.DesktopChildSiteBridge", "InputSiteWindowClass"})
 PT_PEN, FEEDBACK_NONE, PEN_MASK_PRESSURE, PRESSURE = 3, 3, 1, 512
-IN_RANGE, IN_CONTACT, CANCELED = 0x2, 0x4, 0x8000
+IN_RANGE, IN_CONTACT = 0x2, 0x4
 DOWN, UPDATE, UP = 0x10000 | IN_RANGE | IN_CONTACT, 0x20000 | IN_RANGE | IN_CONTACT, 0x40000
 SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, GW_OWNER = 76, 77, 4
 WS_EX_APPWINDOW = 0x00040000
 STEPS, STEP_S = 20, 0.01
 SETTLE_S = 0.3  # how long after a stroke the app may still bring its window in front for it
+BUSY_S = 2.0  # how long a busy app is waited for before that
 
 
 class POINTER_INFO(ctypes.Structure):
@@ -103,29 +105,23 @@ def tap(top: int, x: int, y: int, count: int = 1) -> None:
 
 
 def drag(top: int, x0: int, y0: int, x1: int, y1: int, abort: Callable[[], object] | None = None) -> None:
-    """Draw from (x0, y0) to (x1, y1) in `top`. If abort raises on the way, the stroke is canceled."""
+    """Draw from (x0, y0) to (x1, y1) in `top`. If abort raises on the way, the app sees the stroke canceled."""
     path = inp.drag_path(x0, y0, x1, y1, STEPS)
     with _pen(top, [(x0, y0), *path]) as send:
-        at = x0, y0
-        send(*at, DOWN)
-        try:
-            for point in path:
-                time.sleep(STEP_S)
-                if abort:
-                    abort()
-                send(*point, UPDATE)
-                at = point
+        send(x0, y0, DOWN)
+        for x, y in path:
             time.sleep(STEP_S)
-        except BaseException:
-            with contextlib.suppress(NoAnswer):
-                send(*at, UP | CANCELED)
-            raise
-        send(*at, UP)
+            if abort:
+                abort()
+            send(x, y, UPDATE)
+        time.sleep(STEP_S)
+        send(x1, y1, UP)
 
 
 @contextlib.contextmanager
 def _pen(top: int, points: list[tuple[int, int]]) -> Iterator[Callable[[int, int, int], None]]:
-    """A pen for one stroke or tap through these points, as send(x, y, flags)."""
+    """A pen for one stroke or tap through these points, as send(x, y, flags). An error within takes it away in the
+    middle of the stroke. That is what cancels one: the flag for it came out as an ordinary end (measured)."""
     if not hasattr(user32, "CreateSyntheticPointerDevice"):
         raise BackgroundUnsupported("this Windows version has no pen for programs")
     if user32.GetSystemMetrics(SM_XVIRTUALSCREEN) or user32.GetSystemMetrics(SM_YVIRTUALSCREEN):
@@ -155,10 +151,18 @@ def _pen(top: int, points: list[tuple[int, int]]) -> Iterator[Callable[[int, int
                                             "be seen; the person can move that window away")
             try:
                 yield send
+            except BaseException:
+                with inp.injecting():
+                    user32.DestroySyntheticPointerDevice(device)
+                device = None
+                raise
             finally:
-                time.sleep(SETTLE_S * sent)
+                if sent:  # an app that is busy takes the press later, and comes in front then
+                    answers(top, BUSY_S)
+                    time.sleep(SETTLE_S)
     finally:
-        user32.DestroySyntheticPointerDevice(device)
+        if device:
+            user32.DestroySyntheticPointerDevice(device)
 
 
 @contextlib.contextmanager

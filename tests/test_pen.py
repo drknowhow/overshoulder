@@ -36,6 +36,7 @@ class FakeWindows:
 
     def DestroySyntheticPointerDevice(self, _):
         self.devices -= 1
+        self.ended_behind = bool(self.style & bg.WS_EX_NOACTIVATE)
 
     def InjectSyntheticPointerInput(self, _, info, count):
         if self.refuse_from is not None and len(self.sent) >= self.refuse_from:
@@ -62,6 +63,7 @@ def windows(monkeypatch):
         monkeypatch.setattr(pen, "user32", fake)
         monkeypatch.setattr(pen.w, "window_at", at)
         monkeypatch.setattr(pen, "SETTLE_S", 0.0)
+        monkeypatch.setattr(pen, "answers", lambda top, timeout_s: True)
         return fake
     return use
 
@@ -95,7 +97,7 @@ def test_a_window_that_never_comes_in_front_keeps_that(windows):
     assert fake.style == bg.WS_EX_NOACTIVATE
 
 
-def test_a_stroke_that_is_stopped_is_canceled_and_leaves_nothing_behind(windows):
+def test_a_stroke_that_is_stopped_has_no_end_and_the_pen_is_gone_before_the_window_may_come(windows):
     fake = windows()
 
     def stop():
@@ -104,7 +106,7 @@ def test_a_stroke_that_is_stopped_is_canceled_and_leaves_nothing_behind(windows)
 
     with pytest.raises(RuntimeError, match="stopped"):
         pen.drag(TOP, 10, 20, 110, 220, abort=stop)
-    assert fake.sent[-1][2] == pen.UP | pen.CANCELED and fake.sent[-1][:2] == fake.sent[-2][:2]
+    assert [flags for _, _, flags in fake.sent] == [pen.DOWN] + [pen.UPDATE] * 4 and fake.ended_behind
     assert (fake.style, fake.devices) == (ORDINARY, 0)
 
 
