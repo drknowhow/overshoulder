@@ -407,7 +407,9 @@ def in_the_taskbar(title):
     """The middle of a window's button there."""
     found = uia.walk(uia.ElementCache(), ctypes.windll.user32.FindWindowW("Shell_TrayWnd", None), max_nodes=600)
     said = [uia.describe(e) for e in (found[0] if isinstance(found, tuple) else found)]
-    [r] = [d["rect"] for d in said if d.get("type") == "Button" and title in d.get("name", "")] or [said]
+    hits = [d["rect"] for d in said if title in d.get("name", "")]
+    assert hits, [(d.get("type"), d.get("name")) for d in said]
+    r = hits[0]
     return [(r[0] + r[2]) // 2, (r[1] + r[3]) // 2]
 
 

@@ -8,6 +8,8 @@ has to be there after all, so it is there without showing: so transparent that i
 - A minimized window has no size and shows no controls. WINDOWS.open() opens it at the bottom, behind everything, and
   the mouse goes through it. It is minimized again when the agent is done, and shows as soon as the person opens it.
 
+The menus and dialogs of such a window are windows of their own that lie over it. They go with it, just as unseen.
+
 Measured on Windows Server 2025 with Paint 11.2609, wholly covered by a window that somebody typed in:
 - Windows looks up what is under the pen a frame or more after the windows changed. Hit 0.02 s after it was lifted, one
   press of three reached the window; after 0.05 s or two frames all did, 60 of 60.
@@ -51,6 +53,7 @@ HELD_BUTTON_S = 3.0  # how long a mouse button that the person holds down is wai
 OPENS_S, AGAIN_S = 4.0, 0.5  # how long a window may take to open, and when it is asked again
 DRAWS_S, READY_S = 0.5, 1.5  # how long after that it is looked at, and a pen used in it (pen.py)
 LOOK_S = 0.05
+EVENT_OBJECT_SHOW, QS_ALLINPUT = 0x8002, 0x04FF
 GW_HWNDPREV, GW_OWNER = 3, 4
 HWND_TOPMOST, HWND_NOTOPMOST, HWND_BOTTOM = -1, -2, 1
 KEEP = 0x1 | 0x2 | 0x10  # no size, no move, not activated
@@ -71,6 +74,10 @@ user32.SetLayeredWindowAttributes.argtypes = [wt.HWND, wt.DWORD, ctypes.c_ubyte,
 user32.ShowWindowAsync.argtypes = [wt.HWND, ctypes.c_int]
 user32.SetPropW.argtypes = [wt.HWND, wt.LPCWSTR, wt.HANDLE]
 user32.RemovePropW.argtypes = [wt.HWND, wt.LPCWSTR]
+user32.MsgWaitForMultipleObjects.argtypes = [wt.DWORD, wt.LPVOID, wt.BOOL, wt.DWORD, wt.DWORD]
+user32.SetWinEventHook.argtypes = [wt.DWORD, wt.DWORD, wt.HMODULE, bg.WINEVENTPROC, wt.DWORD, wt.DWORD, wt.DWORD]
+user32.SetWinEventHook.restype = wt.HANDLE
+user32.UnhookWinEvent.argtypes = [wt.HANDLE]
 
 
 def _style(hwnd: int, on: int = 0, off: int = 0) -> int:
@@ -95,6 +102,18 @@ def _frames(count: int) -> None:
 
 def _is_busy(hwnd: int) -> bool:
     return bg._ask(hwnd, bg.WM_NULL, timeout_s=1.0) == bg.ERROR_TIMEOUT
+
+
+def _is_layered(hwnd: int) -> bool:
+    """Whether an app makes its window transparent itself: then we can't."""
+    return bool(user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & LAYERED) and not w.unseen(hwnd)
+
+
+def _fade(hwnd: int, state: int, through: int = 0) -> bool:
+    """Make a window transparent, so that nobody sees it. through: and let the mouse and a pen through it."""
+    user32.SetPropW(hwnd, w.UNSEEN, state)
+    _style(hwnd, on=LAYERED | through, off=THROUGH & ~through)
+    return bool(user32.SetLayeredWindowAttributes(hwnd, 0, ALPHA, LWA_ALPHA))
 
 
 def _opaque(hwnd: int, more: int = 0) -> None:
@@ -127,13 +146,10 @@ def stays_behind(top: int) -> Iterator[None]:
 
 def press(top: int, x: int, y: int, down: Callable[[], None]) -> None:
     """Run down(), a press of the agent's pen at a screen point of a window that something covers there."""
-    if user32.GetWindow(top, GW_OWNER) or w.owned_windows(top):  # they would come along, and show
-        raise BackgroundUnsupported(COVERED + "the pen reaches a covered window only while it has no dialog or menu "
-                                    "open, and is none itself")
+    if user32.GetWindow(top, GW_OWNER):  # the window that it belongs to would come along
+        raise BackgroundUnsupported(COVERED + "the pen doesn't reach a dialog under it")
     if w.is_cloaked(top):
         raise BackgroundUnsupported("the pen doesn't reach a window on another desktop")
-    if user32.GetWindowLongPtrW(top, GWL_EXSTYLE) & LAYERED and not w.unseen(top):
-        raise BackgroundUnsupported(COVERED + "its app draws it in a way that the pen can't be let through to")
     if not w.window_rect(top).contains(x, y):
         raise BackgroundUnsupported("this point is not in the window any more")
     end = time.monotonic() + HELD_BUTTON_S
@@ -145,29 +161,38 @@ def press(top: int, x: int, y: int, down: Callable[[], None]) -> None:
     with WINDOWS.lock, HeldClicks() as clicks:  # the lock: it is not to show in the middle of this
         if not clicks.ok:
             raise BackgroundUnsupported(COVERED + "Windows doesn't let us keep the person's clicks out of it")
-        kept, under, front = w.unseen(top) == w.OPEN, _above(top), w.foreground()
-        WINDOWS.note(top, lifted=True)
+        owned = [h for h, _ in w.owned_windows(top)]
+        if any(_is_layered(h) for h in (top, *owned)):
+            raise BackgroundUnsupported(COVERED + "its app draws it in a way that the pen can't be let through to")
+        kept = {h for h in (top, *owned) if w.unseen(h) == w.OPEN}
+        pinned = [h for h in owned if _is_topmost(h)]
+        under, front = _above(top), w.foreground()
+        WINDOWS.lifts(top, owned)
         try:
-            if not kept:
-                user32.SetPropW(top, w.UNSEEN, w.LIFTED)
-            _style(top, on=LAYERED, off=THROUGH)
-            user32.SetLayeredWindowAttributes(top, 0, ALPHA, LWA_ALPHA)
+            for h in (*owned, top):
+                _fade(h, w.OPEN if h in kept else w.LIFTED)
             _place(top, HWND_TOPMOST)
             since = time.perf_counter()
             _frames(FRAMES)
             time.sleep(max(0.0, HITTABLE_S - (time.perf_counter() - since)))
-            if w.window_at(x, y) != top:
-                raise BackgroundUnsupported(COVERED + "it can't be reached under that one")
+            if (there := w.window_at(x, y)) != top:
+                raise BackgroundUnsupported(
+                    "a menu or dialog of the app is open there" if there in owned else
+                    COVERED + "it can't be reached under that one")
             down()
             time.sleep(0.01)
         finally:
-            _style(top, on=THROUGH)
+            for h in (top, *owned):
+                _style(h, on=THROUGH)
             _put_under(top, under, front)
+            for h in reversed(pinned):  # they came down with it
+                _place(h, HWND_TOPMOST)
             _frames(FRAMES)  # only now do clicks go where they did before
             clicks.hand_on()
-            if not kept:
-                _opaque(top)
-            WINDOWS.note(top, lifted=False)
+            for h in (top, *owned):
+                if h not in kept:
+                    _opaque(h)
+            WINDOWS.lifts(top, None)
 
 
 def _is_topmost(hwnd: int) -> bool:
@@ -181,7 +206,7 @@ def _above(top: int) -> int:
         h = user32.GetWindow(h, GW_HWNDPREV) or 0
         if not h or _is_topmost(h) != kind:
             return 0
-        if user32.IsWindowVisible(h):
+        if user32.IsWindowVisible(h) and not w.is_owned_by(h, top):
             return h
     return 0
 
@@ -210,39 +235,42 @@ class Windows:
 
     def __init__(self, path: Path | None = None):
         self.path = path
-        self.lock = threading.RLock()
+        self.lock = threading.RLock()  # for as long as a window is being changed
+        self._books = threading.RLock()  # for what follows, and never for long
         self._open: dict[int, float] = {}  # and since when, on time.monotonic()'s clock
-        self._lifted: set[int] = set()
+        self._with: dict[int, int] = {}  # their menus and dialogs, and which of them each goes with
+        self._lifted: dict[int, list[int]] = {}  # and those that are lifted along
         self._watch: threading.Thread | None = None
+        self._watched: set[int] = set()
 
     def open(self, hwnd: int) -> bool:
         """Open a window that is minimized, for agents only. Returns whether it is open like that now."""
         with self.lock:
             if not user32.IsIconic(hwnd):
                 return hwnd in self._open
-            if _is_busy(hwnd):
+            if _is_busy(hwnd) or _is_layered(hwnd):
                 return False
-            if hwnd not in self._open:
-                if user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & LAYERED:
-                    return False  # its app does that itself, and then it can't be made transparent
-                self._open[hwnd] = 0.0
-                self.note(hwnd, lifted=False)
+            with self._books:
+                self._open.setdefault(hwnd, 0.0)
+                self._note()
+                if self._watch is None or not self._watch.is_alive():
+                    self._watch = threading.Thread(target=self._look, name="overshoulder-unseen", daemon=True)
+                    self._watch.start()
+            end = time.monotonic() + 1.0
+            while hwnd not in self._watched and time.monotonic() < end:  # a dialog that it has shows with it
+                time.sleep(0.005)
             try:
                 self._show_to_agents(hwnd)
             except BackgroundUnsupported:
+                user32.ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE)  # for when it gets to that
                 self.close(hwnd)
                 return False
             self._open[hwnd] = time.monotonic()
             time.sleep(DRAWS_S)
-            if self._watch is None or not self._watch.is_alive():
-                self._watch = threading.Thread(target=self._look, name="overshoulder-unseen", daemon=True)
-                self._watch.start()
             return True
 
     def _show_to_agents(self, hwnd: int) -> None:
-        user32.SetPropW(hwnd, w.UNSEEN, w.OPEN)
-        _style(hwnd, on=LAYERED | THROUGH)
-        if not user32.SetLayeredWindowAttributes(hwnd, 0, ALPHA, LWA_ALPHA):
+        if not _fade(hwnd, w.OPEN, THROUGH):
             raise BackgroundUnsupported("its window can't be made transparent")
         with bg.ForegroundGuard(hwnd, None), stays_behind(hwnd):
             bg._take_turn()  # now the app did not get the last input, and may not come in front
@@ -259,55 +287,111 @@ class Windows:
     def show(self, hwnd: int) -> None:
         """The person opened it, or their mouse is needed there: from now on it is a window like any other."""
         with self.lock:
-            if hwnd not in self._open:
-                return
-            del self._open[hwnd]
-            if w.is_window(hwnd):
-                _opaque(hwnd)
-            self.note(hwnd, lifted=False)
+            if hwnd in self._open:
+                self._end(hwnd)
 
     def close(self, hwnd: int) -> None:
         """The agents are done with it: it is minimized again, as the person left it."""
         with self.lock:
             if hwnd in self._open:
-                del self._open[hwnd]
                 _minimize(hwnd)
-                self.note(hwnd, lifted=False)
+                self._end(hwnd)
+
+    def _end(self, hwnd: int) -> None:
+        with self._books:
+            del self._open[hwnd]
+            for h in [hwnd, *(h for h, top in self._with.items() if top == hwnd)]:
+                self._with.pop(h, None)
+                if w.is_window(h) and w.unseen(h):
+                    _opaque(h)
+            self._note()
 
     def _look(self) -> None:
         """Whether the person has opened one of them, from the taskbar for example: then it comes in front. An app that
-        comes there by itself is sent back at once while they use the PC (ForegroundGuard)."""
-        last = 0
-        while True:
-            time.sleep(LOOK_S)
-            with self.lock:
-                if not self._open:
-                    self._watch = None
-                    return
+        comes there by itself is sent back at once while they use the PC (ForegroundGuard). And whether one opens a
+        menu or a dialog."""
+        last, hooks, msg = 0, {}, wt.MSG()
+
+        @bg.WINEVENTPROC
+        def shown(_hook, _event, hwnd, part, child, _thread, _ms):
+            try:
+                if hwnd and not part and not child:
+                    self._goes_along(hwnd)
+            except Exception:
+                log.exception("a menu or dialog of a window that is out of sight may show")
+
+        try:
+            while True:
+                with self._books:
+                    tops = list(self._open)
+                    for top in set(tops) - set(hooks):
+                        hooks[top] = user32.SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, shown,
+                                                            w.pid_of(top), 0, 0)
+                        self._watched.add(top)
+                    for top in set(hooks) - set(tops):
+                        user32.UnhookWinEvent(hooks.pop(top))
+                        self._watched.discard(top)
+                    if not tops:
+                        self._watch = None
+                        return
+                user32.MsgWaitForMultipleObjects(0, None, False, int(LOOK_S * 1000), QS_ALLINPUT)
+                while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
+                    user32.DispatchMessageW(ctypes.byref(msg))
                 front = w.foreground()
-                top = next((h for h in (front, w.root_owner(front)) if h in self._open), 0) if front else 0
+                top = next((h for h in (front, w.root_owner(front)) if h in tops), 0) if front else 0
                 try:
                     if top and top == last and inp.person_idle_s() < 1.0:
                         self.show(top)
-                    for hwnd in [h for h in self._open if not w.is_window(h)]:
-                        del self._open[hwnd]
-                        self.note(hwnd, lifted=False)
+                    for hwnd in tops:
+                        if not w.is_window(hwnd):
+                            self.show(hwnd)
                 except Exception:
                     log.exception("the watch for windows that the person opens failed")
                 last = top
+        finally:
+            for top, hook in hooks.items():
+                user32.UnhookWinEvent(hook)
+                self._watched.discard(top)
 
-    def note(self, hwnd: int, lifted: bool) -> None:
-        with self.lock:
-            (self._lifted.add if lifted else self._lifted.discard)(hwnd)
-            if self.path is None:
-                return
-            changed = [{"hwnd": h, "pid": w.pid_of(h), "open": h in self._open}
-                       for h in {*self._open, *self._lifted}]
-            with contextlib.suppress(OSError):  # it is needed only if this process ends right now
-                if changed:
-                    self.path.write_text(json.dumps({"gateway": os.getpid(), "windows": changed}), encoding="utf-8")
-                else:
-                    self.path.unlink(missing_ok=True)
+    def _goes_along(self, hwnd: int) -> None:
+        """A menu or dialog that a window shows which is open for agents only is not to be seen either."""
+        top = next((h for h in list(self._open) if w.is_owned_by(hwnd, h)), 0) or self._menu_of(hwnd)
+        if not top or w.unseen(hwnd) or _is_layered(hwnd):
+            return
+        _fade(hwnd, w.OPEN, THROUGH)
+        with self._books:
+            if top in self._open:
+                self._with = {h: t for h, t in self._with.items() if w.is_window(h)} | {hwnd: top}
+                self._note()
+            else:
+                _opaque(hwnd)
+
+    def _menu_of(self, hwnd: int) -> int:
+        """Some menus have no owner. While the person works in another app, the menu of this one is not theirs."""
+        return next((h for h in list(self._open) if w.is_menu_of(hwnd, h)
+                     and w.app_pid(w.foreground()) != w.app_pid(h)), 0)
+
+    def lifts(self, top: int, owned: list[int] | None) -> None:
+        """press() has these on top of everything for a moment, or no longer (None)."""
+        with self._books:
+            if owned is None:
+                self._lifted.pop(top, None)
+            else:
+                self._lifted[top] = [h for h in owned if h not in self._with]
+            self._note()
+
+    def _note(self) -> None:
+        if self.path is None:
+            return
+        along = {h for owned in self._lifted.values() for h in owned} | set(self._with)
+        changed = [{"hwnd": h, "pid": w.pid_of(h),
+                    "was": "minimized" if h in self._open else "with" if h in along else "covered"}
+                   for h in {**self._open, **self._lifted, **dict.fromkeys(along)}]
+        with contextlib.suppress(OSError):  # it is needed only if this process ends right now
+            if changed:
+                self.path.write_text(json.dumps({"gateway": os.getpid(), "windows": changed}), encoding="utf-8")
+            else:
+                self.path.unlink(missing_ok=True)
 
 
 WINDOWS = Windows()
@@ -328,18 +412,16 @@ def _until_iconic(hwnd: int, iconic: bool, how: int) -> bool:
 
 
 def _minimize(hwnd: int) -> None:
-    if not w.is_window(hwnd):
-        return
-    if not user32.IsIconic(hwnd) and _until_iconic(hwnd, True, SW_SHOWMINNOACTIVE):
+    if w.is_window(hwnd) and not user32.IsIconic(hwnd) and _until_iconic(hwnd, True, SW_SHOWMINNOACTIVE):
         time.sleep(0.3)  # Windows shows how it shrinks
-    _opaque(hwnd)
 
 
 def put_back(path: Path) -> int:
-    """For the watchdog: undo what a gateway that has ended left changed. Returns in how many windows."""
+    """For the watchdog: undo what a gateway that has ended left changed. Returns in how many windows, not counting
+    their menus and dialogs."""
     try:
         note = json.loads(path.read_text(encoding="utf-8"))
-        gateway, changed = int(note["gateway"]), [(int(x["hwnd"]), int(x["pid"]), x["open"]) for x in note["windows"]]
+        gateway, changed = int(note["gateway"]), [(int(x["hwnd"]), int(x["pid"]), x["was"]) for x in note["windows"]]
     except (OSError, ValueError, KeyError, TypeError):  # there is none, or the gateway ended while it wrote it
         return 0
     if w.is_running(gateway):
@@ -347,13 +429,17 @@ def put_back(path: Path) -> int:
     with contextlib.suppress(OSError):
         path.unlink()
     done = 0
-    for hwnd, pid, was_open in changed:
+    for hwnd, pid, was in changed:
         if not w.is_window(hwnd) or w.pid_of(hwnd) != pid:
             continue
+        if was == "with":
+            _opaque(hwnd)
+            continue
         done += 1
-        if was_open:
+        if was == "minimized":
             _place(hwnd, HWND_NOTOPMOST)
             _minimize(hwnd)
+            _opaque(hwnd)
         else:
             _put_under(hwnd, 0, 0)
             _opaque(hwnd, WS_EX_NOACTIVATE)

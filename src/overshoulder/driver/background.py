@@ -46,7 +46,7 @@ MK_LBUTTON, MK_RBUTTON = 0x0001, 0x0002
 SMTO_NORMAL = 0x0000
 ERROR_ACCESS_DENIED, ERROR_TIMEOUT = 5, 1460
 CWP_SKIPINVISIBLE, CWP_SKIPDISABLED, CWP_SKIPTRANSPARENT = 0x0001, 0x0002, 0x0004
-GA_ROOT, GW_HWNDNEXT = 2, 2
+GA_ROOT, GW_HWNDNEXT, GW_CHILD = 2, 2, 5
 GWL_STYLE, GWL_EXSTYLE = -16, -20
 WS_POPUP, WS_EX_TRANSPARENT, WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE = 0x80000000, 0x00000020, 0x00000080, 0x08000000
 BS_TYPE, BS_GROUPBOX = 0xF, 0x7
@@ -400,6 +400,8 @@ def _child_at(parent: int, x: int, y: int) -> int:
     """The child of a window that gets a click at a screen point, or 0. A group box gets none itself. In classic dialogs
     it lies over the controls that it frames, which are not its children there. A transparent child counts only if it
     has one of its own at that point, as the frame around a web page in WinForms does."""
+    if w.unseen(parent):  # the mouse goes through it, and Windows tells of no child in it then
+        return _first_there(w.user32.GetWindow(parent, GW_CHILD), x, y)
     pt = wt.POINT(x, y)
     user32.ScreenToClient(parent, ctypes.byref(pt))
     c = user32.ChildWindowFromPointEx(parent, pt, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT)
@@ -408,11 +410,16 @@ def _child_at(parent: int, x: int, y: int) -> int:
         if c and c != parent and not _child_at(c, x, y):
             return 0
     while c and c != parent and is_group_box(c) and not _child_at(c, x, y):
-        c = w.user32.GetWindow(c, GW_HWNDNEXT)
-        while c and not (user32.IsWindowVisible(c) and user32.IsWindowEnabled(c) and w.window_rect(c).contains(x, y)
-                         and not user32.GetWindowLongW(c, GWL_EXSTYLE) & WS_EX_TRANSPARENT):
-            c = w.user32.GetWindow(c, GW_HWNDNEXT)
+        c = _first_there(w.user32.GetWindow(c, GW_HWNDNEXT), x, y)
     return 0 if c == parent else c or 0
+
+
+def _first_there(c: int, x: int, y: int) -> int:
+    """This child or the next one after it that gets a click at a screen point, or 0."""
+    while c and not (user32.IsWindowVisible(c) and user32.IsWindowEnabled(c) and w.window_rect(c).contains(x, y)
+                     and not user32.GetWindowLongW(c, GWL_EXSTYLE) & WS_EX_TRANSPARENT):
+        c = w.user32.GetWindow(c, GW_HWNDNEXT)
+    return c or 0
 
 
 def in_client(hwnd: int, x: int, y: int) -> bool:

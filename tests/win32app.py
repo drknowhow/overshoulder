@@ -399,6 +399,8 @@ def canvas() -> dict:
             child(hwnd, "Static", "", at.x - 15, at.y - 15, 30, 30, style=4)  # SS_BLACKRECT
         return 0
 
+    # Else the taskbar has one button for all windows of Python.
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Overshoulder.CanvasTest")
     cls = "Microsoft.UI.Content.DesktopChildSiteBridge"
     register(cls, proc)
     main = user32.CreateWindowExW(0, "OvershoulderWin32Test", "Overshoulder canvas test", 0x00CF0000, 520, 400, 420,

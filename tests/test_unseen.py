@@ -15,7 +15,7 @@ from overshoulder.driver import acts, overlay, person, unseen  # noqa: E402
 from overshoulder.driver import background as bg  # noqa: E402
 from overshoulder.driver import windows as w  # noqa: E402
 
-APP, OTHER, THEIRS, PINNED = 0x10, 0x20, 0x30, 0x40
+APP, OTHER, THEIRS, PINNED, MENU = 0x10, 0x20, 0x30, 0x40, 0x50
 ORDINARY, TOPMOST = 0x200100, 0x8
 AT = (50, 60)
 
@@ -29,10 +29,34 @@ class Desk:
         self.style = {PINNED: ORDINARY | TOPMOST, THEIRS: ORDINARY, OTHER: ORDINARY, APP: ORDINARY}
         self.alpha, self.props, self.iconic, self.placed = {}, {}, set(), []
         self.front, self.pid, self.buttons, self.opens = THEIRS, 700, 0, 1  # opens: when asked that many times
+        self.owner, self.elsewhere = {}, set()  # those that are not at AT
+        self.hook, self.shown = None, []
         self.happens = lambda: None  # what happens while the window is lifted
         self.seen = []
 
+    def shows(self, h, style=ORDINARY | TOPMOST, owner=APP):
+        """The app opens a menu."""
+        self.order.insert(0, h)
+        self.style[h], self.owner[h] = style, owner
+        self.shown.append(h)
+
     # user32
+    def SetWinEventHook(self, first, last, module, proc, pid, thread, flags):
+        assert (first, last, pid, flags) == (unseen.EVENT_OBJECT_SHOW, unseen.EVENT_OBJECT_SHOW, 700, 0)
+        self.hook = proc
+        return 1
+
+    def UnhookWinEvent(self, _):
+        self.hook = None
+
+    def MsgWaitForMultipleObjects(self, *_):
+        unseen.time.sleep(0.005)
+        while self.shown:
+            self.hook(None, 0x8002, self.shown.pop(0), 0, 0, 0, 0)
+
+    def PeekMessageW(self, *_):
+        return 0
+
     def GetWindowLongPtrW(self, h, _):
         return self.style[h]
 
@@ -41,7 +65,7 @@ class Desk:
 
     def GetWindow(self, h, which):
         if which == unseen.GW_OWNER:
-            return 0
+            return self.owner.get(h, 0)
         i = self.order.index(h)
         return self.order[i - 1] if i else 0
 
@@ -52,6 +76,15 @@ class Desk:
         return h in self.iconic
 
     def SetWindowPos(self, h, after, *_):
+        self.place(h, after)
+        for x in [x for x in self.order if self.owner.get(x) == h]:  # those it owns go with it, and lie over it
+            if after in (unseen.HWND_TOPMOST, unseen.HWND_NOTOPMOST):
+                self.style[x] = self.style[x] & ~TOPMOST | self.style[h] & TOPMOST
+            if not (self.style[x] ^ self.style[h]) & TOPMOST:
+                self.order.remove(x)
+                self.order.insert(self.order.index(h), x)
+
+    def place(self, h, after):
         self.order.remove(h)
         pinned = [x for x in self.order if self.style[x] & TOPMOST]
         if after == unseen.HWND_TOPMOST:
@@ -89,7 +122,8 @@ class Desk:
 
     # windows.py
     def at(self, x, y):
-        return next(h for h in self.order if h not in self.iconic and not self.style[h] & unseen.THROUGH)
+        return next(h for h in self.order if h not in self.iconic and not self.style[h] & unseen.THROUGH
+                    and h not in self.elsewhere)
 
     def drawn(self, count):
         self.seen.append((self.at(*AT), self.alpha.get(APP, 255), self.style[APP] & unseen.LAYERED))
@@ -129,7 +163,9 @@ def desk(monkeypatch, tmp_path):
     monkeypatch.setattr(unseen, "OPENS_S", 0.05)
     monkeypatch.setattr(unseen, "HELD_BUTTON_S", 0.05)
     for name, does in {"window_at": d.at, "foreground": lambda: d.front, "is_window": lambda h: h in d.order,
-                       "is_cloaked": lambda h: False, "owned_windows": lambda h: [], "pid_of": lambda h: d.pid,
+                       "is_cloaked": lambda h: False, "pid_of": lambda h: d.pid,
+                       "owned_windows": lambda h: [(x, None) for x in d.order if d.owner.get(x) == h],
+                       "is_owned_by": lambda h, owner: d.owner.get(h) == owner, "is_menu_of": lambda h, top: False,
                        "window_rect": lambda h: w.Rect(0, 0, 100, 100), "unseen": lambda h: d.props.get(h, 0),
                        "root_owner": lambda h: h, "is_running": lambda pid: False}.items():
         monkeypatch.setattr(unseen.w, name, does)
@@ -190,7 +226,7 @@ def test_a_press_that_fails_leaves_nothing_behind(desk):
 
 
 @pytest.mark.parametrize("how, why", [
-    (lambda d, m: m.setattr(unseen.w, "owned_windows", lambda h: [(1, None)]), "no dialog or menu"),
+    (lambda d, m: d.owner.update({APP: THEIRS}), "a dialog under it"),
     (lambda d, m: m.setattr(unseen.w, "is_cloaked", lambda h: True), "another desktop"),
     (lambda d, m: d.style.update({APP: ORDINARY | unseen.LAYERED}), "draws it in a way"),
     (lambda d, m: m.setattr(unseen.w, "window_rect", lambda h: w.Rect(0, 0, 10, 10)), "not in the window"),
@@ -203,6 +239,29 @@ def test_what_would_show_or_could_catch_a_click_is_not_lifted(desk, monkeypatch,
     with pytest.raises(bg.BackgroundUnsupported, match=why):
         unseen.press(APP, *AT, lambda: pytest.fail("pressed"))
     assert (desk.style, desk.alpha, desk.order) == (before, {}, [PINNED, THEIRS, OTHER, APP])
+
+
+def test_an_open_menu_goes_along_unseen_and_is_on_top_again_afterwards(desk):
+    """Else no press reached an app like Paint while its size menu or the bar of its text tool is open."""
+    desk.shows(MENU)
+    desk.elsewhere.add(MENU)
+    then = []
+
+    def down():
+        then.append((desk.at(*AT), desk.alpha[APP], desk.alpha[MENU], desk.order[:2]))
+        assert {x["hwnd"]: x["was"] for x in noted()["windows"]} == {APP: "covered", MENU: "with"}
+
+    unseen.press(APP, *AT, down)
+    assert then == [(APP, 1, 1, [MENU, APP])]
+    assert desk.order == [MENU, PINNED, THEIRS, OTHER, APP] and desk.quiet() and noted() is None
+    assert (desk.style[MENU], desk.alpha[MENU]) == (ORDINARY | TOPMOST, 255)
+
+
+def test_a_press_is_not_for_what_lies_under_an_open_menu(desk):
+    desk.shows(MENU)
+    with pytest.raises(bg.BackgroundUnsupported, match="menu or dialog of the app is open there"):
+        unseen.press(APP, *AT, lambda: pytest.fail("pressed"))
+    assert desk.quiet() and desk.alpha[MENU] == 255
 
 
 def test_what_they_drag_is_waited_for(desk):
@@ -231,6 +290,7 @@ def test_it_goes_back_under_what_they_work_in(desk, before, happens, after):
 @pytest.fixture
 def small(desk, monkeypatch):
     monkeypatch.setattr(unseen.threading.Thread, "start", lambda self: None)  # its watch: called by hand
+    unseen.WINDOWS._watched = {APP}
     desk.iconic.add(APP)
     return desk
 
@@ -240,7 +300,7 @@ def test_a_minimized_window_opens_for_agents_only_and_is_minimized_again(small):
     assert APP not in small.iconic and small.order[-1] == APP and small.placed == [unseen.SW_SHOWNOACTIVATE]
     assert (small.alpha[APP], small.props[APP]) == (1, w.OPEN)
     assert small.style[APP] == ORDINARY | unseen.LAYERED | unseen.THROUGH
-    assert noted()["windows"] == [{"hwnd": APP, "pid": 700, "open": True}]
+    assert noted()["windows"] == [{"hwnd": APP, "pid": 700, "was": "minimized"}]
     assert unseen.WINDOWS.open(APP) and len(small.placed) == 1  # it is open
     unseen.WINDOWS.close(APP)
     assert small.placed[1:] == [unseen.SW_SHOWMINNOACTIVE]
@@ -260,7 +320,7 @@ def test_a_press_in_one_leaves_it_out_of_sight(small):
     unseen.press(APP, *AT, lambda: None)
     assert (small.alpha[APP], small.props[APP], small.order[-1]) == (1, w.OPEN, APP)
     assert small.style[APP] == ORDINARY | unseen.LAYERED | unseen.THROUGH
-    assert noted()["windows"][0]["open"]
+    assert noted()["windows"][0]["was"] == "minimized"
 
 
 def test_an_app_that_misses_the_first_call_is_asked_again(small):
@@ -281,6 +341,7 @@ def test_a_pen_waits_until_a_window_that_has_just_opened_is_ready(small, monkeyp
 def test_one_that_does_not_open_stays_minimized(small):
     small.opens = 10**9
     assert not unseen.WINDOWS.open(APP)
+    assert small.placed[-1] == unseen.SW_SHOWMINNOACTIVE  # its app may get to the calls only now
     assert APP in small.iconic and small.quiet() and noted() is None
 
 
@@ -296,28 +357,62 @@ def test_it_shows_when_the_person_opens_it(small, monkeypatch, front, idle, show
     small.front, turns = front, []
     monkeypatch.setattr(unseen.inp, "person_idle_s", lambda: idle)
 
-    def tick(_):
+    def tick(*_):
         turns.append(1)
         if len(turns) > 4:
             unseen.WINDOWS._open.clear()
 
-    monkeypatch.setattr(unseen.time, "sleep", tick)
+    monkeypatch.setattr(small, "MsgWaitForMultipleObjects", tick)
     unseen.WINDOWS._look()
+    assert small.hook is None
     assert small.quiet() == shows and len(small.placed) == 1
+
+
+@pytest.mark.parametrize("ends", ["close", "show"])
+def test_a_menu_that_opens_meanwhile_is_not_seen_either(desk, ends):
+    desk.iconic.add(APP)
+    assert unseen.WINDOWS.open(APP)
+    desk.shows(MENU)
+    desk.shows(OTHER + 1, owner=OTHER)  # one of another window
+    end = unseen.time.monotonic() + 2
+    while MENU not in unseen.WINDOWS._with and unseen.time.monotonic() < end:
+        unseen.time.sleep(0.005)
+    assert (desk.alpha[MENU], desk.props[MENU]) == (1, w.OPEN) and desk.style[MENU] & unseen.THROUGH
+    assert noted()["windows"][1] == {"hwnd": MENU, "pid": 700, "was": "with"}
+    desk.elsewhere.add(MENU)
+    unseen.press(APP, *AT, lambda: None)
+    assert (desk.alpha[MENU], desk.props[MENU]) == (1, w.OPEN) and desk.style[MENU] & unseen.THROUGH
+    getattr(unseen.WINDOWS, ends)(APP)
+    assert desk.quiet() and desk.style[MENU] == ORDINARY | TOPMOST and desk.alpha[MENU] == 255 and noted() is None
+    assert desk.alpha.get(OTHER + 1) is None and not unseen.WINDOWS._with
+
+
+@pytest.mark.parametrize("theirs, hidden", [(THEIRS, True), (APP, False)])
+def test_a_menu_without_an_owner_is_taken_for_the_agents_only_while_they_work_in_another_app(small, monkeypatch,
+                                                                                             theirs, hidden):
+    unseen.WINDOWS.open(APP)
+    small.shows(MENU, owner=0)
+    monkeypatch.setattr(unseen.w, "is_menu_of", lambda h, top: (h, top) == (MENU, APP))
+    monkeypatch.setattr(unseen.w, "app_pid", lambda h: 700 if h == APP else 1)
+    small.front = theirs
+    unseen.WINDOWS._goes_along(MENU)
+    assert (MENU in small.props) == hidden
 
 
 def test_the_watchdog_puts_back_what_a_gateway_left(small, monkeypatch):
     unseen.WINDOWS.open(APP)
     small.style[OTHER] |= unseen.LAYERED | TOPMOST | bg.WS_EX_NOACTIVATE  # it ended in the middle of a press
     small.alpha[OTHER], small.props[OTHER] = 1, w.LIFTED
-    unseen.WINDOWS.note(OTHER, lifted=True)
+    small.shows(MENU, owner=OTHER)
+    unseen._fade(MENU, w.LIFTED)
+    unseen.WINDOWS.lifts(OTHER, [MENU])
     path = unseen.WINDOWS.path
     monkeypatch.setattr(unseen.w, "is_running", lambda pid: pid == os.getpid())
     assert unseen.put_back(path) == 0 and small.alpha[APP] == 1  # it still runs
     monkeypatch.setattr(unseen.w, "is_running", lambda pid: False)
     assert unseen.put_back(path) == 2 and not path.exists()
     assert APP in small.iconic and small.quiet() and small.alpha[OTHER] == 255 and small.style[OTHER] == ORDINARY
-    assert small.order.index(OTHER) > small.order.index(THEIRS)
+    assert small.order.index(OTHER) > small.order.index(THEIRS) and small.alpha[MENU] == 255
     assert unseen.put_back(path) == 0
 
 
