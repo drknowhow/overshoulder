@@ -61,6 +61,14 @@ def test_window_scope_goes_stale_when_process_restarts_with_same_pid(monkeypatch
         sc.WindowScope(_binding()).check_alive()
 
 
+def test_no_point_is_in_a_window_that_stays_minimized_and_the_agent_hears_why(monkeypatch):
+    monkeypatch.setattr(sc.WindowScope, "check_alive", lambda self: None)
+    monkeypatch.setattr(w, "frame_bounds", lambda h: Rect(7, 692, 153, 720))  # where Windows puts one
+    monkeypatch.setattr(w, "is_minimized", lambda h: True)
+    with pytest.raises(sc.OutOfScope, match="is minimized.*Ask them to open it"):
+        sc.require_point(sc.WindowScope(_binding()), 300, 400)
+
+
 def test_require_point_rejects_points_outside_the_window_frame(monkeypatch):
     _fake_window(monkeypatch)
     scope = sc.WindowScope(_binding())

@@ -7,7 +7,8 @@ watchdog together, for example with `overshoulder autostart install`.
 
 - An agent's window can be covered or minimized while it works, also where it draws with its pen. A minimized window
   opens for the agent only, out of your sight, and is minimized again when the agent is done. Open it yourself and it
-  shows at once. Your clicks and keys go to your own window all the while.
+  shows at once. Your clicks and keys go to your own window all the while. WPF apps don't let their window be hidden
+  like this: they can be covered, but not minimized.
 
 ## 0.2.2 (2026-12-26)
 

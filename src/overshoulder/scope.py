@@ -54,7 +54,7 @@ def require_point(scope: Scope, x: int, y: int) -> None:
     contains = getattr(scope, "contains", None)
     inside = contains(x, y) if contains else scope.bounds().contains(x, y)
     if not inside:
-        if scope.kind == "window" and w.is_minimized(scope.binding.hwnd):
+        if (binding := getattr(scope, "binding", None)) is not None and w.is_minimized(binding.hwnd):
             raise OutOfScope("the window is minimized, and its app doesn't let it be opened out of the person's sight, "
                              "so no point in it can be reached. Ask them to open it; other windows may cover it")
         raise OutOfScope(f"point ({x}, {y}) is outside the {scope.kind} scope {scope.bounds()}")

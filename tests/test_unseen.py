@@ -399,10 +399,10 @@ def small(desk, monkeypatch):
 
 def test_a_minimized_window_opens_for_agents_only_and_is_minimized_again(small):
     assert unseen.WINDOWS.open(APP)
-    assert APP not in small.iconic and small.order[-1] == APP and small.placed == [unseen.SW_SHOWNOACTIVATE]
+    assert APP not in small.iconic and small.order[0] == APP and small.placed == [unseen.SW_SHOWNOACTIVATE]
     assert (small.alpha[APP], small.state(APP), small.mark(APP)[0]) == (1, w.OPEN, os.getpid())
     # The last two: it doesn't come in front when they close the window that they work in.
-    assert small.style[APP] == (ORDINARY | unseen.LAYERED | unseen.THROUGH | bg.WS_EX_NOACTIVATE
+    assert small.style[APP] == (ORDINARY | TOPMOST | unseen.LAYERED | unseen.THROUGH | bg.WS_EX_NOACTIVATE
                                 | unseen.WS_EX_APPWINDOW)
     assert unseen.WINDOWS.open(APP) and len(small.placed) == 1  # it is open
     unseen.WINDOWS.close(APP)
@@ -421,8 +421,31 @@ def test_one_that_is_in_view_stays_as_it_is(desk):
 def test_a_press_in_one_leaves_it_out_of_sight(small):
     unseen.WINDOWS.open(APP)
     unseen.press(APP, *AT, lambda: None)
-    assert (small.alpha[APP], small.state(APP), small.order[-1]) == (1, w.OPEN, APP)
-    assert small.style[APP] & unseen.THROUGH and not small.style[APP] & TOPMOST
+    assert (small.alpha[APP], small.state(APP), small.order[0]) == (1, w.OPEN, APP)
+    assert small.style[APP] & unseen.THROUGH
+    unseen.WINDOWS.close(APP)
+    assert small.quiet()  # and it is not taken for one that was always on top
+
+
+@pytest.mark.parametrize("before", [ORDINARY, ORDINARY | TOPMOST])
+@pytest.mark.parametrize("ends", ["close", "show", "put_back"])
+def test_one_that_was_always_on_top_is_so_afterwards_and_no_other(small, before, ends):
+    small.style[APP] = before
+    unseen.WINDOWS.open(APP)
+    unseen.press(APP, *AT, lambda: None)
+    if ends == "put_back":
+        ended(small)
+        unseen.put_back()
+    else:
+        getattr(unseen.WINDOWS, ends)(APP)
+    assert small.style[APP] == before and not small.props
+
+
+def test_one_that_its_app_does_not_minimize_again_covers_nothing(small, monkeypatch):
+    unseen.WINDOWS.open(APP)
+    monkeypatch.setattr(small, "ShowWindow", lambda h, how: 0)
+    unseen.WINDOWS.close(APP)
+    assert small.order == [PINNED, THEIRS, OTHER, APP] and small.quiet()
 
 
 def test_an_open_window_whose_app_is_busy_is_minimized_when_it_answers(small):
@@ -507,7 +530,8 @@ def test_one_that_an_agent_needed_their_mouse_in_is_minimized_when_it_is_done(sm
 
 
 @pytest.mark.parametrize("ends", ["close", "show"])
-def test_a_menu_that_opens_meanwhile_is_not_seen_either(desk, ends):
+def test_a_menu_that_opens_meanwhile_is_not_seen_either(desk, monkeypatch, ends):
+    monkeypatch.setattr(unseen.w, "is_menu_of", lambda h, top: (h, top) == (MENU, APP))
     desk.iconic.add(APP)
     assert unseen.WINDOWS.open(APP)
     watch = unseen.WINDOWS._watch

@@ -158,7 +158,9 @@ above it.
 The window may be covered or minimized all the while. A minimized one is open for the agent only: behind everything, too
 transparent to see, and the mouse goes through it. It is minimized again when the agent is done, and shows as soon as the
 person opens it. A pen lands on what is on top, so a covered window comes on top for each press, just as transparent, for
-about 0.2 seconds. A click that the person makes in that moment reaches their own window right after it.
+about 0.2 seconds. A click that the person makes in that moment reaches their own window right after it, and so do the
+keys that follow the click. Whatever the app does, none waits longer than a second. A part of the window that did show is
+gone for that moment.
 
 A drag goes from `ref` or `x`/`y` to `to_ref` or `to_x`/`to_y`. Both ends must be in scope, and a drop
 onto something that discards or sends (a Recycle Bin, a "Delete" target) asks the person first.
@@ -726,6 +728,12 @@ writes `tutorial-2.mlt` with its media in `edit-2/`.
 - Windows only. Multi-monitor and mixed-DPI setups are untested; development used one 125% monitor.
 - Typing in the background was measured in Edge, Chrome, VS Code, a WebView2 window and a WPF window, not in Firefox or
   other Electron apps. It doesn't work while you work in another window of the same app. Then `set_value` still does.
+- A WPF app keeps its window from being made transparent, so once minimized it stays so. The agent then asks you to open
+  it, and other windows may cover it. The same goes for an app that makes its own window transparent.
+- A menu that an agent opens in a covered window shows over your work, as any menu does. In a minimized window it is out
+  of sight too, unless the app makes that menu transparent itself.
+- An agent's pen doesn't reach a dialog that is covered, nor a covered window while you work in a program that runs as
+  administrator.
 - VS Code tells other programs what its editor holds only when its setting `editor.accessibilitySupport` is `on`. Otherwise
   text that arrived there still ends with `no_answer`, and the agent has to look at a screenshot.
 - UWP and XAML apps ignore posted clicks, so there a click needs a ref. Letters for a text field didn't arrive in Windows

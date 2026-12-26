@@ -5,8 +5,9 @@ has to be there after all, so it is there without showing: so transparent that i
 
 - A pen lands on whatever is on top at a point. press() lifts the agent's window over all others for the press, and
   puts it back right after it: the rest of the stroke goes to the app wherever its window is by then.
-- A minimized window has no size and shows no controls. WINDOWS.open() opens it at the bottom, behind everything, and
-  the mouse goes through it. It is minimized again when the agent is done, and shows as soon as the person opens it.
+- A minimized window has no size and shows no controls. WINDOWS.open() opens it on top of everything, because a browser
+  that something covers takes itself for hidden, and the mouse goes through it. It is minimized again when the agent is
+  done, and shows as soon as the person opens it.
 
 The menus and dialogs of such a window are windows of their own that lie over it. They go with it, just as unseen, but
 for those that their app makes transparent itself. An app that does so with its main window, or lets nobody do it, as
@@ -22,6 +23,8 @@ Measured on Windows Server 2025 with Paint 11.2609, wholly covered by a window t
 - A click of the person in that moment is for the lifted window too. Windows has picked that before a hook sees the
   click, so it can't be steered away, only taken out and sent again (person.HeldClicks).
 - An app may come in front when its window opens, which Windows lets it do if it got the last input, from a pen too.
+- Edge stops drawing, and telling what its fields say, while windows that aren't transparent cover all of it. With its
+  own window at the bottom, letters arrived and could not be read back in 18 of 18 rounds; on top, all 18 went well.
 - When the person closes or minimizes their last window, the next one comes in front, be it at the bottom and unseen.
   With WS_EX_NOACTIVATE it doesn't, and it still opens from the taskbar.
 - SetWindowLongPtr and SetWindowPos wait for a busy app. SetLayeredWindowAttributes and SetProp don't, and with an alpha
@@ -156,7 +159,7 @@ def _alpha(hwnd: int, alpha: int) -> bool:
 
 def _fade(hwnd: int, state: int, through: int = 0) -> bool:
     """Make a window transparent, so that nobody sees it. through: and let the mouse and a pen through it."""
-    _mark(hwnd, state, on=ON_TOP if state == w.LIFTED and _is_topmost(hwnd) else 0)
+    _mark(hwnd, state, on=ON_TOP if not w.unseen(hwnd) and state != w.ALONG and _is_topmost(hwnd) else 0)
     _style(hwnd, on=LAYERED | through, off=THROUGH & ~through)
     return _alpha(hwnd, ALPHA)
 
@@ -422,7 +425,7 @@ class Windows:
                 self._show_to_agents(hwnd)
             except BackgroundUnsupported:
                 self._refused[hwnd] = time.monotonic() + REFUSED_S
-                self._end(hwnd, lambda: _minimize(hwnd))  # its app may get to it only now
+                self._end(hwnd, closing=True)
                 return False
             self._open[hwnd] = time.monotonic()
             time.sleep(DRAWS_S)
@@ -437,7 +440,7 @@ class Windows:
             bg._take_turn()  # now the app did not get the last input, and may not come in front
             if not _until_iconic(hwnd, False, SW_SHOWNOACTIVATE):  # as large as the screen if it was
                 raise BackgroundUnsupported("its window doesn't open")
-            _place(hwnd, HWND_BOTTOM)
+            _pin(hwnd, True)
 
     def wait_ready(self, hwnd: int) -> None:
         """An app can miss what a pen does right after its window has opened."""
@@ -463,11 +466,12 @@ class Windows:
             with self._books:
                 lent = self._lent.pop(hwnd, None)
             if hwnd in self._open:
-                self._end(hwnd, lambda: _minimize(hwnd))
+                self._end(hwnd, closing=True)
             elif lent and hwnd not in (front := w.foreground(), w.root_owner(front)):
                 CHANGES.make(hwnd, lambda: _minimize(hwnd))
 
-    def _end(self, hwnd: int, first: Callable[[], None] = lambda: None) -> None:
+    def _end(self, hwnd: int, closing: bool = False) -> None:
+        """closing: it is minimized again, and not to be seen by the person."""
         with self._books:
             del self._open[hwnd]
             along = [h for h, top in self._with.items() if top == hwnd]
@@ -475,7 +479,13 @@ class Windows:
                 del self._with[h]
 
         def as_it_was() -> None:
-            first()
+            if closing:  # its app may get to it only now
+                _minimize(hwnd)
+            if w.is_window(hwnd):
+                menus = [h for h in along if w.is_menu_of(h, hwnd)]
+                _take_down(hwnd, to_the_bottom=closing)
+                for h in menus:  # they come down with it, and belong on top
+                    _pin(h, True)
             for h in (hwnd, *along):
                 if w.is_window(h) and w.unseen(h):
                     _opaque(h)
@@ -577,6 +587,15 @@ def _until_iconic(hwnd: int, iconic: bool, how: int) -> bool:
     return True
 
 
+def _take_down(hwnd: int, to_the_bottom: bool) -> None:
+    """One that was open for agents is no longer on top of everything, unless it was before. to_the_bottom: it belongs
+    minimized, so if its app hasn't done that, it goes where it covers nothing."""
+    if to_the_bottom and not user32.IsIconic(hwnd):
+        _place(hwnd, HWND_BOTTOM)
+    elif not w.mark_of(hwnd)[1] & ON_TOP:
+        _pin(hwnd, False)
+
+
 def _minimize(hwnd: int) -> None:
     if w.is_window(hwnd) and not user32.IsIconic(hwnd) and _until_iconic(hwnd, True, SW_SHOWMINNOACTIVE):
         time.sleep(0.3)  # Windows shows how it shrinks
@@ -592,8 +611,8 @@ def put_back() -> int:
             continue
         state, on_top = noted & 0xF, bool(noted & ON_TOP)
         if state == w.OPEN:
-            _pin(hwnd, False)
             _minimize(hwnd)
+            _take_down(hwnd, to_the_bottom=True)
         elif state == w.LIFTED and not user32.GetWindow(hwnd, GW_OWNER):
             _put_under(hwnd, 0, 0, on_top)
         elif state == w.LIFTED and _is_topmost(hwnd) != on_top:

@@ -445,6 +445,55 @@ def test_an_agent_works_in_a_window_that_they_have_minimized(desk, maximized):
         desk.lease = desk.svc.acquire(desk.token, f"window:{desk.app.hwnd['main']}")["lease_id"]
 
 
+def test_a_minimized_window_that_is_open_catches_nothing_that_is_for_the_ones_under_it(desk):
+    """It lies on top, out of sight: over the person's window, and over the one that another agent draws in."""
+    with canvas_app() as app, canvas_app() as other:
+        minimize(desk, other)
+        assert unseen.WINDOWS.open(other.hwnd["main"])
+        try:
+            desk.work_in(app)
+            desk.back()
+            r, at = w.window_rect(app.hwnd["canvas"]), w.window_rect(desk.letter.hwnd["edit"])
+            bg.user32.SetWindowPos(other.hwnd["main"], None, r.left - 30, r.top - 40, 0, 0, 0x15)
+            assert w.user32.GetWindowLongW(other.hwnd["main"], w.GWL_EXSTYLE) & w.WS_EX_TOPMOST
+            desk.act("drag", x=r.left + 30, y=r.top + 30, to_x=r.left + 130, to_y=r.top + 90, method="background")
+            assert strokes_in(app, 1) == ["down", "move", "up"]
+            bg.user32.SetWindowPos(other.hwnd["main"], None, at.left - 30, at.top - 60, 0, 0, 0x15)
+            desk.hands.do(click=[at.left + 100, at.top + 60])
+            time.sleep(0.3)
+            assert other.said == [] and desk.front() == desk.letter.hwnd["main"]
+        finally:
+            unseen.WINDOWS.close(other.hwnd["main"])
+        until(lambda: bg.user32.IsIconic(other.hwnd["main"]))
+
+
+def test_an_agent_fills_in_a_web_page_that_they_have_minimized(desk, tmp_path, monkeypatch):
+    """A browser that something covers takes itself for hidden, and no longer says what its fields hold."""
+    monkeypatch.setattr(desk.svc.gw, "approver", policy.CallbackApprover(lambda req: True))
+    with browser(tmp_path) as page:
+        top = page.hwnd["main"]
+        desk.work_in(page)
+        until(lambda: desk.svc.find(desk.token, desk.lease, name="City"), 30)
+        bg.user32.PostMessageW(top, 0x112, 0xF020, 0)
+        until(lambda: bg.user32.IsIconic(top))
+        desk.back()
+        desk.svc.observe(desk.token, desk.lease)
+        assert w.unseen(top) == w.OPEN
+        desk.hands.start(type=LETTER * 2, gap=0.015)
+        desk.act("type", ref=desk.ref("Subject"), text="Hello")
+        desk.act("type", ref=desk.ref("Message"), text="one\ntwo")
+        desk.act("type", ref=desk.ref("City"), text="Ber")
+        desk.act("click", "Berlin")
+        desk.act("type", ref=desk.ref("Subject"), text=" again")
+        desk.hands.done()
+        page_says = [desk.read(name) for name in ("Subject", "Message", "City")]
+        assert page_says == ["Hello again", "one\ntwo", "Berlin"] and w.unseen(top) == w.OPEN
+        desk.assert_all_arrived(LETTER * 2)
+        desk.svc.release(desk.token, desk.lease)
+        until(lambda: bg.user32.IsIconic(top) and not w.unseen(top))
+    desk.lease = desk.svc.acquire(desk.token, f"window:{desk.app.hwnd['main']}")["lease_id"]
+
+
 def test_it_shows_as_soon_as_they_open_it(desk):
     with canvas_app() as app:
         top = app.hwnd["main"]

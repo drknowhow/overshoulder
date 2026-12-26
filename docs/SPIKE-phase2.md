@@ -175,5 +175,18 @@ it never did. Its menus are windows of their own, which come out opaque, so they
 runs of a game with lines, ovals and text, two covered and two minimized, the screen changed by 1 of 255 at most, and all
 3,192 letters that the person typed meanwhile arrived.
 
+Other apps, minimized: a page in Edge, Notepad, Windows Settings and a Windows Forms window opened out of sight and
+showed their controls, and Edge took text and a click. The list of a `<select>` in Edge stayed out of sight too. A WPF
+window doesn't: WPF takes the layered style off again.
+
+What else was measured for this:
+
+- When the person minimizes or closes the window that they work in, Windows brings the next one in front that is not
+  minimized, 4 of 4 times the agent's unseen one. With `WS_EX_NOACTIVATE` it did so 0 of 4 times.
+- `SetWindowLongPtr` and `SetWindowPos` wait for the thread of the window, 1.8 s for one that was busy for 2 s.
+  `SetLayeredWindowAttributes` and `SetProp` return at once. With an alpha of 0 clicks go through the window, 2 of 2, and
+  with 1 they don't. So when an app hangs in the middle of a press, its window lets the clicks through at once, and goes
+  back to its place when the app answers.
+
 **Not covered here, for later steps:** launching apps (UWP apps always come to the front at launch);
 games and DirectX canvases (expected to need real input); Firefox; multi-monitor setups.
