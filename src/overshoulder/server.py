@@ -748,26 +748,42 @@ class OnlyMcpOn:
         await self.app(scope, receive, send)
 
 
+PORT_WAIT_S = 15.0  # the Overshoulder before this one, stopped a moment ago for an update, may still hold the port
+
+
+def _take_port(hosts: list[str], port: int) -> list:
+    """A socket for each host, which keep the port from here on. Tried again for PORT_WAIT_S while it is taken."""
+    import socket
+    until, told = time.monotonic() + PORT_WAIT_S, False
+    while True:
+        socks = []
+        try:
+            for h in hosts:
+                socks.append(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+                socks[-1].setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                socks[-1].bind((h, port))
+            return socks
+        except OSError as e:
+            for s in socks:
+                s.close()
+            if time.monotonic() >= until:
+                raise SystemExit(f"Overshoulder can't start: port {port} is taken ({e.strerror}), probably by an "
+                                 "Overshoulder that still runs. End that one first") from e
+        if not told:
+            print(f"port {port} is taken; trying again for {PORT_WAIT_S:.0f} s", flush=True)
+            told = True
+        time.sleep(0.25)
+
+
 def serve(port: int = DEFAULT_PORT, listen_wsl: bool = False) -> None:
     """Serve on 127.0.0.1, and on BOX_LOOPBACK with /mcp alone. The agent box reaches the latter through
     wslbridge, which listens on the WSL adapter while the listen_wsl setting is on (listen_wsl=True here
     keeps it on whatever the setting says) and follows the adapter's address when WSL starts again."""
-    import socket
-
     import uvicorn
 
     from overshoulder.wslbridge import BOX_HOSTNAME, BOX_LOOPBACK, WslBridge
-    hosts, socks = ["127.0.0.1", BOX_LOOPBACK], []
-    try:  # first, and kept from here on: a second gateway must end before it asks the person anything
-        for h in hosts:
-            socks.append(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
-            socks[-1].setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-            socks[-1].bind((h, port))
-    except OSError as e:
-        for s in socks:
-            s.close()
-        raise SystemExit(f"Overshoulder can't start: port {port} is taken ({e.strerror}), probably by an Overshoulder "
-                         "that still runs. End that one first") from e
+    hosts = ["127.0.0.1", BOX_LOOPBACK]
+    socks = _take_port(hosts, port)  # first: a second gateway must end before it asks the person anything
     quiet_status_polls()  # on the logger, which uvicorn's own logging setup leaves in place
     daemon = Daemon(port=port)
     daemon.gw.leases.need_watchdog()
