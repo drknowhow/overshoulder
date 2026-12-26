@@ -172,8 +172,8 @@ A minimized window has no size and shows its controls to nobody. Restored with a
 mouse, Paint gave the same pictures and controls as in view, and pen, buttons and text worked. It came
 in front on the way in some rounds, when a click or a pen in it had been the last input of all; after an input of our own
 it never did. Its menus are windows of their own, which come out opaque, so they are made transparent as they show. In four
-runs of a game with lines, ovals and text, two covered and two minimized, the screen changed by 1 of 255 at most, and in each
-all 3,192 letters that the person typed meanwhile arrived.
+runs of a game with lines, ovals and text, two covered and two minimized, the screen changed by 1 of 255 at most, and
+in each all 3,192 letters that the person typed meanwhile arrived.
 
 Other apps, minimized: a page in Edge, Notepad, Windows Settings and a Windows Forms window opened out of sight and
 showed their controls. (That was the driver alone. Agents may use Settings only if the person allows it.) The list of a
