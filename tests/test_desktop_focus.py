@@ -479,6 +479,39 @@ def test_an_agent_fills_in_a_web_page_that_they_have_covered(desk, tmp_path, mon
     desk.lease = desk.svc.acquire(desk.token, f"window:{desk.app.hwnd['main']}")["lease_id"]
 
 
+@pytest.mark.parametrize("ends", ["the agent is done", "they open it"])
+def test_a_dialog_that_opens_out_of_sight_does_not_stay_on_top_of_all(desk, ends):
+    """Windows puts it there with its window."""
+    top = desk.app.hwnd["main"]
+    minimize(desk, desk.app)
+    desk.svc.observe(desk.token, desk.lease)
+    desk.act("invoke", "Ask")
+    until(lambda: w.owned_windows(top))
+    [(dialog, r)] = w.owned_windows(top)
+    until(lambda: w.unseen(dialog) == w.ALONG)
+
+    def is_on_top(h):
+        return bool(w.user32.GetWindowLongW(h, w.GWL_EXSTYLE) & w.WS_EX_TOPMOST)
+
+    assert is_on_top(top) and is_on_top(dialog) and desk.front() == desk.letter.hwnd["main"]
+    if ends == "they open it":
+        time.sleep(bg.GUARD_S + 0.2)
+        at = w.window_rect(desk.letter.hwnd["edit"])
+        desk.hands.do(click=[at.left + 100, at.top + 60])
+        desk.letter.order(f"open {top}")
+    else:
+        desk.svc.release(desk.token, desk.lease)
+        until(lambda: bg.user32.IsIconic(top) and not w.unseen(top))
+        bg.user32.ShowWindow(top, 9)
+    until(lambda: not w.unseen(top) and not w.unseen(dialog) and bg.user32.IsWindowVisible(dialog))
+    assert not is_on_top(top) and not is_on_top(dialog) and w.window_at(*r.center()) == dialog
+    assert not w.user32.GetWindowLongW(dialog, w.GWL_EXSTYLE) & unseen.LAYERED
+    desk.back()
+    assert not is_on_top(dialog)
+    if ends != "they open it":
+        desk.lease = desk.svc.acquire(desk.token, f"window:{top}")["lease_id"]
+
+
 def test_a_minimized_window_that_is_open_catches_nothing_that_is_for_the_ones_under_it(desk):
     """It lies on top, out of sight: over the person's window, and over the one that another agent draws in."""
     with canvas_app() as app, canvas_app() as other:
