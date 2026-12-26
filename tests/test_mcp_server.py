@@ -349,6 +349,7 @@ def test_a_gateway_takes_its_port_before_anything_else_starts(tmp_path, monkeypa
         raise Started
 
     monkeypatch.setattr(server, "Daemon", start)
+    monkeypatch.setattr(server, "PORT_WAIT_S", 0)
     with pytest.raises(Started):
         server.serve(_free_port())
     with socket.socket() as other:
@@ -358,6 +359,34 @@ def test_a_gateway_takes_its_port_before_anything_else_starts(tmp_path, monkeypa
         with pytest.raises(SystemExit) as ended:
             cli.main(["--port", str(port), "serve"])
     assert f"port {port}" in ended.value.code and "still runs" in ended.value.code
+
+
+def test_a_gateway_waits_for_a_port_that_is_about_to_be_free(monkeypatch, capsys):
+    """At an update the one before it may still be ending. 0.2.1 gave up at once, and no gateway ran."""
+    from overshoulder import server
+
+    class Started(Exception):
+        pass
+
+    def start(port):
+        raise Started
+
+    monkeypatch.setattr(server, "Daemon", start)
+    other = socket.socket()
+    other.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    other.bind(("127.0.0.1", 0))
+    other.listen()
+    port = other.getsockname()[1]
+    freed = threading.Timer(1, other.close)
+    freed.start()
+    began = time.monotonic()
+    try:
+        with pytest.raises(Started):
+            server.serve(port)
+    finally:
+        freed.join()
+    assert 0.9 < time.monotonic() - began < 10
+    assert capsys.readouterr().out.count(f"port {port} is taken") == 1
 
 
 def test_foreign_host_header_is_rejected(daemon):

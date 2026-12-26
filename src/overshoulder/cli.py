@@ -623,7 +623,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{e}. Choose a panic key with --hotkey", file=sys.stderr)
             return 2
         print(json.dumps(out, indent=2))
-        return 0
+        return 0 if out.get("ok", True) else 1
     if a.cmd == "agent-box":
         return _agent_box(a)
     if a.cmd == "annotate":

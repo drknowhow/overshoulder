@@ -3,6 +3,13 @@
 To update, run `pip install -U overshoulder` with the `pip` you installed it with. Then restart the gateway and the
 watchdog together, for example with `overshoulder autostart install`.
 
+## 0.2.2 (2026-12-26)
+
+- An update could leave Overshoulder off: the new gateway found its port still taken by the one that was ending, and
+  gave up. It now tries for 15 seconds.
+- `overshoulder autostart install` waits until the new gateway answers, and says so. If it doesn't, or a login task
+  can't be registered, the command ends with exit code 1.
+
 ## 0.2.1 (2026-12-25)
 
 The project's pages only; the program is the same as 0.2.0. A new demo, an overview of 0.2 at the top of the README,

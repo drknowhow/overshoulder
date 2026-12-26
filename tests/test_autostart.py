@@ -20,6 +20,7 @@ def gateway(monkeypatch):
     answer(request handler) sends its reply to the status."""
     from overshoulder import server, watchdog
     monkeypatch.setattr(server, "DEFAULT_PORT", 1)
+    monkeypatch.setattr(autostart, "START_S", 0)  # the tasks are not real, so no new gateway comes
     asked = watchdog.Operator._req
     # Without a call: Windows takes 2 s to find a port closed.
     monkeypatch.setattr(watchdog.Operator, "_req", lambda self, *a, **kw: None)
@@ -101,6 +102,56 @@ def test_installing_again_restarts_what_runs(tasks):
         assert s.index("Stop-ScheduledTask") < s.index("Register-ScheduledTask") < s.index("\nStart-ScheduledTask")
 
 
+def _status(**status):
+    """An answer to the status that can change: status["pid"] = 2."""
+    return status, lambda request: _says(status)(request)
+
+
+def test_installing_waits_for_the_new_gateway(tasks, gateway, monkeypatch, capsys):
+    """0.2.1 said "registered" while the new gateway had found its port still taken and ended."""
+    from overshoulder import __version__, cli
+    status, answer = _status(pid=1, version=__version__)  # the same version, installed again
+    gateway(answer)
+    monkeypatch.setattr(autostart, "START_S", 20)
+    ps = autostart._ps
+
+    def start(script):
+        if "Start-ScheduledTask" in script and "Watchdog" in script:
+            threading.Timer(1, status.update, [{"pid": 2}]).start()
+        return ps(script)
+
+    monkeypatch.setattr(autostart, "_ps", start)
+    assert cli.main(["autostart", "install"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True and status["pid"] == 2 and out["gateway"] == f"answers, version {__version__}"
+
+
+@pytest.mark.parametrize("status", [None, {"pid": 1}, {"pid": 2, "version": "0.0.1"}])
+def test_a_gateway_that_does_not_come_is_said(tasks, gateway, monkeypatch, capsys, status):
+    """None answers, the old one still does, or another version does."""
+    from overshoulder import __version__, cli
+    if status:
+        gateway(_says({"version": __version__, **status}))
+        if status["pid"] == 1:
+            monkeypatch.setattr(autostart, "START_S", 1)
+    assert cli.main(["autostart", "install"]) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is False and "doesn't answer" in out["gateway"] and "serve.log" in out["gateway"]
+    assert len(tasks.args) == 2
+
+
+def test_a_task_that_cannot_be_registered_is_a_failure(tasks, monkeypatch, capsys):
+    from overshoulder import cli
+    ps = autostart._ps
+    monkeypatch.setattr(autostart, "_ps", lambda s: subprocess.CompletedProcess(s, 1, "", "Access is denied")
+                        if "Register-ScheduledTask" in s and "Gateway" in s else ps(s))
+    monkeypatch.setattr(autostart, "START_S", 60)  # nothing to wait for
+    began = time.monotonic()
+    assert cli.main(["autostart", "install"]) == 1 and time.monotonic() - began < 10
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is False and "Access is denied" in out["Overshoulder Gateway"] and "gateway" not in out
+
+
 def test_the_commands_say_what_is_wrong_with_the_key_and_start_nothing(tasks, monkeypatch, capsys):
     from overshoulder import cli, watchdog
     monkeypatch.setattr(watchdog, "run", lambda *a: pytest.fail("the watchdog started"))
@@ -165,8 +216,9 @@ def test_a_panic_that_cannot_be_recorded_is_said_and_the_update_goes_on(tasks, g
     assert "press the panic key again" in out["panic"] and len(tasks.args) == 2
 
 
-def test_installing_does_not_wait_for_a_program_that_goes_on_answering(tasks, gateway):
+def test_installing_does_not_wait_for_a_program_that_goes_on_answering(tasks, gateway, monkeypatch):
     """Each piece comes in time; the answer has no end."""
+    monkeypatch.setattr(autostart, "ASK_S", 1)
     done = threading.Event()
 
     def drip(request):
