@@ -17,14 +17,14 @@ from overshoulder.gateway.core import Target  # noqa: E402
 
 DROP = Target("point", x=300, y=400)
 WINUI = "Microsoft.UI.Content.DesktopChildSiteBridge"
-TOP, APPWINDOW = 0x10, 0x40000
+TOP, ORDINARY = 0x10, 0x200100  # Paint's window style
 
 
 class FakeWindows:
     """The calls that pen.py makes. sent: (x, y, flags) of what the pen did; style: the window's."""
 
-    def __init__(self, style=APPWINDOW, origin=0, refuse_from=None):
-        self.style, self.origin, self.refuse_from = style, origin, refuse_from
+    def __init__(self, style=ORDINARY, origin=0, refuse_from=None, owner=0):
+        self.style, self.origin, self.refuse_from, self.owner = style, origin, refuse_from, owner
         self.sent, self.styles, self.devices = [], [], 0
 
     def GetSystemMetrics(self, _):
@@ -44,6 +44,9 @@ class FakeWindows:
         self.sent.append((p.ptPixelLocation.x, p.ptPixelLocation.y, p.pointerFlags))
         self.styles.append(self.style)
         return 1
+
+    def GetWindow(self, hwnd, _):
+        return self.owner
 
     def GetWindowLongPtrW(self, hwnd, _):
         return self.style
@@ -69,7 +72,15 @@ def test_a_stroke_goes_down_along_the_line_and_up_while_the_window_stays_behind(
     assert fake.sent[0] == (10, 20, pen.DOWN) and fake.sent[-1] == (110, 220, pen.UP)
     assert {flags for _, _, flags in fake.sent[1:-1]} == {pen.UPDATE} and fake.sent[-2][:2] == (110, 220)
     assert all(style & bg.WS_EX_NOACTIVATE for style in fake.styles)
-    assert (fake.style, fake.devices) == (APPWINDOW, 0)
+    assert (fake.style, fake.devices) == (ORDINARY, 0)
+
+
+@pytest.mark.parametrize("kw, asks", [({}, True), ({"owner": 0x99}, False), ({"style": bg.WS_EX_TOOLWINDOW}, False)])
+def test_a_window_keeps_its_taskbar_button_and_one_without_gets_none(windows, kw, asks):
+    fake = windows(**kw)
+    before = fake.style
+    pen.tap(TOP, 5, 6)
+    assert {bool(style & pen.WS_EX_APPWINDOW) for style in fake.styles} == {asks} and fake.style == before
 
 
 def test_a_double_click_is_two_taps(windows):
@@ -94,7 +105,7 @@ def test_a_stroke_that_is_stopped_is_canceled_and_leaves_nothing_behind(windows)
     with pytest.raises(RuntimeError, match="stopped"):
         pen.drag(TOP, 10, 20, 110, 220, abort=stop)
     assert fake.sent[-1][2] == pen.UP | pen.CANCELED and fake.sent[-1][:2] == fake.sent[-2][:2]
-    assert (fake.style, fake.devices) == (APPWINDOW, 0)
+    assert (fake.style, fake.devices) == (ORDINARY, 0)
 
 
 @pytest.mark.parametrize("how, why", [
@@ -106,14 +117,14 @@ def test_where_the_pen_cannot_draw_nothing_is_sent(windows, how, why):
     fake = windows(**how)
     with pytest.raises(bg.BackgroundUnsupported, match=why):
         pen.drag(TOP, 10, 20, 110, 220)
-    assert (fake.sent, fake.style, fake.devices) == ([], APPWINDOW, 0)
+    assert (fake.sent, fake.style, fake.devices) == ([], ORDINARY, 0)
 
 
 def test_a_pen_refused_on_the_way_is_no_reason_to_draw_the_line_again(windows):
     fake = windows(refuse_from=3)
     with pytest.raises(bg.NoAnswer, match="on the way"):
         pen.drag(TOP, 10, 20, 110, 220)
-    assert (len(fake.sent), fake.style, fake.devices) == (3, APPWINDOW, 0)
+    assert (len(fake.sent), fake.style, fake.devices) == (3, ORDINARY, 0)
 
 
 # -- the ladder ------------------------------------------------------------------------------------

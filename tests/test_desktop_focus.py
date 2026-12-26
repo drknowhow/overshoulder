@@ -278,8 +278,8 @@ def test_an_agent_draws_with_its_own_pen_while_they_type(desk):
         dot = desk.act("click", x=r.left + 200, y=r.top + 60)
         desk.hands.done()
         assert [x["result"]["method"] for x in (line, dot)] == ["pen_drag", "pen_tap"]
-        assert line["result"]["background"] and line["verify"]["changed"] and dot["verify"]["changed"]
-        assert strokes_in(app) == ["down", "move", "up", "down", "up"] and "mouse" not in app.said
+        assert (strokes_in(app), "mouse" in app.said) == (["down", "move", "up", "down", "up"], False)
+        assert line["result"]["background"] and line["verify"]["changed"] and dot["verify"]["changed"], (line, dot)
         assert f"pen down {r.left + 30} {r.top + 30}" in app.said and f"pen up {r.left + 130} {r.top + 90}" in app.said
         assert cursor() == at
         desk.assert_all_arrived()

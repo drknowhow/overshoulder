@@ -22,7 +22,13 @@ from collections.abc import Callable, Iterator
 
 from overshoulder.driver import input as inp
 from overshoulder.driver import windows as w
-from overshoulder.driver.background import GWL_EXSTYLE, WS_EX_NOACTIVATE, BackgroundUnsupported, NoAnswer
+from overshoulder.driver.background import (
+    GWL_EXSTYLE,
+    WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
+    BackgroundUnsupported,
+    NoAnswer,
+)
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 
@@ -31,7 +37,8 @@ WINUI = frozenset({"Microsoft.UI.Content.DesktopChildSiteBridge", "InputSiteWind
 PT_PEN, FEEDBACK_NONE, PEN_MASK_PRESSURE, PRESSURE = 3, 3, 1, 512
 IN_RANGE, IN_CONTACT, CANCELED = 0x2, 0x4, 0x8000
 DOWN, UPDATE, UP = 0x10000 | IN_RANGE | IN_CONTACT, 0x20000 | IN_RANGE | IN_CONTACT, 0x40000
-SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN = 76, 77
+SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, GW_OWNER = 76, 77, 4
+WS_EX_APPWINDOW = 0x00040000
 STEPS, STEP_S = 20, 0.01
 SETTLE_S = 0.3  # how long after a stroke the app may still bring its window in front for it
 
@@ -70,6 +77,8 @@ user32.GetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int]
 user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
 user32.SetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_ssize_t]
 user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+user32.GetWindow.argtypes = [wt.HWND, wt.UINT]
+user32.GetWindow.restype = wt.HWND
 if hasattr(user32, "CreateSyntheticPointerDevice"):  # since Windows 10 1809
     user32.CreateSyntheticPointerDevice.argtypes = [ctypes.c_uint32, wt.ULONG, ctypes.c_uint32]
     user32.CreateSyntheticPointerDevice.restype = wt.HANDLE
@@ -154,15 +163,19 @@ def _pen(top: int, points: list[tuple[int, int]]) -> Iterator[Callable[[int, int
 
 @contextlib.contextmanager
 def _stays_behind(top: int) -> Iterator[None]:
-    """Meanwhile a press in the window does not bring it in front."""
+    """Meanwhile a press in the window does not bring it in front. Such a window has no button in the taskbar unless it
+    asks for one, and Paint's went away for each stroke."""
     before = user32.GetWindowLongPtrW(top, GWL_EXSTYLE)
     if before & WS_EX_NOACTIVATE:
         yield
         return
-    user32.SetWindowLongPtrW(top, GWL_EXSTYLE, before | WS_EX_NOACTIVATE)
+    ours = WS_EX_NOACTIVATE
+    if not before & (WS_EX_TOOLWINDOW | WS_EX_APPWINDOW) and not user32.GetWindow(top, GW_OWNER):
+        ours |= WS_EX_APPWINDOW
+    user32.SetWindowLongPtrW(top, GWL_EXSTYLE, before | ours)
     if not user32.GetWindowLongPtrW(top, GWL_EXSTYLE) & WS_EX_NOACTIVATE:
         raise BackgroundUnsupported("its window can't be kept from coming in front")
     try:
         yield
-    finally:  # only this bit: the app may have changed others
-        user32.SetWindowLongPtrW(top, GWL_EXSTYLE, user32.GetWindowLongPtrW(top, GWL_EXSTYLE) & ~WS_EX_NOACTIVATE)
+    finally:  # only these bits: the app may have changed others
+        user32.SetWindowLongPtrW(top, GWL_EXSTYLE, user32.GetWindowLongPtrW(top, GWL_EXSTYLE) & ~ours)
