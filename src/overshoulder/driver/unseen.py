@@ -56,7 +56,8 @@ LOOK_S = 0.05
 EVENT_OBJECT_SHOW, QS_ALLINPUT = 0x8002, 0x04FF
 GW_HWNDPREV, GW_OWNER = 3, 4
 HWND_TOPMOST, HWND_NOTOPMOST, HWND_BOTTOM = -1, -2, 1
-KEEP = 0x1 | 0x2 | 0x10  # no size, no move, not activated
+KEEP, ALONE = 0x1 | 0x2 | 0x10, 0x200  # no size, no move, not activated; and without those that belong to it
+PLACED_S = 0.5  # how long Windows is asked to put a window in its place
 SW_SHOWNOACTIVATE, SW_SHOWMINNOACTIVE = 4, 7
 COVERED = "another window covers this one there, and "
 
@@ -89,8 +90,23 @@ def _style(hwnd: int, on: int = 0, off: int = 0) -> int:
     return now
 
 
-def _place(hwnd: int, after: int) -> None:
-    user32.SetWindowPos(hwnd, after, 0, 0, 0, 0, KEEP)
+def _place(hwnd: int, after: int, is_there: Callable[[], bool] = lambda: True) -> bool:
+    """Move a window to a place in the order of all, and return whether it is there. Windows can say that it moved one
+    and leave it as it was, three times in a row in a classic app. Asked to move it alone, it did (measured)."""
+    end, flags = time.monotonic() + PLACED_S, KEEP
+    while True:
+        user32.SetWindowPos(hwnd, after, 0, 0, 0, 0, flags)
+        if is_there():
+            return True
+        if time.monotonic() > end:
+            return False
+        flags ^= ALONE
+        time.sleep(0.01)
+
+
+def _pin(hwnd: int, on: bool) -> bool:
+    """Have a window always on top, or no longer."""
+    return _place(hwnd, HWND_TOPMOST if on else HWND_NOTOPMOST, lambda: _is_topmost(hwnd) == on)
 
 
 def _frames(count: int) -> None:
@@ -166,12 +182,13 @@ def press(top: int, x: int, y: int, down: Callable[[], None]) -> None:
             raise BackgroundUnsupported(COVERED + "its app draws it in a way that the pen can't be let through to")
         kept = {h for h in (top, *owned) if w.unseen(h) == w.OPEN}
         pinned = [h for h in owned if _is_topmost(h)]
-        under, front = _above(top), w.foreground()
+        on_top, under, front = _is_topmost(top), _above(top), w.foreground()
         WINDOWS.lifts(top, owned)
         try:
             for h in (*owned, top):
                 _fade(h, w.OPEN if h in kept else w.LIFTED)
-            _place(top, HWND_TOPMOST)
+            if not all([_pin(h, True) for h in (top, *reversed(owned))]):
+                raise BackgroundUnsupported(COVERED + "Windows doesn't let it on top")
             since = time.perf_counter()
             _frames(FRAMES)
             time.sleep(max(0.0, HITTABLE_S - (time.perf_counter() - since)))
@@ -184,9 +201,9 @@ def press(top: int, x: int, y: int, down: Callable[[], None]) -> None:
         finally:
             for h in (top, *owned):
                 _style(h, on=THROUGH)
-            _put_under(top, under, front)
-            for h in reversed(pinned):  # they came down with it
-                _place(h, HWND_TOPMOST)
+            _put_under(top, under, front, on_top)
+            for h in reversed(owned):  # they come down with it, or don't
+                _pin(h, h in pinned)
             _frames(FRAMES)  # only now do clicks go where they did before
             clicks.hand_on()
             for h in (top, *owned):
@@ -211,20 +228,23 @@ def _above(top: int) -> int:
     return 0
 
 
-def _put_under(top: int, under: int, front: int) -> None:
+def _put_under(top: int, under: int, front: int, on_top: bool) -> None:
     """Put a lifted window back where it was: under this window, or 0 if it was the first of its kind. front: the one
-    that was in front then."""
-    if under and _is_topmost(under):
-        if w.is_window(under):
-            _place(top, under)
+    that was in front then. on_top: it is one that is always on top."""
+    def goes_under(h: int) -> None:
+        _place(top, h, lambda: _above(top) == h or not w.is_window(h))
+
+    if on_top:
+        if under and w.is_window(under) and _is_topmost(under):
+            goes_under(under)
         return
-    _place(top, HWND_NOTOPMOST)  # over all the others that are not always on top
+    _pin(top, False)  # over all the others that are not always on top
     now = w.foreground()
     if not (under and w.is_window(under) and not _is_topmost(under)):
         # They closed it, or none was there. Then only a window that they went to meanwhile belongs over this one.
         under = now if now != top and (under or now != front) and now and not _is_topmost(now) else 0
     if under:
-        _place(top, under)
+        goes_under(under)
 
 
 # -- minimized windows ---------------------------------------------------------------------------
@@ -437,10 +457,10 @@ def put_back(path: Path) -> int:
             continue
         done += 1
         if was == "minimized":
-            _place(hwnd, HWND_NOTOPMOST)
+            _pin(hwnd, False)
             _minimize(hwnd)
             _opaque(hwnd)
         else:
-            _put_under(hwnd, 0, 0)
+            _put_under(hwnd, 0, 0, False)
             _opaque(hwnd, WS_EX_NOACTIVATE)
     return done

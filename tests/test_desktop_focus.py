@@ -358,7 +358,7 @@ def test_the_pen_draws_in_a_window_that_they_have_covered(desk):
             with Seen(below) as seen:
                 line = desk.act("drag", x=r.left + 30, y=r.top + 130, to_x=r.left + 130, to_y=r.top + 190,
                                 method="background")
-                dot = desk.act("click", x=r.left + 200, y=r.top + 160, count=2)
+                dot = desk.act("double_click", x=r.left + 200, y=r.top + 160, method="background")
             desk.hands.done()
             assert [x["result"]["method"] for x in (line, dot)] == ["pen_drag", "pen_tap"]
             assert strokes_in(app, 3) == ["down", "move", "up", "down", "up", "down", "up"]
@@ -454,6 +454,7 @@ def test_it_shows_as_soon_as_they_open_it(desk):
         minimize(desk, app)
         desk.svc.observe(desk.token, desk.lease)
         assert w.unseen(top) == w.OPEN
+        time.sleep(bg.GUARD_S + 0.2)  # until then the guard takes it for an app that came in front by itself
         at = w.window_rect(desk.letter.hwnd["edit"])
         desk.hands.do(click=[at.left + 100, at.top + 60])
         desk.letter.order(f"open {top}")

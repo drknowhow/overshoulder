@@ -31,6 +31,7 @@ class Desk:
         self.front, self.pid, self.buttons, self.opens = THEIRS, 700, 0, 1  # opens: when asked that many times
         self.owner, self.elsewhere = {}, set()  # those that are not at AT
         self.hook, self.shown = None, []
+        self.ignored = 0  # so many calls that move a window do nothing, although they return that they did
         self.happens = lambda: None  # what happens while the window is lifted
         self.seen = []
 
@@ -75,7 +76,10 @@ class Desk:
     def IsIconic(self, h):
         return h in self.iconic
 
-    def SetWindowPos(self, h, after, *_):
+    def SetWindowPos(self, h, after, *more):
+        if self.ignored and not more[-1] & unseen.ALONE:
+            self.ignored -= 1
+            return 1
         self.place(h, after)
         for x in [x for x in self.order if self.owner.get(x) == h]:  # those it owns go with it, and lie over it
             if after in (unseen.HWND_TOPMOST, unseen.HWND_NOTOPMOST):
@@ -255,6 +259,38 @@ def test_an_open_menu_goes_along_unseen_and_is_on_top_again_afterwards(desk):
     assert then == [(APP, 1, 1, [MENU, APP])]
     assert desk.order == [MENU, PINNED, THEIRS, OTHER, APP] and desk.quiet() and noted() is None
     assert (desk.style[MENU], desk.alpha[MENU]) == (ORDINARY | TOPMOST, 255)
+
+
+@pytest.mark.parametrize("before, happens", [
+    ([PINNED, THEIRS, OTHER, APP], lambda d: setattr(d, "ignored", 9)),  # on the way back
+    ([PINNED, THEIRS, OTHER, APP], lambda d: None),
+])
+def test_windows_may_say_that_it_moved_a_window_and_not_do_it(desk, before, happens):
+    """Then the agent's window would stay on top of theirs."""
+    desk.ignored = 3
+    pressed = []
+    unseen.press(APP, *AT, lambda: (pressed.append(desk.at(*AT)), happens(desk)))
+    assert pressed == [APP] and desk.order == before and desk.quiet()
+
+
+def test_a_window_that_never_gets_on_top_is_not_pressed(desk, monkeypatch):
+    monkeypatch.setattr(unseen, "PLACED_S", 0.02)
+    monkeypatch.setattr(desk, "SetWindowPos", lambda *a: 1)
+    with pytest.raises(bg.BackgroundUnsupported, match="doesn't let it on top"):
+        unseen.press(APP, *AT, lambda: pytest.fail("pressed"))
+    assert desk.quiet() and desk.order == [PINNED, THEIRS, OTHER, APP]
+
+
+def test_one_that_is_always_on_top_stays_so(desk):
+    desk.style[APP] |= TOPMOST
+    desk.order = [PINNED, APP, THEIRS, OTHER]
+    unseen.press(APP, *AT, lambda: None)
+    assert desk.order == [PINNED, APP, THEIRS, OTHER] and desk.style[APP] == ORDINARY | TOPMOST
+    desk.order = [APP, PINNED, THEIRS, OTHER]  # only a menu of its own covers it
+    desk.shows(MENU)
+    with pytest.raises(bg.BackgroundUnsupported, match="open there"):
+        unseen.press(APP, *AT, lambda: None)
+    assert desk.order == [MENU, APP, PINNED, THEIRS, OTHER] and desk.style[APP] == ORDINARY | TOPMOST
 
 
 def test_a_press_is_not_for_what_lies_under_an_open_menu(desk):
