@@ -39,7 +39,8 @@ class Desk:
         self.front, self.pid, self.buttons, self.opens = THEIRS, 700, 0, 1  # opens: when asked that many times
         self.owner, self.elsewhere = {}, set()  # those that are not at AT
         self.hook, self.shown = None, []
-        self.place_of, self.kind = {}, {APP: "Paint"}  # where a window is, if not on the whole screen, and its class
+        self.place_of, self.kind = {}, {APP: "Paint", MENU: unseen.MENU}  # if not on the whole screen, and the class
+        self.cloaked, self.shaped = set(), set()  # on another desktop, and with a shape of its own
         self.ignored = 0  # so many calls that move a window do nothing, although they return that they did
         self.seen = []
         self.busy = False  # the app: then what waits for it may not be called
@@ -51,10 +52,14 @@ class Desk:
         self.style[h], self.owner[h] = style, owner
         self.shown.append(h)
 
-    def shown_windows(self):
-        return [(h, w.Rect(0, 0, 0, 0) if h in self.iconic else self.place_of.get(h, SCREEN)) for h in self.order]
+    def shown_windows(self, also_cloaked=False):
+        return [(h, w.Rect(0, 0, 0, 0) if h in self.iconic else self.place_of.get(h, SCREEN)) for h in self.order
+                if also_cloaked or h not in self.cloaked]
 
     # user32
+    def GetWindowRgnBox(self, h, _):
+        return 3 * (h in self.shaped)
+
     def GetSystemMetrics(self, which):
         return {78: SCREEN.right, 79: SCREEN.bottom}.get(which, 0)
 
@@ -207,7 +212,7 @@ def desk(monkeypatch):
     monkeypatch.setattr(unseen, "OPENS_S", 0.05)
     monkeypatch.setattr(unseen, "HELD_BUTTON_S", 0.05)
     for name, does in {"window_at": d.at, "foreground": lambda: d.front, "is_window": lambda h: h in d.order,
-                       "is_cloaked": lambda h: False, "pid_of": lambda h: d.pid,
+                       "is_cloaked": lambda h: h in d.cloaked, "pid_of": lambda h: d.pid,
                        "owned_windows": lambda h: [(x, None) for x in d.order if d.owner.get(x) == h],
                        "is_owned_by": lambda h, owner: d.owner.get(h) == owner, "is_menu_of": lambda h, top: False,
                        "window_rect": lambda h: w.Rect(0, 0, 100, 100), "mark_of": d.mark, "unseen": d.state,
@@ -217,6 +222,7 @@ def desk(monkeypatch):
                        "frame_bounds": lambda h: dict(d.shown_windows())[h]}.items():
         monkeypatch.setattr(unseen.w, name, does)
     monkeypatch.setattr(bg, "is_shell", lambda h: h == SHELL)
+    monkeypatch.setattr(bg, "persons_window", lambda: d.front)  # no guard is at work
     monkeypatch.setattr(bg, "_take_turn", lambda: True)
 
     class Guard:
@@ -500,12 +506,14 @@ def test_one_whose_app_draws_it_transparent_is_left_alone(small):
     assert not unseen.WINDOWS.open(APP) and small.placed == [] and small.alpha == {}
 
 
-@pytest.mark.parametrize("front, idle, shows", [(APP, 0.1, True), (APP, 30.0, False), (THEIRS, 0.1, False)])
-def test_it_shows_when_the_person_opens_it(small, monkeypatch, front, idle, shows):
-    """An app may also come in front by itself, while they do nothing. ForegroundGuard looks after that."""
+@pytest.mark.parametrize("front, theirs, shows", [(APP, APP, True), (APP, THEIRS, False), (THEIRS, THEIRS, False)])
+def test_it_shows_when_the_person_opens_it(small, monkeypatch, front, theirs, shows):
+    """They may not have touched anything for a while: a link that they clicked can take its time to open there. An app
+    may also come in front by itself. ForegroundGuard, for which theirs is still the other one then, sends it back."""
     unseen.WINDOWS.open(APP)
     small.front, turns = front, []
-    monkeypatch.setattr(unseen.inp, "person_idle_s", lambda: idle)
+    monkeypatch.setattr(unseen.inp, "person_idle_s", lambda: 30.0)
+    monkeypatch.setattr(bg, "persons_window", lambda: theirs)
 
     def tick(*_):
         turns.append(1)
@@ -541,8 +549,7 @@ def test_one_that_an_agent_needed_their_mouse_in_is_minimized_when_it_is_done(sm
 
 
 @pytest.mark.parametrize("ends", ["close", "show"])
-def test_a_menu_that_opens_meanwhile_is_not_seen_either(desk, monkeypatch, ends):
-    monkeypatch.setattr(unseen.w, "is_menu_of", lambda h, top: (h, top) == (MENU, APP))
+def test_a_menu_that_opens_meanwhile_is_not_seen_either(desk, ends):
     desk.iconic.add(APP)
     assert unseen.WINDOWS.open(APP)
     watch = unseen.WINDOWS._watch
@@ -558,6 +565,19 @@ def test_a_menu_that_opens_meanwhile_is_not_seen_either(desk, monkeypatch, ends)
     assert not watch.is_alive() and desk.hook is None
     assert desk.quiet() and desk.style[MENU] == ORDINARY | TOPMOST and desk.alpha[MENU] == 255
     assert desk.alpha[OTHER + 1] == 255 and not unseen.WINDOWS._with
+
+
+@pytest.mark.parametrize("ends", ["close", "show"])
+def test_a_dialog_that_was_on_top_only_with_its_window_does_not_stay_there(small, ends):
+    """Such as a browser's bubble that asks for a permission: a popup without a title, like a menu."""
+    unseen.WINDOWS.open(APP)
+    small.kind[MENU] = "Chrome_WidgetWin_1"
+    small.shows(MENU)  # always on top, as its owner is now
+    unseen.WINDOWS._goes_along(MENU)
+    assert (small.alpha[MENU], small.state(MENU)) == (1, w.ALONG)
+    getattr(unseen.WINDOWS, ends)(APP)
+    assert small.quiet() and (small.style[MENU], small.alpha[MENU]) == (ORDINARY, 255)
+    assert small.order.index(MENU) == small.order.index(APP) - 1
 
 
 @pytest.mark.parametrize("theirs, hidden", [(THEIRS, True), (APP, False)])
@@ -605,6 +625,8 @@ def test_a_browser_that_is_covered_lies_on_top_unseen_and_goes_back_to_its_place
     lambda d: d.kind.update({APP: "Paint"}),  # it goes on drawing
     lambda d: d.place_of.update({OTHER: w.Rect(0, 0, 100, 99)}),
     lambda d: d.style.update({OTHER: ORDINARY | unseen.LAYERED}),  # it may be transparent
+    lambda d: d.shaped.add(OTHER),
+    lambda d: d.cloaked.add(OTHER),
     lambda d: d.order.insert(0, d.order.pop(3)),
     lambda d: setattr(d, "front", APP),
     lambda d: d.owner.update({APP: OTHER}),
@@ -661,6 +683,57 @@ def test_a_window_that_they_bring_up_from_under_a_covered_browser_lies_over_it_t
     assert browser.order == [PINNED, UNDER, THEIRS, APP, SHELL] and browser.quiet()
 
 
+def test_the_windows_of_another_desktop_say_nothing_about_what_covers_a_browser(browser, monkeypatch):
+    unseen.WINDOWS.open(APP)
+    here, there = {PINNED, THEIRS, OTHER, APP, UNDER}, 0x80
+    browser.cloaked, browser.style[there], browser.front = set(here), ORDINARY, there  # they go to the other desktop
+    browser.order.insert(1, there)
+    unseen.WINDOWS._look_at_covered(there)
+    assert browser.state(APP) == w.BEHIND
+    browser.cloaked, browser.front = {there, THEIRS, OTHER}, THEIRS  # back, and not all of it has come yet
+    unseen.WINDOWS._look_at_covered(THEIRS)
+    assert browser.state(APP) == w.BEHIND
+    browser.cloaked, browser.front = set(here), there
+    unseen.WINDOWS.close(APP)  # the agent is done while they are there
+    assert [h for h in browser.order if h != there] == IN_PLACE and browser.quiet()
+
+
+def test_what_uncovers_a_browser_after_the_change_of_desktops_counts_again(browser, monkeypatch):
+    monkeypatch.setattr(unseen, "SETTLES_S", 0.0)
+    unseen.WINDOWS.open(APP)
+    browser.cloaked.add(APP)
+    unseen.WINDOWS._look_at_covered(THEIRS)
+    browser.cloaked.clear()
+    browser.place_of[OTHER] = w.Rect(0, 0, 90, 100)
+    unseen.WINDOWS._look_at_covered(THEIRS)
+    assert browser.quiet() and browser.order == IN_PLACE
+
+
+@pytest.mark.parametrize("opens, closes", [((APP, OTHER), (APP, OTHER)), ((APP, OTHER), (OTHER, APP)),
+                                           ((OTHER, APP), (APP, OTHER)), ((OTHER, APP), (OTHER, APP))])
+def test_two_covered_browsers_keep_their_order(browser, opens, closes):
+    browser.kind[OTHER] = unseen.HIDES_WHEN_COVERED
+    browser.place_of[THEIRS] = SCREEN
+    unseen.WINDOWS._watched.add(OTHER)
+    for h in opens:
+        assert unseen.WINDOWS.open(h)
+    for h in closes:
+        unseen.WINDOWS._look_at_covered(THEIRS)
+        assert browser.state(h) == w.BEHIND
+        unseen.WINDOWS.close(h)
+    assert browser.order == IN_PLACE and browser.quiet()
+
+
+@pytest.mark.parametrize("happens", [lambda d: d.place_of.update({OTHER: w.Rect(0, 0, 90, 100)}),
+                                     lambda d: (setattr(d, "front", APP), d.order.remove(APP), d.order.insert(1, APP))])
+def test_a_browser_that_shows_before_it_is_on_top_is_left_alone(browser, monkeypatch, happens):
+    """Its app may take a second to answer."""
+    monkeypatch.setattr(unseen, "_is_busy", lambda h, timeout_s=0: timeout_s == 1.0 and bool(happens(browser)))
+    unseen.WINDOWS.open(APP)
+    assert not unseen.WINDOWS._open and browser.quiet() and browser.alpha == {}
+    assert browser.order in (IN_PLACE, [PINNED, APP, THEIRS, OTHER, UNDER, SHELL])
+
+
 def test_a_covered_browser_is_not_minimized_after_an_agent_needed_their_mouse_there(browser):
     unseen.WINDOWS.open(APP)
     unseen.WINDOWS.show(APP, lent=True)
@@ -678,11 +751,16 @@ def test_a_covered_browser_that_they_minimize_meanwhile_stays_minimized(browser)
     assert APP in browser.iconic and browser.quiet()
 
 
-def test_the_watchdog_puts_a_covered_browser_back_under_what_they_work_in(browser):
+@pytest.mark.parametrize("on_top", [False, True])
+def test_the_watchdog_puts_a_covered_browser_under_all_that_may_have_covered_it(browser, on_top):
+    if on_top:
+        for h in (THEIRS, OTHER, APP):
+            browser.style[h] |= TOPMOST
     unseen.WINDOWS.open(APP)
     ended(browser)
-    assert unseen.put_back() == 1 and browser.quiet() and not browser.iconic
-    assert browser.order.index(APP) > browser.order.index(THEIRS)
+    assert unseen.put_back() == 1 and not browser.iconic and not browser.props and browser.alpha[APP] == 255
+    assert browser.order.index(APP) > browser.order.index(OTHER) > browser.order.index(THEIRS)
+    assert browser.style[APP] == ORDINARY | TOPMOST * on_top
 
 
 GONE = 0x999

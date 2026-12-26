@@ -9,6 +9,8 @@ watchdog together, for example with `overshoulder autostart install`.
   opens for the agent only, out of your sight, and is minimized again when the agent is done. Open it yourself and it
   shows at once. Your clicks and keys go to your own window all the while. WPF apps don't let their window be hidden
   like this: they can be covered, but not minimized.
+- Text for a page in Edge or Chrome could fail when other windows covered the browser wholly, and the browser came in
+  front for an instant each time. Now it takes the text and stays behind.
 
 ## 0.2.2 (2026-12-26)
 

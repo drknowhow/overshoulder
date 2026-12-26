@@ -156,11 +156,15 @@ which draws while the person works on in another window. It isn't used while a m
 above it.
 
 The window may be covered or minimized all the while. A minimized one is open for the agent only: on top of everything,
-too transparent to see, and the mouse goes through it. It is minimized again when the agent is done, and shows as soon as the
-person opens it. A pen lands on what is on top, so a covered window comes on top for each press, just as transparent, for
-about 0.2 seconds. A click that the person makes in that moment reaches their own window right after it, and so do the
-keys that follow the click. Whatever the app does, none waits longer than a second. A part of the window that did show is
-gone for that moment.
+too transparent to see, and the mouse goes through it. It is minimized again when the agent is done, and shows as soon
+as the person opens it. A pen lands on what is on top, so a covered window comes on top for each press, just as
+transparent, for about 0.2 seconds. A click that the person makes in that moment reaches their own window right after
+it, and so do the keys that follow the click. Whatever the app does, none waits longer than a second. A part of the
+window that did show is gone for that moment.
+
+A browser stops drawing its page when other windows cover all of it. So while an agent works in Edge, in Chrome or in an
+app built on them, a covered window lies on top unseen as well. It goes back to its place as soon as a part of it would
+show there.
 
 A drag goes from `ref` or `x`/`y` to `to_ref` or `to_x`/`to_y`. Both ends must be in scope, and a drop
 onto something that discards or sends (a Recycle Bin, a "Delete" target) asks the person first.

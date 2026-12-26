@@ -183,6 +183,13 @@ Edge stops drawing a page when opaque windows cover all of it, and then UI Autom
 Restored at the bottom, under everything, it got the letters and they could not be read back, in 18 rounds of 18. On top,
 in the same two styles, all 18 rounds went well. So that is where a minimized window opens.
 
+The same happens to an Edge that is only covered, and one thing more: the window that the page is drawn in
+(`Chrome_RenderWidgetHostHWND`) moves into a hidden window of the browser that is disabled, so keys for it seemed to go to
+a window that takes none. With 0.2.2 text failed in 4 rounds of 9, on some machines in all three, and each text brought
+Edge in front for about 10 ms. Lying on top unseen for as long as the agent works there, it took the text in 18 rounds of
+18 and never came in front. Whether the windows over it leave a part free is looked at every 50 ms, which takes 0.6 ms
+with 24 windows shown; then it goes back to its place under them.
+
 What else was measured for this:
 
 - When the person minimizes or closes the window that they work in, Windows brings the next one in front that is not

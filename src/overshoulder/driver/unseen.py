@@ -69,6 +69,7 @@ OPENS_S, AGAIN_S = 4.0, 0.5  # how long a window may take to open, and when it i
 REFUSED_S = 30.0  # how long one that did not open is left alone
 DRAWS_S, READY_S = 0.5, 1.5  # how long after that it is looked at, and a pen used in it (pen.py)
 LOOK_S = 0.05
+SETTLES_S = 1.0  # how long after a change of desktops the windows of the one in view may still be coming
 EVENT_OBJECT_SHOW, QS_ALLINPUT = 0x8002, 0x04FF
 GW_HWNDPREV, GW_OWNER = 3, 4
 HWND_TOPMOST, HWND_NOTOPMOST, HWND_BOTTOM = -1, -2, 1
@@ -76,6 +77,7 @@ KEEP, ALONE = 0x1 | 0x2 | 0x10, 0x200  # no size, no move, not activated; and wi
 PLACED_S = 0.5  # how long Windows is asked to put a window in its place
 SW_SHOWNOACTIVATE, SW_SHOWMINNOACTIVE = 4, 7
 HIDES_WHEN_COVERED = "Chrome_WidgetWin_1"  # the windows of Edge, Chrome and apps built on them
+MENU = "#32768"
 SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN = 76, 77, 78, 79
 COVERED = "another window covers this one there, and "
 
@@ -97,6 +99,7 @@ user32.MsgWaitForMultipleObjects.argtypes = [wt.DWORD, wt.LPVOID, wt.BOOL, wt.DW
 user32.SetWinEventHook.argtypes = [wt.DWORD, wt.DWORD, wt.HMODULE, bg.WINEVENTPROC, wt.DWORD, wt.DWORD, wt.DWORD]
 user32.SetWinEventHook.restype = wt.HANDLE
 user32.UnhookWinEvent.argtypes = [wt.HANDLE]
+user32.GetWindowRgnBox.argtypes = [wt.HWND, wt.LPRECT]
 
 
 def _style(hwnd: int, on: int = 0, off: int = 0) -> int:
@@ -164,9 +167,16 @@ def _alpha(hwnd: int, alpha: int) -> bool:
 
 def _fade(hwnd: int, state: int, through: int = 0) -> bool:
     """Make a window transparent, so that nobody sees it. through: and let the mouse and a pen through it."""
-    _mark(hwnd, state, on=ON_TOP if not w.unseen(hwnd) and state != w.ALONG and _is_topmost(hwnd) else 0)
+    _mark(hwnd, state, on=ON_TOP if not w.unseen(hwnd) and _is_topmost(hwnd) and (
+        state != w.ALONG or _is_so_itself(hwnd)) else 0)
     _style(hwnd, on=LAYERED | through, off=THROUGH & ~through)
     return _alpha(hwnd, ALPHA)
+
+
+def _is_so_itself(hwnd: int) -> bool:
+    """Whether a menu or dialog that is always on top would be so without its owner, which takes it along."""
+    owner = user32.GetWindow(hwnd, GW_OWNER)
+    return not owner or not _is_topmost(owner) or w.class_name(hwnd) == MENU
 
 
 def _opaque(hwnd: int) -> None:
@@ -409,8 +419,8 @@ def _screen() -> w.Rect:
 
 
 def _under(hwnd: int) -> set[int]:
-    """The windows that lie under this one."""
-    order = [h for h, _ in w.visible_windows()]
+    """The windows that lie under this one, on any desktop."""
+    order = [h for h, _ in w.visible_windows(also_cloaked=True)]
     return set(order[order.index(hwnd) + 1:]) if hwnd in order else set()
 
 
@@ -419,7 +429,8 @@ def _is_covered(hwnd: int, below: set[int]) -> bool:
     count that nothing shows through, as far as Windows can tell."""
     left = [w.frame_bounds(hwnd).intersect(_screen())]
     for h, r in w.visible_windows():
-        see_through = user32.GetWindowLongPtrW(h, GWL_EXSTYLE) & (LAYERED | THROUGH | WS_EX_TOOLWINDOW)
+        see_through = (user32.GetWindowLongPtrW(h, GWL_EXSTYLE) & (LAYERED | THROUGH | WS_EX_TOOLWINDOW)
+                       or user32.GetWindowRgnBox(h, wt.RECT()))  # one with a shape of its own
         if h != hwnd and h not in below and not see_through and not w.is_owned_by(h, hwnd):
             left = [p for area in left for p in _without(area, r)]
         if not left:
@@ -435,6 +446,7 @@ class Windows:
         self._locks: dict[int, threading.RLock] = {}
         self._open: dict[int, float] = {}  # and since when, on time.monotonic()'s clock
         self._below: dict[int, set[int]] = {}  # the covered ones among them, and what lies under each in its place
+        self._away: dict[int, float] = {}  # those that were on another desktop, and when last
         self._with: dict[int, int] = {}  # their menus and dialogs, and which of them each goes with
         self._lent: dict[int, float] = {}  # those that an agent needed the person's mouse in, and since when they show
         self._refused: dict[int, float] = {}  # those that didn't open, and until when they are left alone
@@ -450,37 +462,38 @@ class Windows:
         """Open a window that is minimized, or a browser's that is wholly covered, for agents only. Returns whether it
         is open like that now."""
         with self.lock_of(hwnd):
-            below = None
-            if not user32.IsIconic(hwnd):
-                if hwnd in self._open:
-                    return True
-                if (below := self._hides(hwnd)) is None:
-                    return False
-            if (time.monotonic() < self._refused.get(hwnd, 0.0) or CHANGES.wait(hwnd) or _is_busy(hwnd, 1.0)
-                    or _is_layered(hwnd)):
+            if hwnd in self._open and not user32.IsIconic(hwnd):
+                return True
+            if not self._opens(hwnd):
                 return False
-            with self._books:
-                self._lent.pop(hwnd, None)
-                self._below.pop(hwnd, None)  # if they have minimized it since
-                self._open.setdefault(hwnd, 0.0)
-                if self._watch is None or not self._watch.is_alive():
-                    self._watch = threading.Thread(target=self._look, name="overshoulder-unseen", daemon=True)
-                    self._watch.start()
-            end = time.monotonic() + 1.0
-            while hwnd not in self._watched and time.monotonic() < end:  # a dialog that it has shows with it
-                time.sleep(0.005)
-            try:
-                if below is None:
-                    self._show_to_agents(hwnd)
-                else:
-                    self._put_on_top(hwnd, below)
-            except BackgroundUnsupported:
-                self._refused[hwnd] = time.monotonic() + REFUSED_S
-                self._end(hwnd, closing=True)
-                return False
+        time.sleep(DRAWS_S)  # without the lock: the person may open it, or uncover it, right now
+        return hwnd in self._open
+
+    def _opens(self, hwnd: int) -> bool:
+        covered = not user32.IsIconic(hwnd)
+        if (covered and self._hides(hwnd) is None or time.monotonic() < self._refused.get(hwnd, 0.0)
+                or CHANGES.wait(hwnd) or _is_busy(hwnd, 1.0) or _is_layered(hwnd)):
+            return False
+        with self._books:
+            self._lent.pop(hwnd, None)
+            self._below.pop(hwnd, None)  # if they have minimized it since
+            self._open.setdefault(hwnd, 0.0)
+            if self._watch is None or not self._watch.is_alive():
+                self._watch = threading.Thread(target=self._look, name="overshoulder-unseen", daemon=True)
+                self._watch.start()
+        end = time.monotonic() + 1.0
+        while hwnd not in self._watched and time.monotonic() < end:  # a dialog that it has shows with it
+            time.sleep(0.005)
+        try:
+            opened = self._put_on_top(hwnd) if covered else self._show_to_agents(hwnd)
+        except BackgroundUnsupported:
+            self._refused[hwnd] = time.monotonic() + REFUSED_S
+            opened = False
+        if opened:
             self._open[hwnd] = time.monotonic()
-            time.sleep(DRAWS_S)
-            return True
+        else:
+            self._end(hwnd, closing=True)
+        return opened
 
     def _hides(self, hwnd: int) -> set[int] | None:
         """What lies under a window that takes itself for hidden, because others cover it and its dialogs wholly. None
@@ -488,21 +501,27 @@ class Windows:
         if (w.class_name(hwnd) != HIDES_WHEN_COVERED or user32.GetWindow(hwnd, GW_OWNER) or w.is_cloaked(hwnd)
                 or w.foreground() == hwnd):
             return None
-        if all(_is_covered(h, _under(h)) for h in (hwnd, *(h for h, _ in w.owned_windows(hwnd)))):
-            return _under(hwnd)
-        return None
+        if not all(_is_covered(h, _under(h)) for h in (hwnd, *(h for h, _ in w.owned_windows(hwnd)))):
+            return None
+        # Those of other agents are on top now, and belong under this one if it doesn't lie under them.
+        return _under(hwnd) | {h for h, below in list(self._below.items()) if h != hwnd and hwnd not in below}
 
-    def _put_on_top(self, hwnd: int, below: set[int]) -> None:
+    def _put_on_top(self, hwnd: int) -> bool:
+        """Returns False if something of it has come to show meanwhile. Then it is left as it is."""
+        below = self._hides(hwnd)
         with self._books:
-            self._below[hwnd] = below
+            self._below[hwnd] = below or set()
+        if below is None:
+            return False
         for h, _ in w.owned_windows(hwnd):
             self._goes_along(h)
             if not w.unseen(h):
                 raise BackgroundUnsupported("a dialog of it can't be made transparent")
         if not (_fade(hwnd, w.BEHIND, THROUGH) and _hold_back(hwnd) and _pin(hwnd, True)):
             raise BackgroundUnsupported("its window can't be on top without showing")
+        return True
 
-    def _show_to_agents(self, hwnd: int) -> None:
+    def _show_to_agents(self, hwnd: int) -> bool:
         if not _fade(hwnd, w.OPEN, THROUGH):
             raise BackgroundUnsupported("its window can't be made transparent")
         if not _hold_back(hwnd):
@@ -512,6 +531,7 @@ class Windows:
             if not _until_iconic(hwnd, False, SW_SHOWNOACTIVATE):  # as large as the screen if it was
                 raise BackgroundUnsupported("its window doesn't open")
             _pin(hwnd, True)
+        return True
 
     def wait_ready(self, hwnd: int) -> None:
         """An app can miss what a pen does right after its window has opened."""
@@ -546,6 +566,7 @@ class Windows:
         with self._books:
             del self._open[hwnd]
             below = self._below.pop(hwnd, None)
+            self._away.pop(hwnd, None)
             along = [h for h, top in self._with.items() if top == hwnd]
             for h in along:
                 del self._with[h]
@@ -553,15 +574,14 @@ class Windows:
         def as_it_was() -> None:
             if closing and below is None:  # its app may get to it only now
                 _minimize(hwnd)
-            if w.is_window(hwnd):
-                menus = [h for h in along if w.is_menu_of(h, hwnd)]
+            if w.is_window(hwnd) and w.unseen(hwnd):
+                owned = [h for h in reversed(along) if w.is_window(h) and w.is_owned_by(h, hwnd)]
                 if closing and below is not None:
                     on_top = bool(w.mark_of(hwnd)[1] & ON_TOP)
                     _put_under(hwnd, _lowest_over(hwnd, below, on_top), 0, on_top)
                 else:
                     _take_down(hwnd, to_the_bottom=closing)
-                for h in menus:  # they come down with it, and belong on top
-                    _pin(h, True)
+                _bring_down(hwnd, owned, [h for h in owned if w.mark_of(h)[1] & ON_TOP])
             for h in (hwnd, *along):
                 if w.is_window(h) and w.unseen(h):
                     _opaque(h)
@@ -620,17 +640,27 @@ class Windows:
     def _look_at_covered(self, front: int) -> None:
         """Put a covered window back in its place as soon as a part of it would show there."""
         for hwnd, below in list(self._below.items()):
-            if front in below and not bg.is_shell(front):  # they brought that one up, over this one
-                below.discard(front)
-            if front != hwnd and not user32.IsIconic(hwnd) and not _is_covered(hwnd, below):
+            if front in below and not bg.is_shell(front):
+                # That one has come up, over this one, and its dialogs and owner with it. When the person minimizes what
+                # lay over this window, Windows picks one like that too, as this one doesn't come in front by itself.
+                below -= {h for h in below if w.root_owner(h) == w.root_owner(front)}
+            if w.is_cloaked(hwnd):  # another desktop is in view, and what covers this window is not among those shown
+                self._away[hwnd] = time.monotonic()
+            elif (time.monotonic() - self._away.get(hwnd, -SETTLES_S) >= SETTLES_S and front != hwnd
+                  and not user32.IsIconic(hwnd) and not _is_covered(hwnd, below)):
                 with self.lock_of(hwnd):
                     if hwnd in self._below:
                         self._end(hwnd, closing=True)
 
     def _went_there(self, top: int) -> bool:
-        """Whether it was the person who brought this window in front, and not the agent that borrowed their mouse."""
-        idle, since = inp.person_idle_s(), self._lent.get(top)
-        return idle < 1.0 and (since is None or idle < time.monotonic() - since)
+        """Whether this window is in front for the person: they opened it, or something did for them, as a link does.
+        One that comes by itself while an agent works in it is on its way back (ForegroundGuard), and one that an agent
+        borrowed their mouse in came for that."""
+        since, theirs = self._lent.get(top), bg.persons_window()
+        if since is None:
+            return top in (theirs, w.root_owner(theirs))
+        idle = inp.person_idle_s()
+        return idle < 1.0 and idle < time.monotonic() - since
 
     def _goes_along(self, hwnd: int) -> None:
         """A menu or dialog that a window shows which is open for agents only is not to be seen either."""
@@ -676,9 +706,11 @@ def _until_iconic(hwnd: int, iconic: bool, how: int) -> bool:
 
 def _lowest_over(hwnd: int, below: set[int], on_top: bool) -> int:
     """The window right over the place of one that lies over those in below. on_top: it is always on top."""
-    return next((h for h, r in reversed(w.visible_windows())
+    cloaked = w.is_cloaked(hwnd)  # when another desktop is in view, what lies over it is cloaked too
+    return next((h for h, r in reversed(w.visible_windows(also_cloaked=True))
                  if h != hwnd and h not in below and not user32.IsIconic(h) and not w.unseen(h) and not r.empty
-                 and _is_topmost(h) == on_top and not w.is_owned_by(h, hwnd)), 0)
+                 and _is_topmost(h) == on_top and w.is_cloaked(h) == cloaked and not w.is_owned_by(h, hwnd)
+                 and not bg.is_shell(h)), 0)
 
 
 def _take_down(hwnd: int, to_the_bottom: bool) -> None:
@@ -707,7 +739,11 @@ def put_back() -> int:
         if state == w.OPEN:
             _minimize(hwnd)
             _take_down(hwnd, to_the_bottom=True)
-        elif state in (w.LIFTED, w.BEHIND) and not user32.GetWindow(hwnd, GW_OWNER):
+        elif state == w.BEHIND and on_top:
+            _put_under(hwnd, _lowest_over(hwnd, set(), True), 0, True)
+        elif state == w.BEHIND:  # nobody knows its place any more, and others covered it
+            _place(hwnd, HWND_BOTTOM)
+        elif state == w.LIFTED and not user32.GetWindow(hwnd, GW_OWNER):
             _put_under(hwnd, 0, 0, on_top)
         elif state == w.LIFTED and _is_topmost(hwnd) != on_top:
             _pin(hwnd, on_top)

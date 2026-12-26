@@ -359,15 +359,15 @@ def top_windows(also: Callable[[int], bool] = lambda hwnd: False) -> list[Window
     return out
 
 
-def visible_windows() -> list[tuple[int, Rect]]:
+def visible_windows(also_cloaked: bool = False) -> list[tuple[int, Rect]]:
     """Every visible, uncloaked top-level window with its frame, owned and untitled ones too (menus,
     dialogs, tooltips), in z-order. top_windows() lists what an agent can pick; this is what is on screen. Neither
-    has the badges and outlines of Overshoulder itself."""
+    has the badges and outlines of Overshoulder itself. also_cloaked: and those on other desktops."""
     out: list[tuple[int, Rect]] = []
 
     @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
     def _cb(h, _lp):
-        if user32.IsWindowVisible(h) and not is_cloaked(h) and not is_overlay(h):
+        if user32.IsWindowVisible(h) and (also_cloaked or not is_cloaked(h)) and not is_overlay(h):
             out.append((h, frame_bounds(h)))
         return True
 
