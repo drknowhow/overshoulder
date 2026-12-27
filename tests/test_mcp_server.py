@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import socket
 import subprocess
 import sys
@@ -70,6 +71,23 @@ def call(port, token, tool, args=None):
         return json.loads(texts[0]) if texts else res
     except json.JSONDecodeError:
         return {"raw": texts, "is_error": res.is_error}
+
+
+def test_the_start_text_arrives_whole_and_the_details_are_in_the_tools(daemon):
+    """Claude Code cuts a server's instructions at 4,096 characters: rules after that never reached an agent."""
+    from overshoulder.server import INSTRUCTIONS
+    from overshoulder.service import ACTIONS
+
+    assert len(INSTRUCTIONS) <= 2600
+    d, port, token = daemon
+    tools = {t.name: t.description for t in call(port, token, None).tools}
+    for name in ("windows", "take_scope", "observe", "find", "act", "steps", "watch", "mark", "wait_for",
+                 "record_start", "record_stop", "redact", "release_scope"):
+        assert name in tools and re.search(rf"\b{name}\b", INSTRUCTIONS), name
+    for action in ACTIONS:
+        assert action in tools["act"], action
+    for word in ("never", "borrow", "full", "needs_real_input", "person_active", "paused", "dialog_closed"):
+        assert word in tools["act"], word
 
 
 def test_second_session_of_one_client_cannot_redirect_the_first(daemon):
